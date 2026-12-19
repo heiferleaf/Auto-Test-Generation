@@ -12,9 +12,9 @@ import type { RunResult } from '../types/run';
 import { runCli } from '../cli';
 export type { Locator } from '../types/step';
 import type { InteractionEvent } from '../recorder/recorder';
-import { mergeRecordingEvent, emitRecordingEvent } from '../recorder/recorder';
+import { appendRecordingEvent, emitRecordingEvent } from '../recorder/recorder';
 import {
-  RECORD_INJECT, RECORD_DRAIN, REC_STATS_DRAIN, PICK_INJECT, PICK_DRAIN, PICK_STOP,
+  RECORD_INJECT, RECORD_DRAIN, timedRecordDrain, REC_STATS_DRAIN, PICK_INJECT, PICK_DRAIN, PICK_STOP,
   REC_ACTIVE_ON, REC_ACTIVE_OFF, highlightPaintSource, CLICK_HIGHLIGHT_PAINT, HIGHLIGHT_CLEAR, sanitizeLocator,
   normalizeHighlightResult, type HighlightPaintResult,
 } from '../recorder/inject';
@@ -215,6 +215,8 @@ export class CdpError extends Error {
 
 type RecordingCycle = {
   history: InteractionEvent[];
+  flushReady?: () => void;
+  merged: Map<string, number>;
   interrupted: Promise<void>;
   interrupt: () => void;
 };
@@ -651,7 +653,7 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
     this.recordingLease = acquireActivity(this, 'recording');
     let interrupt!: () => void;
     const interrupted = new Promise<void>(resolve => { interrupt = resolve; });
-    const cycle: RecordingCycle = { history: [], interrupted, interrupt };
+    const cycle: RecordingCycle = { history: [], merged: new Map(), interrupted, interrupt };
     this.recordingCycle = cycle;
     // 先清理可能残留的监听 ws（防止连续两次 startRecording 未 stop 时句柄泄漏）。
     this.stopTargetWatch();
@@ -685,10 +687,12 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
 
   /** Invalidate local recording work synchronously; a closed CDP request need not settle first. */
   private interruptRecording(): void {
+    // Preserve the already delivered part of a parallel read even when another window is offline.
+    this.recordingListener = null;
+    this.recordingCycle?.flushReady?.();
     this.recordingCycle?.interrupt();
     this.recordingCycle = undefined;
     this.recording = false;
-    this.recordingListener = null;
     if (this.recordingTimer !== null) clearInterval(this.recordingTimer);
     this.recordingTimer = null;
     this.recordingDrain = null;
@@ -725,23 +729,37 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
     }
   }
 
-  /** Read targets in parallel. Each event belongs to the same recording even if stop is already waiting. */
+  /** A batch is ordered by capture time. Ties and legacy buffers use stable target and DOM order. */
   private async drainRecordingTargets(cycle: RecordingCycle, targets = this.targets): Promise<void> {
-    await Promise.all(targets.map(async t => {
-      const buf = await this.withDrainTimeout<InteractionEvent[]>(t.target, RECORD_DRAIN);
-      if (!Array.isArray(buf)) return;
-      for (const e of buf) {
-        if (this.recordingCycle !== cycle) return;
-        if (!e || typeof e !== 'object') continue;
-        const ev: InteractionEvent = { ...e, target: t.info.id };
-        const prevLast = cycle.history[cycle.history.length - 1];
-        const prevLen = cycle.history.length;
-        cycle.history = mergeRecordingEvent(cycle.history, ev);
-        this.recorded = cycle.history;
-        if (cycle.history.length === prevLen && cycle.history[cycle.history.length - 1] === prevLast) continue;
-        emitRecordingEvent(this.recordingListener, cycle.history[cycle.history.length - 1]);
+    type Captured = InteractionEvent & { capturedAt?: number };
+    const batches: Captured[][] = [];
+    // A slow window may read after the next click in a faster one. Leave new events in
+    // every window until the next shared cutoff, then take the entire tail on stop.
+    const source = targets.length > 1 ? timedRecordDrain(this.recording ? Date.now() : undefined) : RECORD_DRAIN;
+    const flush = () => {
+      if (cycle.flushReady !== flush) return;
+      cycle.flushReady = undefined;
+      const events = batches.flat();
+      if (batches.length > 1 && events.every(e => Number.isFinite(e.capturedAt))) {
+        events.sort((a, b) => a.capturedAt! - b.capturedAt!);
       }
+      for (const { capturedAt: _time, ...ev } of events) {
+        if (this.recordingCycle !== cycle) return;
+        const before = cycle.history.length;
+        const accepted = appendRecordingEvent(cycle.history, ev);
+        if (accepted && cycle.history.length === before && ev.target) {
+          cycle.merged.set(ev.target, (cycle.merged.get(ev.target) ?? 0) + 1);
+        }
+        if (accepted) emitRecordingEvent(this.recordingListener, accepted);
+      }
+    };
+    cycle.flushReady = flush;
+    await Promise.all(targets.map(async (t, index) => {
+      const buf = await this.withDrainTimeout<Captured[]>(t.target, source);
+      if (!Array.isArray(buf) || cycle.flushReady !== flush) return;
+      batches[index] = buf.filter(e => e && typeof e === 'object').map(e => ({ ...e, target: t.info.id }));
     }));
+    flush();
   }
 
   /** Collect the undrained tail on normal stop, but return received history immediately on CDP loss. */
@@ -768,7 +786,14 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
           this.readRecordingCoverage(targets, injected),
           cycle && this.drainRecordingTargets(cycle, targets),
         ]);
-        if (this.recordingCycle === cycle) this.lastCoverage = coverage;
+        if (this.recordingCycle === cycle) {
+          // Renderer counters precede cross-window merging. Reconcile only known merges,
+          // preserving independent stats and missing-target diagnostics.
+          for (const target of coverage.targets) {
+            if (target.stats) target.stats.emitted = Math.max(0, target.stats.emitted - (cycle?.merged.get(target.id) ?? 0));
+          }
+          this.lastCoverage = buildCoverage(coverage.targets);
+        }
       };
       if (cycle) await Promise.race([collect(), cycle.interrupted]);
       else await collect();

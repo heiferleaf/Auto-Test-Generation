@@ -121,18 +121,25 @@ export function shouldKeepRecordingEvent(ev: InteractionEvent): boolean {
  * 过滤无效事件时保留数组引用，调用方据此跳过 emit。
  */
 export function mergeRecordingEvent(prev: InteractionEvent[], ev: InteractionEvent): InteractionEvent[] {
-  if (!shouldKeepRecordingEvent(ev)) return prev;
+  const copy = prev.slice();
+  return appendRecordingEvent(copy, ev) ? copy : prev;
+}
+
+/** The recording cycle exclusively owns its history. Append in place so N clicks never copy N prefixes. */
+export function appendRecordingEvent(history: InteractionEvent[], ev: InteractionEvent): InteractionEvent | undefined {
+  if (!shouldKeepRecordingEvent(ev)) return;
   const next: InteractionEvent = ev.locator
     ? { ...ev, locator: sanitizeLocator(ev.locator) }
     : ev;
-  if (!shouldKeepRecordingEvent(next)) return prev;
-  const last = prev[prev.length - 1];
+  if (!shouldKeepRecordingEvent(next)) return;
+  const last = history[history.length - 1];
   if (next.type === 'fill' && last?.type === 'fill' && last.target === next.target && sameFillLocator(last.locator, next.locator)) {
-    const copy = prev.slice();
-    copy[copy.length - 1] = { ...last, params: next.params };
-    return copy;
+    const replacement = { ...last, params: next.params };
+    history[history.length - 1] = replacement;
+    return replacement;
   }
-  return [...prev, next];
+  history.push(next);
+  return next;
 }
 
 /**

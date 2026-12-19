@@ -328,6 +328,10 @@ export const RECORD_INJECT = ATG_LOCATOR_HELPERS + `;(() => {
   window.__atgBindEditContext = bindEditContext;
   if (!window.__atgTextFillSeen && window.__recActive !== false) window.__atgTextFillSeen = new WeakMap();
   let pendingFill = window.__atgPendingFill || null;
+  // Page time origins differ. Compare absolute capture times instead of CDP reply times.
+  const capturedAt = () => performance.timeOrigin + performance.now();
+  const stamp = (event, time = capturedAt()) =>
+    Object.defineProperty(event, '__atgCapturedAt', { value: time });
   let idleTimer = window.__atgIdleTimer || null;
   const flushFill = () => {
     if (window.__recActive === false) return;
@@ -339,9 +343,12 @@ export const RECORD_INJECT = ATG_LOCATOR_HELPERS + `;(() => {
     if (!fill.passwordEdit && typeof fill.val !== 'string') return;
     const event = fill.passwordEdit ? { type: 'fill', locator: fill.loc, passwordEdit: true }
       : { type: 'fill', locator: fill.loc, params: { value: fill.val } };
+    stamp(event, fill.time);
+    // Slow typing can flush multiple times while the field remains focused. Keep only
+    // its current value, but preserve the previous edit across a switch to another window.
     const buf = window.${REC_BUF};
-    const last = buf[buf.length - 1];
-    if (last && last.type === 'fill' && last.locator && sameLocator(last.locator, fill.loc)) {
+    const previous = buf[buf.length - 1];
+    if (previous?.type === 'fill' && !previous.__atgClosed && previous.locator && sameLocator(previous.locator, fill.loc)) {
       buf[buf.length - 1] = event;
       return;
     }
@@ -350,6 +357,7 @@ export const RECORD_INJECT = ATG_LOCATOR_HELPERS + `;(() => {
   };
   window.__atgFlushFill = flushFill;
   const queueFill = fill => {
+    fill.time = capturedAt();
     if (pendingFill && !sameLocator(pendingFill.loc, fill.loc)) flushFill();
     pendingFill = fill;
     window.__atgPendingFill = fill;
@@ -430,7 +438,7 @@ export const RECORD_INJECT = ATG_LOCATOR_HELPERS + `;(() => {
         const loc = clickLocator(node);
         const role = (loc.role || '').toLowerCase();
         if (role === 'presentation' || role === 'none') { drop('presentation'); return; }
-        window.${REC_BUF}.push({ type: 'click', locator: loc });
+        window.${REC_BUF}.push(stamp({ type: 'click', locator: loc }));
         stats().emitted += 1;
         recordClickFillCause(ev);
         return;
@@ -439,7 +447,7 @@ export const RECORD_INJECT = ATG_LOCATOR_HELPERS + `;(() => {
         if (ev.type === 'change') {
           flushFill();
           stats().emitted += 1;
-          window.${REC_BUF}.push({ type: 'select', locator: locOf(el), params: { value: el.value } });
+          window.${REC_BUF}.push(stamp({ type: 'select', locator: locOf(el), params: { value: el.value } }));
         }
         return;
       }
@@ -478,7 +486,7 @@ export const RECORD_INJECT = ATG_LOCATOR_HELPERS + `;(() => {
       const role = (loc.role || '').toLowerCase();
       if (role === 'presentation' || role === 'none') { drop('presentation'); return; }
       if (role === 'generic' && !loc.name && !loc.testId) { drop('generic'); return; }
-      window.${REC_BUF}.push({ type: ev.type, locator: loc });
+      window.${REC_BUF}.push(stamp({ type: ev.type, locator: loc }));
       stats().emitted += 1;
       if (ev.type === 'click') {
         // Only a label that produced its own recorded step will replay this activation itself.
@@ -592,7 +600,13 @@ export const RECORD_INJECT = ATG_LOCATOR_HELPERS + `;(() => {
       window.__atgEmitFill(el, true);
     } catch (_) {}
   };
-  const onFocusOut = () => { try { window.__atgFlushFill(); } catch (_) {} };
+  const onFocusOut = () => {
+    try {
+      window.__atgFlushFill();
+      const last = window.${REC_BUF}.at(-1);
+      if (last?.type === 'fill') Object.defineProperty(last, '__atgClosed', { value: true });
+    } catch (_) {}
+  };
   const onFocusIn = (ev) => {
     try {
       if (window.__recActive === false) return;
@@ -636,22 +650,30 @@ export const RECORD_INJECT = ATG_LOCATOR_HELPERS + `;(() => {
   }
 })()`;
 
-/** 读取并清空缓冲区的脚本。 */
-export const RECORD_DRAIN = `(() => {
+/** Only multi-window drains carry a clock across CDP. It never reaches the public interaction. */
+const recordDrain = (timed: boolean, cutoff?: number) => `(() => {
   try { window.__atgFlushFill?.(); } catch (_) {}
   const events = window.${REC_BUF} || [];
   window.${REC_BUF} = [];
   return events.flatMap(event => {
+    ${cutoff === undefined ? '' : `if (event.__atgCapturedAt >= ${cutoff}) {
+      window.${REC_BUF}.push(event);
+      return [];
+    }`}
+    const result = entry => ${timed ? '[{ ...entry, capturedAt: event.__atgCapturedAt }]' : '[entry]'};
     if (event.type === 'fill') {
       // Only an observed password edit may become a valueless public event.
-      if (event.passwordEdit === true) return [{ type: 'fill', locator: event.locator, params: {} }];
+      if (event.passwordEdit === true) return result({ type: 'fill', locator: event.locator, params: {} });
       if (typeof event.params?.value !== 'string') return [];
     }
     const role = (event.locator?.role || '').toLowerCase();
     if ((event.type === 'click' || event.type === 'hover') && (role === 'presentation' || role === 'none')) return [];
-    return [event];
+    return result(event);
   });
 })()`;
+export const RECORD_DRAIN = recordDrain(false);
+/** All active windows use the same high-water mark. The final drain has no cutoff. */
+export const timedRecordDrain = (cutoff?: number) => recordDrain(true, cutoff);
 
 /**
  * 取回注入层统计（对账用）。统计**不进 Script JSON** —— Script JSON 是平台唯一不变式，
