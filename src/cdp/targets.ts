@@ -152,6 +152,8 @@ export async function enumerateTargets(
     const pagesById = await indexNativePages(pages);
     const previousById = new Map(previous.map(entry => [entry.info.id, entry.target]));
     const opened: WebviewCdpTarget[] = [];
+    // Guests may be listed first. Only a page we could actually bind can take the main marker.
+    let mainAssigned = false;
     for (const raw of rawTargets) {
       const type = classifyTargetType(raw);
       // 跳过非 UI 目标（如 worker），避免污染操作目标列表。
@@ -161,17 +163,19 @@ export async function enumerateTargets(
 
       if (type === 'page') {
         const page = pagesById.get(raw.id);
-        if (!page) continue;
+        // A sibling identity probe can finish after this window has already closed.
+        if (!page || page.isClosed()) continue;
         entries.push({
           info: {
             id: raw.id,
             type,
             title: raw.title ?? raw.url ?? '',
-            isMain: entries.length === 0,
+            isMain: !mainAssigned,
           },
           target: new PlaywrightPageTarget(raw.id, page),
           page,
         });
+        mainAssigned = true;
       } else {
         // webview：必须带 webSocketDebuggerUrl 才能建独立会话。
         if (!raw.webSocketDebuggerUrl) continue;
