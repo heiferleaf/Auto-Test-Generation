@@ -18,14 +18,14 @@ git worktree add -b codex/<name> .codex/worktree/<name> <任务基线>
 cd .codex/worktree/<name>
 ```
 
-3. 按 `test-first-dev` 先写测试再实现，直到 `npm test` 全绿。
+3. 按根目录 AGENTS.md 分别完成原子和集成检查，遵循独立测试、测试盲审、实现审查与真实运行复核。
 4. 用户已授权合并时，回到主树非交互合并；未授权时保留改动供审阅：
 
 ```bash
 git merge codex/<name> --no-ff -m "merge(codex/<name>): <why>"
 ```
 
-合并后**保留 worktree 与分支**，直到用户明确要求清理。
+用户已授权清理时，先核对远端主线、合入情况和工作目录归属，确认没有用户改动或占用，再删除已完成的本地开发分支与工作树。未获授权时保留。
 
 ## 共用 node_modules
 
