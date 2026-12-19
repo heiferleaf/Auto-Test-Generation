@@ -1,7 +1,0 @@
-Use case: ui-mockup. Image 1 is the exact EDIT TARGET: the Chinese dark-slate “测试步骤中台” main workspace design.
-Make one targeted typography/content correction only: remove duplicated action verbs from the action card body when the same verb is already shown in its small type chip.
-First card: keep chip “点击”, body becomes “「新建会话」”.
-Second card: keep chip “填充”, body becomes “「消息输入框」”.
-Third card: keep chip “点击”, body becomes “「发送」”.
-Bottom selected card: keep chip “断言”, body becomes “「发送状态」包含「发送成功」”.
-Keep the conditional group, grey unexecuted True lane, successful False lane, all connectors, screenshot content, six toolbar actions, header, dimensions, spacing, palette, typography, geometry and composition exactly unchanged. No new features, tabs, decorations, text or cropped UI. This remains a pixel-precise finished product design reference.

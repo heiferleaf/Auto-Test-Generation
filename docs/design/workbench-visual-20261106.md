@@ -1,6 +1,6 @@
 # 工作台视觉实现规格（2026-11-06）
 
-用户授权先按自主审美设计，再复现。三张图由内置 imagegen 生成；提示词保存在同目录的 `workbench-*.prompt.txt`，选定图片在 `assets/workbench-*-20261106.png`。图片展示概念排版，里面的 CodeBuddy 内容不是实际运行证据。实现必须消费真实脚本、状态与步骤截图，不能用设计图替代界面。
+工作台的三份设计图分别描述[主界面](assets/workbench-main-20261106.png)、[编辑与失败现场](assets/workbench-edit-failure-20261106.png)和[录制](assets/workbench-recording-20261106.png)。运行时应展示真实脚本、状态与步骤截图。设计图仅用于视觉参考。
 
 本规格替代 `visual-mask-ui-spec.md` §7 的视觉取值；§2 的录制、点选、编辑、控制流和运行时序继续生效。图中的“步骤流程/步骤流程图”统一实现为“步骤流图”。不增加 Script/WS/MCP 字段。
 

@@ -1,7 +1,7 @@
 ﻿# 测试步骤中台 — M3 软件设计
 
 > 配套：`docs/requirements/requirements.md`（产品目标与用例）、`docs/architecture/architecture.md`（技术选型与模块边界）、`docs/design/visual-mask-ui-spec.md`（工作台交互基线）。
-> 本文维护当前执行契约；描述代码现状不等于需求验收。2026-11-06 独立需求反推审查不通过，见 `docs/audit/2026-11-06-requirements-design-review.md`；修复状态见 `docs/audit/2026-11-06-design-correctness-status.md`。已确认的用户补充、`electron-coverage-and-replay.md` §5.2/§5.5 和最新 UI 时序优先于残留历史描述；冲突须登记并消解，不能由现有代码或绿测试决定正确性。不改 Script schema；注释写行为与原因。
+> 本文维护执行契约。2026 年 11 月的独立审查发现部分设计没有满足需求，遗留问题见[复核范围](../audit/2026-11-21-open-requirements.md)。目标与失败归属见[专项设计](target-identity-and-failure-subject-20261106.md)。变更遵循[回放设计](electron-coverage-and-replay.md)和最新工作台时序，遇到冲突以确认的需求为准。
 
 ---
 
