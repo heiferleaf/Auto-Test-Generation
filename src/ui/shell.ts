@@ -2564,6 +2564,26 @@ export class UiShell {
 
   // ---- 导入 / 导出 ----
 
+  private importSelection = 0;
+
+  private async readImportFiles(files: File[]): Promise<void> {
+    if (!files.length) return;
+    // A newer selection can share the same draft. Conversely, MCP can replace it without opening a picker.
+    const selection = ++this.importSelection;
+    const original = this.script;
+    const isCurrent = () => selection === this.importSelection && original === this.script;
+    const scriptFile = files.find(f => !/\.shots\.json$/i.test(f.name)) ?? files[0];
+    const shotsFile = files.find(f => /\.shots\.json$/i.test(f.name));
+    try {
+      const json = await scriptFile.text();
+      if (!isCurrent()) return;
+      const sidecar = shotsFile ? await shotsFile.text() : undefined;
+      if (isCurrent()) this.importScript(json, sidecar);
+    } catch (err) {
+      if (isCurrent()) this.setBanner(`导入失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
   exportScript(): string {
     return ScriptEditor.save(this.getScript());
   }
@@ -3208,17 +3228,7 @@ export class UiShell {
       const files = Array.from(file.files ?? []);
       // Keep the File references, but let the browser report a fresh selection after an in-place fix.
       file.value = '';
-      if (files.length === 0) return;
-      const scriptFile = files.find((f) => !/\.shots\.json$/i.test(f.name)) ?? files[0];
-      const shotsFile = files.find((f) => /\.shots\.json$/i.test(f.name));
-      void scriptFile.text().then(async (txt) => {
-        try {
-          const sidecar = shotsFile ? await shotsFile.text() : undefined;
-          this.importScript(txt, sidecar);
-        } catch (err) {
-          this.setBanner(`导入失败：${err instanceof Error ? err.message : String(err)}`);
-        }
-      });
+      void this.readImportFiles(files);
     });
     actions.appendChild(file);
     header.appendChild(actions);

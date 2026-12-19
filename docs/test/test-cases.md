@@ -4,6 +4,10 @@
 > 项目约定见 [项目约定](../../AGENTS.md)。日常使用 `npm test` 启动默认回归，真机用例按环境开关启用，
 > 真机测试靠 `CODEBUDDY_LIVE=1` / `WORKBUDDY_LIVE=1` 环境变量开启，命令仍是 `npm test -- <文件>`。
 
+## 文件导入顺序和失败提示
+
+运行 `npm test -- test/workbench-import-order.test.ts`。从 `app.boot()` 提交本地文件，分别控制主脚本和截图文件读取完成的先后。交叉验证取消、后选失败、同名重选、外部开稿与运行会话替换。检查提示中的原因、脚本卡片及实际导出的步骤和图片，迟到结果返回前不插入额外导出。
+
 ## 修改原文件后重新导入
 
 设置 `INDEPENDENT_BROWSER_LIVE=1`、`ATG_CHROME_PATH` 为 Chrome 程序路径，运行 `npm test -- test/workbench-script-retry.browser.test.ts`。在工作台演示模式连续从系统文件选择器选择同一路径，中间改正文件内容。检查错误提示、当前稿节点和实际导出内容。浏览器自行派发变更事件。
