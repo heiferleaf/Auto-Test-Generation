@@ -966,6 +966,55 @@ describe.runIf(!!executablePath)('scoped exact clicks through public MCP in Elec
       return PNG.sync.read(bytes);
     }
 
+    describe('native guest element image identity', () => {
+      const open = { role: 'button', name: 'Open Cobalt' };
+      // The workbench socket exposes element crops. MCP page.screenshot only takes a highlight.
+      const capture = (element: Locator, savePath?: string) =>
+        rpc.call<{ __base64: string }>('screenshot', [{ target: targets.webview, element, savePath }]);
+
+      beforeAll(async () => {
+        await inspect('webview', `(() => {
+          reset('normal');
+          document.querySelector('#first').setAttribute('aria-label', 'Open Cobalt');
+          document.querySelector('#first').style.background = 'red';
+          document.querySelector('#second').style.background = 'blue';
+        })()`);
+      });
+      afterAll(async () => { await inspect('webview', "reset('normal')"); });
+
+      it.each([
+        { ...open, css: '#second' }, { ...open, xpath: '//*[@id="second"]' }, exact,
+        { css: 'section button', testId: 'cobalt' }, { xpath: '//section/button', testId: 'cobalt' },
+      ])('crops the blue button for %j', async locator => {
+        const image = PNG.sync.read(Buffer.from((await capture(locator)).__base64, 'base64'));
+        expect([image.width, image.height, rgba(image, 5, 5)]).toEqual([150, 38, [0, 0, 255, 255]]);
+      });
+
+      it.each([
+        { key: 'ambiguous', locator: open },
+        { key: 'css-name', locator: { ...open, css: '#outside' } },
+        { key: 'xpath-name', locator: { ...open, xpath: '//*[@id="outside"]' } },
+        { key: 'css-role', locator: { ...open, css: '#second', role: 'link' } },
+        { key: 'xpath-role', locator: { ...open, xpath: '//*[@id="second"]', role: 'link' } },
+        { key: 'css-xpath', locator: { css: '#first', xpath: '//*[@id="second"]' } },
+      ])('rejects $key without returning or saving a different image', async ({ key, locator }) => {
+        const file = join(profile, 'rejected-' + key + '.png');
+        await expect.soft(capture(locator, file).then(result => result?.__base64?.length)).rejects.toThrow();
+        await expect(readFile(file).then(bytes => bytes.length)).rejects.toMatchObject({ code: 'ENOENT' });
+      });
+
+      it('follows a recorded button when its sibling takes its previous position', async () => {
+        await inspect('webview', "document.querySelector('#first').removeAttribute('aria-label')");
+        try {
+          const locator = { ...open, css: 'main > section > button:nth-of-type(1)' };
+          const image = PNG.sync.read(Buffer.from((await capture(locator)).__base64, 'base64'));
+          expect([image.width, image.height, rgba(image, 5, 5)]).toEqual([150, 38, [0, 0, 255, 255]]);
+        } finally {
+          await inspect('webview', "document.querySelector('#first').setAttribute('aria-label', 'Open Cobalt')");
+        }
+      });
+    });
+
     it('keeps simultaneous unmarked host shots free of a guest highlight', async () => {
       const view = page.locator('webview').first();
       const previous = await view.getAttribute('style');

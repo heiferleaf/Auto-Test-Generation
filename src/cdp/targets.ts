@@ -293,6 +293,24 @@ export function resolveLocator(scope: Page | Frame, loc: Locator): PwLocator {
   );
 }
 
+/** A cropped assertion must identify one element. Never discard a structural scope for a shared name. */
+export async function resolveImageLocator(scope: Page | Frame, loc: Locator): Promise<PwLocator> {
+  const { role, name, text, textExact, testId, css, xpath } = loc;
+  const clues: Locator[] = [];
+  if (role || name) clues.push({ role, name, textExact });
+  if (text) clues.push({ text, textExact });
+  if (testId) clues.push({ testId });
+  if (css) clues.push({ css });
+  if (xpath) clues.push({ xpath });
+  if (!clues.length) throw new Error('LOCATOR_EMPTY: 元素截图需要定位信息');
+  const subject = clues.map(clue => resolveLocator(scope, clue)).reduce((left, right) => left.and(right));
+  // Fail absent/ambiguous reads immediately. Keep Playwright strictness during the actual capture too.
+  const count = await subject.count();
+  if (!count) throw new Error('LOCATOR_MISSING: 没有同时满足定位条件的截图对象');
+  if (count !== 1) throw new Error('LOCATOR_AMBIGUOUS: 元素截图匹配多个对象');
+  return subject;
+}
+
 /**
  * 真机点击：Playwright 指针，而不是 DOM element.click()。
  * 许多桌面壳只认真实鼠标；querySelector+click 会「步骤通过、靶机不动」。

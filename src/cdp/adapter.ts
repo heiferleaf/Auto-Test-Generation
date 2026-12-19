@@ -24,7 +24,7 @@ import {
   type RawCdpTarget,
   findTarget,
   mainTarget,
-  resolveLocator,
+  resolveImageLocator,
   locatorToSelector,
   clickOnPage,
   withClickOnPage,
@@ -1146,13 +1146,13 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
       if (!o.element) return captureFrameViewport(frame, o.fullPage);
       return hasExactClickSubject(o.element)
         ? withClickOnPage(frame, o.element, el => captureFrameViewport(frame, false, el))
-        : captureFrameViewport(frame, false, resolveLocator(frame, o.element).first());
+        : captureFrameViewport(frame, false, await resolveImageLocator(frame, o.element));
     }
     if (o.element) {
       try {
-        return hasExactClickSubject(o.element)
-          ? await withClickOnPage(page, o.element, el => el.screenshot())
-          : await resolveLocator(page, o.element).first().screenshot();
+        if (hasExactClickSubject(o.element)) return await withClickOnPage(page, o.element, el => el.screenshot());
+        const subject = await resolveImageLocator(page, o.element);
+        return await subject.screenshot();
       } catch (err) {
         throw new CdpError('CDP_SCREENSHOT_ELEMENT', '元素截图失败（可能不可见或不在 DOM）', err);
       }

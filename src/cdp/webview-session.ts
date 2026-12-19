@@ -13,7 +13,7 @@ import type { SerializedNode } from './adapter';
 import type { Page, Frame } from 'playwright';
 import { asPlaywrightExpression } from '../recorder/inject';
 import { RENDERED_TEXT_SOURCE } from './rendered-text';
-import { elementOperationSource, READ_PAGE_TEXT_SOURCE, SNAPSHOT_COLLECT } from './dom-query';
+import { imageElementSource, READ_PAGE_TEXT_SOURCE, SNAPSHOT_COLLECT } from './dom-query';
 import { cropViewport, type CssBox } from './viewport-image';
 import { nativeFillSource } from './native-fill';
 import { dispatchFileSelection, prepareFileSelection } from './native-file';
@@ -469,7 +469,7 @@ export class WebviewCdpTarget implements CdpTarget {
     };
     if (!options.element) return capture();
 
-    const expression = elementOperationSource(options.element, `
+    const expression = imageElementSource(options.element, `
       if (!el || !visibleOf(el)) throw new Error('CDP_SCREENSHOT_ELEMENT: 未找到可见的截图元素');
       const measure = () => {
         if (!el.isConnected || el.ownerDocument !== document || !visibleOf(el)) return null;
@@ -503,7 +503,7 @@ export class WebviewCdpTarget implements CdpTarget {
         const timer = setTimeout(invalidate, 5000);
         frame = requestAnimationFrame(tick);
       });
-    `, { requireUnique: true, scopedExactText: true, visibleSemanticOnly: true });
+    `);
     const objectGroup = 'atg-screenshot-' + randomUUID();
     try {
       const { objectId } = rendererResult(await this.session.send('Runtime.evaluate', {

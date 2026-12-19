@@ -314,6 +314,14 @@ export function exactClickOperationSource(locator: Locator, operation: string): 
   })()`;
 }
 
+/** Keep recorded-button recovery and exact captions, but require every other crop clue to agree. */
+export function imageElementSource(locator: Locator, operation: string): string {
+  if (hasExactClickSubject(locator)) return exactClickOperationSource(locator, operation);
+  return elementOperationSource(locator, operation, {
+    requireUnique: true, strictIdentity: true, visibleSemanticOnly: true, intersectXPath: true,
+  });
+}
+
 function identityMatcherSource(exact: boolean): string {
   return `
     let useFormName = false;
@@ -351,6 +359,8 @@ export function componentClickSource(locator: Locator): string {
 export function elementOperationSource(locator: Locator, operation: string, options?: {
   /** Enforce every semantic constraint even on a single structural match, without recorded-button fallback. */
   strictIdentity?: boolean;
+  /** For element crops, combine XPath with the other clues before checking uniqueness. */
+  intersectXPath?: boolean;
   requireUnique?: boolean; scopedExactText?: boolean; readRenderedText?: boolean; visibleButton?: boolean; visibleSemanticOnly?: boolean;
   includeEditContextOwner?: boolean; nativeCssClick?: boolean;
 }): string {
@@ -384,8 +394,18 @@ export function elementOperationSource(locator: Locator, operation: string, opti
       const xpath = loc.xpath.startsWith('xpath=') ? loc.xpath.slice(6) : loc.xpath;
       if (requireUnique) {
         const matches = document.evaluate(xpath, document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
-        if (matches.snapshotLength > 1) throw new Error('LOCATOR_AMBIGUOUS: XPath 匹配多个元素');
-        el = matches.snapshotItem(0);
+        ${options?.intersectXPath ? `
+          const scoped = loc.css ? new Set(cssCandidates(loc.css)) : null;
+          for (let i = 0; i < matches.snapshotLength; i++) {
+            const node = matches.snapshotItem(i);
+            if (node.nodeType !== 1 || (scoped && !scoped.has(node)) || !matchesIdentity(node)) continue;
+            if (el) throw new Error('LOCATOR_AMBIGUOUS: XPath 与其他定位条件仍匹配多个元素');
+            el = node;
+          }
+        ` : `
+          if (matches.snapshotLength > 1) throw new Error('LOCATOR_AMBIGUOUS: XPath 匹配多个元素');
+          el = matches.snapshotItem(0);
+        `}
       } else {
         el = document.evaluate(xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
       }

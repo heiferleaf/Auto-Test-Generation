@@ -26,7 +26,12 @@ describe('生产截图及可视定位', () => {
         screenshot: async (options: {fullPage?: boolean}) => capture('page', options.fullPage),
         getByTestId: (testId: string) => {
           expect(testId).toBe('save');
-          return { first: () => ({ screenshot: async () => capture('element') }) };
+          // The sole matching button can be captured directly by a strict Playwright locator.
+          const button = {
+            count: async () => window.document.querySelectorAll(`[data-testid="${testId}"]`).length,
+            screenshot: async () => capture('element'),
+          };
+          return { ...button, first: () => button };
         },
       };
     };
