@@ -4,6 +4,10 @@
 > 项目约定见 [项目约定](../../AGENTS.md)。日常使用 `npm test` 启动默认回归，真机用例按环境开关启用，
 > 真机测试靠 `CODEBUDDY_LIVE=1` / `WORKBUDDY_LIVE=1` 环境变量开启，命令仍是 `npm test -- <文件>`。
 
+## 修改原文件后重新导入
+
+设置 `INDEPENDENT_BROWSER_LIVE=1`、`ATG_CHROME_PATH` 为 Chrome 程序路径，运行 `npm test -- test/workbench-script-retry.browser.test.ts`。在工作台演示模式连续从系统文件选择器选择同一路径，中间改正文件内容。检查错误提示、当前稿节点和实际导出内容。浏览器自行派发变更事件。
+
 ## 循环次数的输入与执行
 
 运行 `npm test -- test/loop-count-boundaries.test.ts test/loop-count-editor.test.ts test/loop-count-json.test.ts`。以写入哨兵验证超界次数在运行前被拒绝，独立限时进程验证空循环。通过 `app.boot()` 检查添加、移除条件后是否保留次数草稿及原稿，改正后保存并运行。另查原始 JSON 小数、指数、转义键名、8 MiB 转义文本、JavaScript 调用方直接交给导入函数的 UTF-8 Buffer、业务元数据和工作台文件改正重试。CLI 既有行为要求无效输入在连接前拒绝，并保留文件及语法错误与结构错误的退出码区别。

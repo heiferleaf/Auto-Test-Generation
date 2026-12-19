@@ -3206,6 +3206,8 @@ export class UiShell {
     file.style.display = 'none';
     file.addEventListener('change', () => {
       const files = Array.from(file.files ?? []);
+      // Keep the File references, but let the browser report a fresh selection after an in-place fix.
+      file.value = '';
       if (files.length === 0) return;
       const scriptFile = files.find((f) => !/\.shots\.json$/i.test(f.name)) ?? files[0];
       const shotsFile = files.find((f) => /\.shots\.json$/i.test(f.name));
