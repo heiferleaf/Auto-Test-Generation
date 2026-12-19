@@ -7,6 +7,7 @@ export type FailureSubject = Readonly<{
   phase: 'target' | 'action' | 'action-acknowledgement' | 'assertion' | 'wait-condition' | 'postcondition' | 'branch-condition';
   target?: string;
   locator?: Readonly<Locator>;
+  locatorError?: string;
 }>;
 
 const resultSubjects = new WeakMap<RunResult, FailureSubject>();

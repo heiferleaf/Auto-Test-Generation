@@ -3,7 +3,7 @@ import { hasLongExactCaption, LONG_CAPTION_SUBJECT_SOURCE } from './long-caption
 import type { Locator } from '../types/step';
 import { EDIT_CONTEXT_VISUAL_OWNER_SOURCE } from './edit-context-visual-owner';
 import { RENDERED_TEXT_SOURCE } from './rendered-text';
-import { CLICK_HANDLER_SOURCE, DISCLOSURE_SUMMARY_SOURCE } from './click-handler';
+import { CLICK_HANDLER_SOURCE, CLICK_SUBJECT_SOURCE, DISCLOSURE_SUMMARY_SOURCE } from './click-handler';
 
 /** Follow only the recorder's tag-and-index child paths when native CSS stops at a shadow host. */
 export const RECORDED_SHADOW_PATH_SOURCE = `
@@ -366,15 +366,38 @@ function identityMatcherSource(exact: boolean): string {
   `;
 }
 
-/** Playwright resolves role queries. A test id only identifies a set, so match its other clues here. */
+// A path can land on an icon inside the command. Use the same action boundaries as pointer hit testing.
+const CHECK_PATH_COMMAND = `
+  let command = subject;
+  for (let node = subject; node; node = composedParent(node)) {
+    if (independentAction(node) || node.hasAttribute('data-action')) { command = node; break; }
+  }
+  // An input action paints its value even when an ARIA label supplies a different name.
+  // Only button values are action metadata. Never sample an editable field's current contents.
+  const button = command.localName === 'button' || hasInputButtonCaption(command);
+  const submit = (button && command.type === 'submit') || (command.localName === 'input' && command.type === 'image');
+  const form = submit ? command.form : null;
+  const destination = key => command.getAttribute('form' + key) ?? (form && Element.prototype.getAttribute.call(form, key));
+  const meaning = JSON.stringify([roleOf(command), nameOf(command), textOf(command),
+    command.getAttribute('type'), command.getAttribute('href'), command.getAttribute('data-action'),
+    button && command.getAttribute('value'),
+    submit && [command.getAttribute('name'), destination('action'), destination('method'), destination('target')]]);
+  if (context.command && (context.command !== command || context.form !== form || context.meaning !== meaning)) {
+    throw new Error('CLICK: 定位所指的操作对象或含义已变化');
+  }
+  Object.assign(context, { command, form, meaning });
+`;
+
+/** Playwright resolves role queries. A test id or XPath can identify a set, so match the other clues here. */
 export function visibleSubjectSource(identity?: Locator, action: 'CLICK' | 'FILL' = 'CLICK'): string {
+  const checkCommand = identity?.xpath && action === 'CLICK';
   const filter = identity ? `
     const loc = ${JSON.stringify(identity)};
-    ${DISCLOSURE_SUMMARY_SOURCE}
+    ${checkCommand ? CLICK_SUBJECT_SOURCE : DISCLOSURE_SUMMARY_SOURCE}
     ${ELEMENT_NAME_SOURCE}
     ${identityMatcherSource(false)}
   ` : '';
-  return `(nodes, editor) => {
+  return `(nodes, context) => {
     ${filter}
     ${VISIBILITY_SOURCE}
     ${action === 'FILL' ? EDIT_CONTEXT_VISUAL_OWNER_SOURCE : ''}
@@ -390,7 +413,9 @@ export function visibleSubjectSource(identity?: Locator, action: 'CLICK' | 'FILL
     }
     if (!subject) modal.require(background);
     if (!subject) throw new Error('${action}: 未找到符合定位信息的可见控件');
+    ${checkCommand ? CHECK_PATH_COMMAND : ''}
     ${action === 'FILL' ? `
+      const editor = context;
       if (editor) {
         if (!modal.allows(editor) || !(visible(editor) || editContextVisualOwnerOf(editor))) {
           throw new Error('FILL: 已定位的编辑区域不可见或归属已变化');

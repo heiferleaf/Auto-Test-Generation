@@ -9,7 +9,8 @@ type RunTargets = {
   validateTimerTarget(id: string): Promise<void>;
 };
 type RootRun = { owner: object; targets?: RunTargets; active: boolean };
-type Operation = { root: RootRun; target?: object };
+type StepResources = { release?: () => Promise<void> };
+type Operation = { root: RootRun; target?: object; step?: StepResources };
 type CaptureTargets = () => Promise<RunTargets>;
 const providers = new WeakMap<object, CaptureTargets>();
 const operations = new AsyncLocalStorage<Operation>();
@@ -46,6 +47,20 @@ function operationOf(owner: object): Operation | undefined {
   return operation;
 }
 
+/** A preview and its action bind their targets separately, but belong to the same leaf attempt. */
+export async function withStepAttempt<T>(owner: object, run: () => Promise<T>): Promise<T> {
+  const operation = operationOf(owner);
+  if (!operation?.root.targets) return run();
+  const step: StepResources = {};
+  try { return await operations.run({ ...operation, step }, run); }
+  finally { await step.release?.(); }
+}
+
+/** Only the owning adapter supplies and reads its local resources. No handles cross the bridge. */
+export function currentStepResources<T extends StepResources>(owner: object): Partial<T> | undefined {
+  return operationOf(owner)?.step as Partial<T> | undefined;
+}
+
 /** A fresh scope per leaf/condition prevents explicit targets from leaking into subsequent steps. */
 export async function withStepTarget<T>(
   owner: object, id: string | undefined, needsRenderer: boolean, run: () => Promise<T>,
@@ -61,7 +76,7 @@ export async function withStepTarget<T>(
     await targets.validateTimerTarget(id);
     targets.validate();
   }
-  return operations.run({ root: operation.root, target }, run);
+  return operations.run({ ...operation, target }, run);
 }
 
 /** Adapter methods read this request's reference instead of the observation cursor. */

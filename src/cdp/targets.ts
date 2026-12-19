@@ -3,6 +3,7 @@
 
 import { randomUUID } from 'node:crypto';
 import { MODAL_BLOCKED, MODAL_SCOPE_SOURCE } from './modal-scope';
+import { ClickTargetError, UnconfirmedActionError } from './action-outcome';
 import type { Browser, CDPSession, Frame, Locator as PwLocator, Mouse, Page } from 'playwright';
 import type { WebSocket as WsType } from 'ws';
 import type { Locator } from '../types/step';
@@ -359,7 +360,7 @@ export async function resolveImageLocator(scope: Page | Frame, loc: Locator): Pr
  * 许多桌面壳只认真实鼠标；querySelector+click 会「步骤通过、靶机不动」。
  * 候选顺序：可见文本 / label / css。count() 为 0 立即换下一路，避免每路卡 3s。
  */
-export async function clickOnPage(page: Page | Frame, loc: Locator): Promise<void> {
+export async function clickOnPage(page: Page | Frame, loc: Locator, attempt?: ClickAttempt): Promise<void> {
   await withClickOnPage(page, loc, async (chosen, subjectSource, verifySelection) => {
     if (!subjectSource) return clickLocatedSubject(page, chosen);
     const hadHandler = await chosen.evaluate((node, source) => (0, eval)(source)(node),
@@ -370,27 +371,42 @@ export async function clickOnPage(page: Page | Frame, loc: Locator): Promise<voi
       return (${hadHandler ? CARD_CLICK_POINT_SOURCE : ELEMENT_CLICK_POINT_SOURCE})(pinned);
     }`;
     await pressOwnedPoint(page, chosen, inspect, verifySelection);
-  }, 'dispatch');
+  }, 'dispatch', attempt);
 }
 
 type ClickRecipient = Pick<PwLocator, 'evaluate' | 'evaluateHandle' | 'click' | 'hover' | 'scrollIntoViewIfNeeded' | 'screenshot'>;
 
 type ScopedClick = { scope: PwLocator; match: string; kind: 'named' | 'component' };
 
+/** Owned by a single execution attempt, including the pre-click screenshot. */
+export type ClickAttempt = {
+  pin?: Awaited<ReturnType<typeof pinScopedClick>>;
+  error?: ClickTargetError;
+  release?: () => Promise<void>;
+};
+
 // Label text forwards activation to its control. A nested native action handles its own press.
 const labelActivation = 'label,button,a[href],input,select,textarea,summary,details,audio[controls],video[controls]';
 
 /** Pin the match inside the scan. An index could refer to a different row by the next renderer call. */
 async function pinScopedClick(page: Page | Frame, { scope, match }: ScopedClick) {
-  const holder = await page.evaluateHandle(() => ({} as { subject: Element; control?: HTMLElement | null }));
+  const holder = await page.evaluateHandle(() => ({} as { subject: Element; node: Element; control?: HTMLElement | null }));
+  const verify = () => scope.evaluateAll((nodes, args) => {
+    const node = (0, eval)(args.match)(nodes, args.holder);
+    const subject = (0, eval)(args.owner)(node) || node;
+    // A stable label can start activating another control during hover.
+    const control = node.closest(args.labelActivation)?.control;
+    const pin = args.holder;
+    if (!pin.node) Object.assign(pin, { node, subject, control });
+    else if (node !== pin.node || subject !== pin.subject || control !== pin.control) {
+      throw new Error('CLICK: 定位所指的操作对象已变化');
+    }
+  }, { match, owner: DISCLOSURE_OWNER, holder, labelActivation });
   try {
-    await scope.evaluateAll((nodes, args) => {
-      const node = (0, eval)(args.match)(nodes);
-      args.holder.subject = (0, eval)(args.owner)(node) || node;
-      // A stable label can start activating another control during hover.
-      args.holder.control = node.closest(args.labelActivation)?.control;
-    }, { match, owner: DISCLOSURE_OWNER, holder, labelActivation });
-    return { subject: await holder.evaluateHandle(value => value.subject), holder };
+    await verify();
+    const subject = await holder.evaluateHandle(value => value.subject);
+    const release = async () => { await Promise.allSettled([subject.dispose(), holder.dispose()]); };
+    return { page, match, subject, verify, release };
   } catch (error) {
     await holder.dispose().catch(() => {});
     throw error;
@@ -398,27 +414,55 @@ async function pinScopedClick(page: Page | Frame, { scope, match }: ScopedClick)
 }
 
 /** Keep the selected object until the operation ends, even if neighboring rows are reordered. */
-export async function withClickOnPage<T>(page: Page | Frame, loc: Locator, use: (el: ClickRecipient, subjectSource?: string, verifySelection?: () => Promise<void>) => Promise<T>, purpose: 'dispatch' | 'preview' | 'inspect' = 'inspect'): Promise<T> {
+export async function withClickOnPage<T>(
+  page: Page | Frame,
+  loc: Locator,
+  use: (el: ClickRecipient, subjectSource?: string, verifySelection?: () => Promise<void>) => Promise<T>,
+  purpose: 'dispatch' | 'preview' | 'inspect' = 'inspect',
+  attempt?: ClickAttempt,
+): Promise<T> {
   const selected = hasExactClickSubject(loc) ? undefined : await resolveClickOnPage(page, loc);
   if (selected && 'scope' in selected) {
-    const { scope, match } = selected;
-    const { subject, holder } = await pinScopedClick(page, selected);
-    const verify = async () => {
-      const same = await scope.evaluateAll((nodes, args) => {
-        const node = (0, eval)(args.match)(nodes);
-        const control = node.closest(args.labelActivation)?.control;
-        return control === args.holder.control && ((0, eval)(args.owner)(node) || node) === args.holder.subject;
-      }, { match, owner: DISCLOSURE_OWNER, holder, labelActivation });
-      if (!same) throw new Error('CLICK: 定位所指的操作对象已变化');
+    const path = !!loc.xpath && !loc.css;
+    const scene = path && purpose !== 'inspect' ? attempt : undefined;
+    if (scene?.error) throw scene.error;
+    const rejectSelection = (error: unknown): never => {
+      if (!path) throw error;
+      const failure = new ClickTargetError(error);
+      // An ambiguous preview cannot become permission to click the last surviving row.
+      if (scene) scene.error = failure;
+      throw failure;
+    };
+    const pin = scene?.pin ?? await pinScopedClick(page, selected).catch(rejectSelection);
+    if (scene && purpose === 'preview') {
+      scene.pin = pin;
+      scene.release = async () => {
+        delete scene.pin;
+        delete scene.release;
+        await pin.release();
+      };
+    }
+    const verify = () => {
+      if (pin.page !== page || pin.match !== selected.match) rejectSelection(new Error('点击界面或定位已变化'));
+      return pin.verify().catch(rejectSelection);
     };
     try {
       // Only a real click waits. The pre-click picture must still show the disabled state.
       if (purpose === 'dispatch' && selected.kind === 'named') {
-        await subject.waitForElementState('enabled', { timeout: 4000 });
+        if (scene?.pin) await verify();
+        await pin.subject.waitForElementState('enabled', { timeout: 4000 });
       }
       await verify();
-      return await use(subject, 'pinned', verify);
-    } finally { await Promise.allSettled([subject.dispose(), holder.dispose()]); }
+      return await use(pin.subject, 'pinned', verify);
+    } catch (error) {
+      // A detach during the enabled wait or scroll can fail before the next scheduled check.
+      if (path && !(error instanceof ClickTargetError || error instanceof UnconfirmedActionError)) {
+        await verify();
+        // Even a still-disabled subject cannot be recovered by a generic first-match failure read.
+        if (purpose === 'dispatch') throw new ClickTargetError(error);
+      }
+      throw error;
+    } finally { if (scene?.pin !== pin) await pin.release(); }
   }
   if (selected) {
     const { locator, disclosure } = selected;
@@ -464,8 +508,10 @@ async function resolveClickOnPage(page: Page | Frame, loc: Locator): Promise<{ l
   const l = loc ?? {};
   // Keep the whole scoped query for the picture, the press and the checks on both sides of hover.
   // A missing or renamed row must never fall through to a different row or a page-wide label.
-  if (l.testId && !l.css && !l.xpath) {
-    return { scope: page.getByTestId(l.testId), kind: 'named', match: visibleSubjectSource(l) };
+  if (!l.css && (l.xpath || l.testId)) {
+    const scope = resolveLocator(page, l.xpath ? { xpath: l.xpath } : { testId: l.testId });
+    const clues = l.xpath ? { ...l, role: l.role || undefined, name: l.name || undefined } : l;
+    return { scope, kind: 'named', match: visibleSubjectSource(clues) };
   }
   const text = isNonActionableName(l.text ?? l.name) ? undefined : (l.text ?? l.name);
   const roleOk = !!l.role && !isNonActionableRole(l.role) && (l.role || '').toLowerCase() !== 'generic';
@@ -474,10 +520,7 @@ async function resolveClickOnPage(page: Page | Frame, loc: Locator): Promise<{ l
   //（主编辑器），把侧栏输入框的回放点飞。有可操作 name 时仍走 role+name。
   // presentation/none 绝不能 getByRole——Playwright 无该交互角色，步骤会直接失败。
   if (l.css) candidates.push(page.locator(l.css));
-  if (l.xpath) {
-    const xpath = l.xpath.startsWith('xpath=') ? l.xpath : `xpath=${l.xpath}`;
-    candidates.push(page.locator(xpath));
-  }
+  if (l.xpath) candidates.push(resolveLocator(page, { xpath: l.xpath }));
   if (l.testId) candidates.push(page.getByTestId(l.testId));
   if (roleOk && text) {
     candidates.push(resolveLocator(page, { role: l.role, name: text, textExact: l.textExact }));

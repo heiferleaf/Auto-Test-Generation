@@ -31,6 +31,7 @@ import {
   locatorToSelector,
   clickOnPage,
   withClickOnPage,
+  type ClickAttempt,
   fillOnPage,
   type TargetEntry,
   type TargetInfo,
@@ -45,7 +46,7 @@ import { captureFrameViewport } from './frame-screenshot';
 import { nativeSelectSource } from './native-select';
 import { selectFileOnPage } from './native-file';
 import { acquireActivity, assertIdle } from '../session/activity';
-import { currentRunTarget, insideRootRun, registerRunTargets, selectRunTarget } from '../session/run-context';
+import { currentRunTarget, currentStepResources, insideRootRun, registerRunTargets, selectRunTarget } from '../session/run-context';
 import { probeLiveCdpPort, parseCdpProbeList } from '../ui/cdp-port';
 import { resolveHostJudge } from '../vision/host';
 import { chooseFreePort, ownedBrowserEndpoint, requireRunningLauncher, spawnTargetProcess, TargetReadinessTimeout, waitForTargetReady } from './launch-process';
@@ -578,7 +579,7 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
     // 主窗口：Playwright 真实指针。许多 Electron 壳只认鼠标，DOM e.click() 会「调用成功、界面不动」。
     if (entry.page) {
       if (entry.frame) await assertEmbeddedAccess(entry.frame);
-      await clickOnPage(entry.frame || entry.page, loc);
+      await clickOnPage(entry.frame || entry.page, loc, currentStepResources<ClickAttempt>(this));
       return;
     }
     if (entry.target instanceof WebviewCdpTarget) {
@@ -1140,7 +1141,7 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
             if (page) {
               return withClickOnPage(entry.frame ?? page, loc, el => el.evaluate(
                 (element, source) => (0, eval)(source)(element), CLICK_HIGHLIGHT_PAINT,
-              ), requireHighlight ? 'preview' : 'inspect');
+              ), requireHighlight ? 'preview' : 'inspect', requireHighlight ? currentStepResources<ClickAttempt>(this) : undefined);
             }
             return entry.target.evaluate<boolean>(nativeClickSubjectSource(loc, `return (${CLICK_HIGHLIGHT_PAINT})(el);`));
           } : undefined);

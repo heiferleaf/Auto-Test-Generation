@@ -2,14 +2,14 @@
 // 设计依据：docs/design/design.md §6；错误需带 stepId，便于 CLI 输出结构化错误（§8-5）。
 
 import type { CdpAdapter } from '../cdp/adapter';
-import { UnconfirmedActionError } from '../cdp/action-outcome';
+import { ClickTargetError, UnconfirmedActionError } from '../cdp/action-outcome';
 import type { Assertion, Script, Step, Locator } from '../types/step';
 import { isLeafStep, isPureTimer } from '../types/step';
 import { runAssertion, runControlCondition, AssertionError } from './assert';
 import { invokeAction } from './actions';
 import { prepareScriptFiles } from './script-files';
 import type { AssertionContext } from '../vision/judge';
-import { withRootRun, withStepTarget } from '../session/run-context';
+import { withRootRun, withStepAttempt, withStepTarget } from '../session/run-context';
 import { ScriptError, validateRunnableScript } from '../script/validate';
 import { assertionFailureLocator, snapshotFailureSubject, type FailureSubject } from './failure-context';
 
@@ -119,19 +119,21 @@ async function runNode(adapter: CdpAdapter, node: Step, onStep: StepProgress, st
   // 叶子，或「原子顺序组」（spec §2.5：一步默认就是一个组，control.sequence 且无 children）：
   // 节点自身仍是可执行动作，不能当成空 sequence 跳过，否则录制步全部不跑。
   if (isLeafStep(node)) {
-    await onStep(node.id, 'running');
-    try {
-      await withStepTarget(adapter, node.target, !isPureTimer(node), async () => {
-        await runStep(adapter, node, state);
-        await onStep(node.id, 'pass');
-      });
-    } catch (err) {
-      // A binding failure happens before runStep can report its own action/condition phase.
-      recordFailure(state, node, 'target');
-      await onStep(node.id, 'fail');
-      throw withStepContext(err, node.id);
-    }
-    return;
+    const runLeaf = async () => {
+      await onStep(node.id, 'running');
+      try {
+        await withStepTarget(adapter, node.target, !isPureTimer(node), async () => {
+          await runStep(adapter, node, state);
+          await onStep(node.id, 'pass');
+        });
+      } catch (err) {
+        // A binding failure happens before runStep can report its own action/condition phase.
+        recordFailure(state, node, 'target');
+        await onStep(node.id, 'fail');
+        throw withStepContext(err, node.id);
+      }
+    };
+    return node.type === 'click' ? withStepAttempt(adapter, runLeaf) : runLeaf();
   }
   if (!ctrl) return;
   switch (ctrl.kind) {
@@ -241,17 +243,19 @@ async function runStep(adapter: CdpAdapter, step: Step, state: ExecutionState): 
       await checkExpectation(adapter, step.id, step.expect, state);
     }
   } catch (err) {
-    recordFailure(state, step, err instanceof UnconfirmedActionError ? 'action-acknowledgement' : phase, locator);
+    recordFailure(state, step, err instanceof UnconfirmedActionError ? 'action-acknowledgement' : phase, locator,
+      err instanceof ClickTargetError ? err.message : undefined);
     throw withStepContext(err, step.id);
   }
 }
 
 /** The first failure is the innermost executed one; surrounding groups cannot replace its object. */
-function recordFailure(state: ExecutionState, step: Step, phase: FailureSubject['phase'], locator?: Locator): void {
+function recordFailure(state: ExecutionState, step: Step, phase: FailureSubject['phase'], locator?: Locator, locatorError?: string): void {
   if (state.failureReported) return;
   state.failureReported = true;
   try {
-    state.onFailure?.(snapshotFailureSubject({ stepId: step.id, phase, target: step.target, locator }));
+    state.onFailure?.(snapshotFailureSubject({ stepId: step.id, phase, target: step.target, locator,
+      ...(locatorError ? { locatorError } : {}) }));
   } catch (error) {
     // Diagnostic consumers must not change the original execution error or cause chain.
     console.warn('[executor] 失败主题回调抛错（已忽略）:', error instanceof Error ? error.message : error);

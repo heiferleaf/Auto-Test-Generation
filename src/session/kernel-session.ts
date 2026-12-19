@@ -174,6 +174,11 @@ export class KernelSession {
       await withStepTarget(this.adapter, target, true, async () => {
         if (target) await this.adapter.selectTarget(target);
         scene.pngBase64 = (await this.captureRunScene(target ? { target } : undefined)).toString('base64');
+        if (confirmed?.locatorError) {
+          // The action could not confirm its subject. A generic read could now return a replacement.
+          scene.error = confirmed.locatorError;
+          return;
+        }
         if (unconfirmed) {
           scene.error = '失败阶段未确认，无法确定高亮对象；已保留失败截图';
           return;
