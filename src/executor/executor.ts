@@ -208,7 +208,8 @@ function ancestorsOf(steps: Step[], id: string): Set<Step> {
 
 /** Standalone assertions and action postconditions share the same judge and failure details. */
 async function checkExpectation(adapter: CdpAdapter, id: string, assertion: Assertion, state: ExecutionState): Promise<void> {
-  const result = await runAssertion(adapter, assertion, state.ctx);
+  const context = assertion.kind === 'textContains' ? { ...state.ctx, describeMismatch: true } : state.ctx;
+  const result = await runAssertion(adapter, assertion, context);
   if (!result.passed) {
     const why = result.reason ? `（${result.reason}）` : '';
     throw new AssertionError(id, `断言失败 @ step ${id}: ${assertion.kind}${why}`);

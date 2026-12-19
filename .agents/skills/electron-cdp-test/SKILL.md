@@ -15,7 +15,7 @@ description: >-
 
 **分清超时发生在哪一步。** 提示“鼠标移入等待超时，未按下”时，等待界面恢复后重新读取目标和业务状态，悬停可能已经展开了菜单。提示派发后结果未确认时，先核对本次记录，禁止自动重发。步骤缺图时从执行结果和软件内的回执判断业务状态。
 
-**找控件用 `page.snapshot`，读说明和回执用 `page.read_text({targetId})`。** 从 `app.list_targets` 取当前 id。先读初态，执行后再读同一界面，按本次对象和新增记录逐项对账。若 `truncated:true`，加 `locator` 缩小到唯一结果区。正文排除输入和草稿，可能包括屏外文字。已知回执可用 `page.waitUntil({targetId, kind:"textContains", value:receipt, timeoutMs:2000})`，也可限定结果区。需要看图时将 `page.screenshot` 的 PNG 显示为图片，避免打印编码。结果不明时保留现场，不再提交。
+**找控件用 `page.snapshot`，读说明和回执用 `page.read_text({targetId})`。** 从 `app.list_targets` 取当前 id。先读初态，执行后再读同一界面，按本次对象和新增记录逐项对账。若 `truncated:true`，加 `locator` 缩小到唯一结果区。正文排除输入和草稿，可能包括屏外文字。已知回执可用 `page.waitUntil({targetId, kind:"textContains", value:receipt, timeoutMs:2000})`，也可限定结果区。条件检查完整正文，不受 4000 码点预览上限影响。明确指向富文本编辑框的 `textContains` 只能证明填过内容，确认提交要定位到结果区。多个可见项或定位线索冲突时，重新观察并修正定位，不要补一次提交。需要看图时将 `page.screenshot` 的 PNG 显示为图片，避免打印编码。结果不明时保留现场，不再提交。
 
 **执行整稿前恢复界面初态。** 探索时打开了对话框，先检查是否已有提交回执或未保存内容。原生模态框后的控件即使 `visible=true` 也会显示 `enabled=false`。自绘遮罩可能仍显示启用。只在确认安全时通过软件的取消或返回收起弹层，再用 `page.snapshot` 复查弹层专有控件消失、首步目标可用。若不能恢复就说明阻塞，避免坐标强点、重复提交或把从中间接着做当作整稿跑通。
 

@@ -1,5 +1,5 @@
 // Shared browser/Node preflight: preserve editable drafts, reject invalid execution before any effect.
-import { SCRIPT_SCHEMAS, STEP_TYPES, STEP_SOURCES, CONTROL_KINDS, ASSERTION_KINDS, isLeafStep } from '../types/step';
+import { SCRIPT_SCHEMAS, STEP_TYPES, STEP_SOURCES, CONTROL_KINDS, ASSERTION_KINDS, isLeafStep, validTextLocator } from '../types/step';
 import { isValidBaselineName } from './baseline-name';
 import type { Script, Step, Assertion, Locator } from '../types/step';
 
@@ -113,6 +113,9 @@ function runnableAssertion(a: Assertion | undefined, path: string, stepId?: stri
       if (!hasLocator(a.locator)) fail(`${path}.locator`, '缺少有效定位', stepId);
       break;
     case 'textContains': case 'expr': case 'urlMatches':
+      if (a.kind === 'textContains' && a.locator && !validTextLocator(a.locator)) {
+        fail(`${path}.locator`, '包含未知或无效的正文定位条件', stepId);
+      }
       if (typeof a.value !== 'string' || a.value.length === 0 || (a.kind === 'expr' && !a.value.trim())) fail(`${path}.value`, '缺少有效期望值', stepId);
       if (a.kind === 'urlMatches') {
         const re = a.value.match(/^\/(.+)\/([a-z]*)$/);

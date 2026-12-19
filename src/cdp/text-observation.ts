@@ -1,9 +1,9 @@
-import type { Locator } from '../types/step';
+import { validTextLocator, type Locator } from '../types/step';
 
 export type TextRequest = { targetId: string; locator?: Locator };
 export type TextObservation = { text: string; truncated: boolean };
 export const TEXT_LIMIT = 4000;
-export const TEXT_CLUES = ['role', 'name', 'text', 'testId', 'css', 'xpath'];
+export { TEXT_CLUES } from '../types/step';
 
 function record(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value);
@@ -11,6 +11,23 @@ function record(value: unknown): value is Record<string, unknown> {
 
 function nonblank(value: unknown): value is string {
   return typeof value === 'string' && !!value.trim();
+}
+
+export type TextCondition = { matchesText: true } | { matchesText: false; input: true } |
+  { matchesText: false; sample: string | null };
+
+/** A malformed renderer reply is neither a failed condition nor permission to
+ * look elsewhere. Only the old snapshot-only adapter can lack this operation. */
+export function textConditionResult(raw: unknown): TextCondition {
+  if (record(raw)) {
+    if (typeof raw.readError === 'string') throw new Error(raw.readError);
+    if (raw.matchesText === true) return { matchesText: true };
+    if (raw.matchesText === false) {
+      if (raw.input === true) return { matchesText: false, input: true };
+      if (typeof raw.sample === 'string' || raw.sample === null) return { matchesText: false, sample: raw.sample };
+    }
+  }
+  throw new Error('读取正文失败，条件响应格式无效');
 }
 
 // The public MCP and the local bridge both receive untyped JSON. A misspelled scope
@@ -22,14 +39,7 @@ function parseRequest(raw: unknown): TextRequest {
   }
   const { targetId, locator } = raw;
   if (locator === undefined) return { targetId };
-  if (!record(locator) || !TEXT_CLUES.some(key => nonblank(locator[key]))) {
-    throw new Error('locator 需要至少一个有效定位条件');
-  }
-  for (const [key, value] of Object.entries(locator)) {
-    if (key === 'textExact' ? typeof value !== 'boolean' : !TEXT_CLUES.includes(key) || !nonblank(value)) {
-      throw new Error('locator 包含未知或无效的定位条件');
-    }
-  }
+  if (!record(locator) || !validTextLocator(locator)) throw new Error('locator 包含未知或无效的定位条件');
   return { targetId, locator };
 }
 

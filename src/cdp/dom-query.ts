@@ -368,7 +368,8 @@ function identityMatcherSource(exact: boolean, observation = false): string {
     let useFormName = false;
     const matchText = (actual, wanted) => loc.textExact ? actual === wanted : actual.includes(wanted);
     ${observation ? 'const visibleRegion = visibilityForPass(true), readRegion = observationReader();' : ''}
-    const matchesIdentity = node => {
+    const matchesIdentity = node => matchesClues(node, loc);
+    const matchesClues = (node, loc) => {
       if (loc.testId !== undefined && node.getAttribute('data-testid') !== loc.testId) return false;
       if (loc.role !== undefined && roleOf(node) !== loc.role) return false;
       if (loc.name !== undefined) {
@@ -460,6 +461,32 @@ export function componentClickSource(locator: Locator): string {
   }`;
 }
 
+// Diagnose only a failed compound lookup. Ignore clues with no visible matches,
+// but don't let a missing third clue hide a conflict between the first two.
+const CHECK_TEXT_CONFLICT = `
+  if (!el) {
+    const clues = ['css', 'xpath', 'testId', 'role', 'name', 'text'].filter(key => loc[key] !== undefined);
+    const candidates = key => {
+      if (key === 'css') return cssCandidates(loc.css).filter(visibleRegion);
+      if (key === 'xpath') return xpathNodes.filter(node => node.nodeType === 1 && visibleRegion(node));
+      const single = { [key]: loc[key], textExact: loc.textExact };
+      const matches = [];
+      for (const root of roots) for (const node of root.querySelectorAll('*')) {
+        if (matchesClues(node, single)) matches.push(node);
+      }
+      return matches;
+    };
+    useFormName = false;
+    let possible;
+    if (clues.length > 1) for (const key of clues) {
+      const nodes = candidates(key);
+      if (!nodes.length) continue;
+      possible = new Set(possible ? nodes.filter(node => possible.has(node)) : nodes);
+      if (!possible.size) throw new Error('LOCATOR_CONFLICT: 定位线索冲突，指向不同的可见对象');
+    }
+  }
+`;
+
 /** Resolve once in the renderer, then run a fixed internal operation on that exact element. */
 export function elementOperationSource(locator: Locator, operation: string, options?: {
   /** Enforce every semantic constraint even on a single structural match, without recorded-button fallback. */
@@ -487,6 +514,7 @@ export function elementOperationSource(locator: Locator, operation: string, opti
       throw new Error('LOCATOR_EMPTY: 需要元素定位');
     }
     let el = null;
+    ${options?.observeText ? 'let xpathNodes = [];' : ''}
     ${identityMatcherSource(!!exact, options?.observeText)}
     const cssCandidates = ${cssCandidatesSource(false)};
     const matchingCssCandidates = ${!options?.strictIdentity && hasRecordedButtonPosition(locator) ? recordedButtonCandidatesSource(locator, options?.visibleButton === true) : `() => {
@@ -520,6 +548,7 @@ export function elementOperationSource(locator: Locator, operation: string, opti
           throw error;
         }
         let nodes = Array.from({ length: matches.snapshotLength }, (_, i) => matches.snapshotItem(i));
+        ${options?.observeText ? 'xpathNodes = nodes;' : ''}
         ${options?.intersectXPath ? `
           const scoped = loc.css ? new Set(cssCandidates(loc.css)) : null;
           nodes = nodes.filter(node => node.nodeType === 1 && (!scoped || scoped.has(node)) && matchesIdentity(node));
@@ -565,6 +594,7 @@ export function elementOperationSource(locator: Locator, operation: string, opti
       }
     }
     ${options?.strictIdentity ? 'if (el && (el.nodeType !== 1 || !matchesIdentity(el))) el = null;' : ''}
+    ${options?.observeText ? CHECK_TEXT_CONFLICT : ''}
     ${options?.modalScope ? 'modal.require(el);' : ''}
     const visualStateOf = (node) => {
       const rect = node.getBoundingClientRect();
@@ -593,7 +623,7 @@ export function elementOperationSource(locator: Locator, operation: string, opti
 /** Resolve and read in one renderer turn. Bound the response here so large pages do
  * not travel over CDP, WebSocket or stdio, and never split a surrogate pair. */
 export function textObservationSource(locator?: Locator): string {
-  const observe = `
+  return renderedRegionSource(locator, `
     if (!el) throw new Error('读取正文时未找到符合定位的可见区域');
     const text = ${locator ? 'readRegion(el)' : 'renderedTextOf(el, true)'};
     let count = 0, end = 0;
@@ -602,7 +632,24 @@ export function textObservationSource(locator?: Locator): string {
       end += point.length;
     }
     return { text, truncated: false };
-  `;
+  `);
+}
+
+/** Match the complete visible text in the renderer. Only a bounded diagnostic
+ * crosses the transport on failure, and an input check never returns its draft. */
+export function textConditionSource(value: string, locator?: Locator): string {
+  return renderedRegionSource(locator, `
+    if (!el) return { matchesText: false, sample: null };
+    const input = ${locator ? 'isEditingHost(el)' : 'false'};
+    const text = ${locator ? 'input ? renderedTextOf(el, true, undefined, true) : readRegion(el)' : 'renderedTextOf(el, true)'};
+    const matchesText = text.includes(${JSON.stringify(value)});
+    if (matchesText || input) return { matchesText, input };
+    const end = text.codePointAt(159) > 0xffff ? 159 : 160;
+    return { matchesText, sample: text.length > end ? text.slice(0, end) + '…' : text };
+  `);
+}
+
+function renderedRegionSource(locator: Locator | undefined, observe: string): string {
   const read = locator ? elementOperationSource(locator, observe, {
     requireUnique: true, strictIdentity: true, intersectXPath: true, readRenderedText: true, observeText: true,
   }) : `(() => {
@@ -643,17 +690,10 @@ export function readElementSource(locator: Locator): string {
   `, { scopedExactText: true, preferVisibleSemantic: true });
 }
 
-/** A missing DOM target is an observation. Keep it distinct from a legacy adapter without this read. */
-export function readElementTextSource(locator: Locator): string {
-  return elementOperationSource(locator, `
-    return { renderedText: el?.nodeType === 1 ? renderedTextOf(el) : null };
-  `, { scopedExactText: true, readRenderedText: true, preferVisibleSemantic: true });
-}
-
 /** Read page text including open shadow roots, beyond the interactive snapshot's text limit. */
 export const READ_PAGE_TEXT_SOURCE = `(() => {
   ${RENDERED_TEXT_SOURCE}
-  return renderedTextOf(document.body || document.documentElement);
+  return renderedTextOf(document.body || document.documentElement, true);
 })()`;
 
 /** Enumerate the current target's interactive slice using the same identities as element queries. */

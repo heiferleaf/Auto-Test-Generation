@@ -49,6 +49,24 @@ export type Locator = {
   xpath?: string;
 };
 
+export const TEXT_CLUES: readonly string[] = ['role', 'name', 'text', 'testId', 'css', 'xpath'];
+
+// Validate at execution, not import. An unfinished locator can be edited, but a
+// misspelled or empty constraint must never broaden a read or select a branch.
+export function validTextLocator(locator: Record<string, unknown>): boolean {
+  let present = false;
+  for (const [key, value] of Object.entries(locator)) {
+    if (value === undefined) continue;
+    if (key === 'textExact') {
+      if (typeof value !== 'boolean') return false;
+    } else {
+      if (!TEXT_CLUES.includes(key) || typeof value !== 'string' || !value.trim()) return false;
+      present = true;
+    }
+  }
+  return present;
+}
+
 // 与 STEP_TYPES / CONTROL_KINDS 同风格：运行时常量为唯一真相源，类型由其反推。
 // 理由：断言 kind 会跨 WS/JSON 边界（bridge-server 校验、MCP 入参），
 // 只有类型则运行时查不到全集，新增 kind 时极易只改一处而漂移。

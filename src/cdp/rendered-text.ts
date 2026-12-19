@@ -10,7 +10,15 @@ export const RENDERED_TEXT_SOURCE = String.raw`
     const get = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'innerText')?.get;
     return get && el instanceof HTMLElement ? get.call(el) : el.textContent || '';
   }
-  function renderedTextOf(scope, omitEditors = false, pass) {
+  // Only a direct check of an editing host may inspect its draft. A formatted
+  // child also reports isContentEditable, and must not gain this exception.
+  function isEditingHost(scope) {
+    const editable = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'isContentEditable')?.get;
+    if (!(scope instanceof HTMLElement && scope.hasAttribute('contenteditable') && editable?.call(scope))) return false;
+    // A non-editable island ends the outer editor and can start a new host.
+    return !(scope.parentElement instanceof HTMLElement && editable.call(scope.parentElement));
+  }
+  function renderedTextOf(scope, omitEditors = false, pass, checkInput = false) {
     const styleOf = el => {
       if (!pass) return getComputedStyle(el);
       if (!pass.styles.has(el)) pass.styles.set(el, getComputedStyle(el));
@@ -21,7 +29,8 @@ export const RENDERED_TEXT_SOURCE = String.raw`
     const editable = omitEditors && Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'isContentEditable')?.get;
     const excludedFromObservation = el => el.hasAttribute('hidden') || el.getAttribute('aria-hidden')?.toLowerCase() === 'true' ||
       el.hasAttribute('inert') || ['input', 'textarea', 'select', 'option'].includes(el.localName) ||
-      (el instanceof HTMLElement && (editable?.call(el) || editContext?.call(el)));
+      (el instanceof HTMLElement && (editContext?.call(el) ||
+        (!checkInput && editable?.call(el))));
     const excludesText = (el, style) => el.localName === 'style' || el.localName === 'script' ||
       style.display === 'none' || style.opacity === '0' || style.contentVisibility === 'hidden' ||
       (omitEditors && excludedFromObservation(el));
@@ -57,7 +66,9 @@ export const RENDERED_TEXT_SOURCE = String.raw`
     }
     function inspectChildren(el) {
       const style = styleOf(el);
-      if (excludesText(el, style)) {
+      // This walk follows slots and open shadow roots. DOM contains() alone
+      // would miss independent editors projected into the outer draft.
+      if (excludesText(el, style) || (checkInput && el !== scope && isEditingHost(el))) {
         projected.set(el, null);
         return style.display !== 'none'; // native innerText already drops display:none descendants
       }

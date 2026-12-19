@@ -4,6 +4,13 @@
 > 项目约定见 [项目约定](../../AGENTS.md)。日常使用 `npm test` 启动默认回归，真机用例按环境开关启用，
 > 真机测试靠 `CODEBUDDY_LIVE=1` / `WORKBUDDY_LIVE=1` 环境变量开启，命令仍是 `npm test -- <文件>`。
 
+## 按真实回执执行后续步骤
+
+- 设置 `RECEIPT_CONDITIONS_LIVE=1` 和 `INDEPENDENT_CHROME_EXE`，运行 `test/receipt-conditions-live.browser.test.ts`。用主页面和同源子页核对提交、显示、登记的实际顺序，再删除提交步骤。另验超过 4000 码点的结果、编辑宿主、隐藏副本、定位缺失和歧义。设置 `INDEPENDENT_ORDER_ELECTRON` 后可在受控 Electron 重复这些检查。
+- 设置 `ATG_RENDERED_TEXT_ELECTRON`，运行 `test/receipt-conditions-guest.electron.test.ts`。使用主界面干扰记录和原生内嵌页独立状态，核对选择路径、循环次数、动作后置失败及实际按下和点击。未设置上述开关时真机测试跳过。
+- 默认运行 `test/receipt-conditions-transport.test.ts`。在正常匹配、读取异常和迟到响应间对照。仅暴露快照的旧适配器仍能对可见节点做有限判断。
+- 对嵌套编辑区分别核对内外层文字，整页不得读到两处输入。两条有效线索指向不同对象时，增加一条缺失线索也不能让脚本走备用分支。错误字段在执行前拒绝，不能在等待期内悄悄扩大范围。
+
 ## 读取未知回执
 
 - 默认运行 `test/read-text-contract.test.ts`，验证工具声明、两个 stdio 客户端共享工作台、并发读取、错误对象及读取失败。这里模拟页面布局，不能验证渲染效果。

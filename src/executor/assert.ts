@@ -7,7 +7,8 @@ import type { CdpAdapter, VisualCapable } from '../cdp/adapter';
 import type { Assertion, AssertionKind, Locator } from '../types/step';
 import { judgeOf, UnavailableVisionResult, type AssertionContext as JudgeContext, type VisionJudgeResult } from '../vision/judge';
 import { createOpenAICompatibleJudge } from '../vision/openai-compatible';
-import { READ_PAGE_TEXT_SOURCE, readElementTextSource } from '../cdp/dom-query';
+import { textConditionResult } from '../cdp/text-observation';
+import { textConditionSource } from '../cdp/dom-query';
 import { screenshotMatches } from './screenshot-assertion';
 
 export class AssertionError extends Error {
@@ -81,20 +82,23 @@ export const assertionHandlers: Record<AssertionKind, AssertionHandler> = {
       const label = hasLoc ? '指定元素文本' : '整页文本';
       return typeof text === 'string' ? label + '为「' + preview(text) + '」' : '取不到' + label;
     });
+    const result = await adapter.eval(textConditionSource(a.value ?? '', hasLoc ? loc : undefined));
+    if (adapter.readText || (result && typeof result === 'object' && ('readError' in result || 'matchesText' in result))) {
+      const reading = textConditionResult(result);
+      if (reading.matchesText) return { passed: true };
+      return observed(false, ctx, () => {
+        if ('input' in reading) return '指定编辑区的输入未匹配';
+        if (reading.sample === null) return '未找到指定的可见区域';
+        return (hasLoc ? '指定元素文本' : '整页文本') + '未匹配，当前为「' + (reading.sample || '(空)') + '」';
+      });
+    }
     if (hasLoc) {
-      const element = await adapter.eval(readElementTextSource(loc!));
-      if (element && typeof element === 'object' && 'renderedText' in element) {
-        return check(element.renderedText);
-      }
       // Older adapters may implement element queries without evaluating renderer expressions.
       const hit = await adapter.query(loc!);
       if (hit && typeof hit === 'object' && 'text' in hit && typeof hit.text === 'string') {
         return check('visible' in hit && hit.visible === false ? null : hit.text);
       }
-    } else {
-      const text = await adapter.eval(READ_PAGE_TEXT_SOURCE);
-      if (typeof text === 'string') return check(text);
-    }
+    } else if (typeof result === 'string') return check(result);
     // Older adapters may expose only semantic snapshots. This fallback cannot prove CSS/XPath hits.
     const nodes = await adapter.snapshot();
     const value = a.value ?? '';

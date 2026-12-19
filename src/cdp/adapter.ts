@@ -40,8 +40,8 @@ import { WebviewCdpTarget, type CdpTarget } from './webview-session';
 import { hasLongExactCaption } from './long-caption';
 import { assertEmbeddedAccess } from './embedded-frames';
 import { RecordingFrames } from './recording-frames';
-import { elementOperationSource, hasExactClickSubject, hasRecordedButtonPosition, READ_PAGE_TEXT_SOURCE, readElementSource, textObservationSource } from './dom-query';
-import type { TextRequest, TextObservation } from './text-observation';
+import { elementOperationSource, hasExactClickSubject, hasRecordedButtonPosition, readElementSource, textConditionSource, textObservationSource } from './dom-query';
+import { textConditionResult, type TextRequest, type TextObservation } from './text-observation';
 import { nativeClickPointReader, nativeClickSubjectSource } from './native-click';
 import { captureFrameViewport } from './frame-screenshot';
 import { nativeSelectSource } from './native-select';
@@ -643,16 +643,19 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
       const timeout = opts.durationMs ?? DEFAULT_WAIT_UNTIL_TIMEOUT_MS;
       const deadline = Date.now() + timeout;
       // Observe rendered page text once per poll. Hidden elements can expose their raw text through innerText.
-      const check = `(() => { const text = ${READ_PAGE_TEXT_SOURCE}; return typeof text === 'string' && text.includes(${JSON.stringify(opts.text)}); })()`;
+      const check = textConditionSource(opts.text);
       const interval = Math.min(200, Math.max(1, Math.floor(timeout / 2)));
       do {
-        const found = await target.evaluate<boolean>(check).catch(() => false);
+        const result = textConditionResult(await target.evaluate(check));
         const remaining = deadline - Date.now();
-        if (found && (timeout === 0 || remaining >= 0)) return;
+        if (result.matchesText) {
+          if (timeout === 0 || remaining >= 0) return;
+          throw new CdpError('CDP_WAIT_TIMEOUT', `等待文本「${opts.text}」超时，匹配在时限过后才返回`);
+        }
         if (remaining <= 0) break;
         await new Promise(resolve => setTimeout(resolve, Math.min(interval, remaining)));
       } while (Date.now() <= deadline);
-      throw new CdpError('CDP_WAIT_TIMEOUT', `等待文本「${opts.text}」超时`);
+      throw new CdpError('CDP_WAIT_TIMEOUT', `等待文本「${opts.text}」超时，正文中未出现该文本`);
     }
     if (opts.durationMs !== undefined) {
       await new Promise((r) => setTimeout(r, opts.durationMs));
