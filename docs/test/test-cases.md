@@ -4,6 +4,13 @@
 > 项目约定见 [项目约定](../../AGENTS.md)。日常使用 `npm test` 启动默认回归，真机用例按环境开关启用，
 > 真机测试靠 `CODEBUDDY_LIVE=1` / `WORKBUDDY_LIVE=1` 环境变量开启，命令仍是 `npm test -- <文件>`。
 
+## 发现原生下拉选项并完成真实选择
+
+- 运行 `npm test -- test/read-options-contract.test.ts test/select-contract.test.ts`。检查工具发现、参数与返回页约束、空值优先级，以及传输异常和不支持的旧端是否明确失败。
+- 设 `READ_OPTIONS_LIVE=1`，分别用 `INDEPENDENT_CHROME_EXE` 或 `INDEPENDENT_ORDER_ELECTRON` 指定程序，运行 `test/read-options.browser.test.ts` 和 `test/select-recorded-labels.browser.test.ts`。从快照中的控件开始，检查跨页重名、组禁用、隐藏项、弹窗、4000 码点边界、录制和定位冲突。观察每个表单实际选项、事件顺序、提交次数和软件回执。读取及失败的前置检查不得产生选择事件。另模拟软件在 change 时回退，脚本必须停在选择步。
+- 设 `ATG_RENDERED_TEXT_ELECTRON` 指向 Electron，运行 `test/read-options-guest.electron.test.ts`。比较主页面与独立 webview，覆盖同地址不同内容、同时读取、宿主隐藏和弹窗遮挡。读取后验证原页面仍可用，错误页面不得出现事件。
+- 独立给轻量模型一个条数超过快照预览的业务列表，安排同名且归属不同的可选项。只给任务和一次写入授权。核对有没有翻页、不试错地选对归属、取得新回执并留稿。再从空白和已有记录两种初态执行最终稿，用应用事件确认总提交次数。
+
 ## 从列表进入动态详情页
 
 `test/frame-business-target.test.ts` 验证整稿校验与工作台互通。启用 `FRAME_BUSINESS_TARGET_LIVE=1`，分别指定 `INDEPENDENT_CHROME_EXE` 或 `INDEPENDENT_ORDER_ELECTRON` 运行 `test/frame-business-target.browser.test.ts`。从没有详情子页的状态出发，至少两轮使用相同稿件，对照应用记录、分支走向及真实配图。故意放入相近编号和隐藏副本，再制造两条可见匹配、移除重建和标识变化。失败要查动作计数、步骤归属与现场来源。同一子页分别在悬停、聚焦、提交后或等待中切换业务行，核实没有误写、误读回执或继续操作。对照未切换时的单次写入。输入框聚焦后转为只读时立即停止，避免等另一条记录恢复可写。用 `test/frame-target-lifetime.test.ts` 模拟获取文档、宿主元素和内容 Frame 时卡住，逐个检查超时、资源回收、跨轮积压和新页恢复。另用未公开夹具考察 Agent 能否从列表开始探查、恢复初态并一次回放。

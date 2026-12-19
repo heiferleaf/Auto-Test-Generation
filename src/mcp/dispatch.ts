@@ -4,6 +4,7 @@
 import { readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import type { CdpAdapter, ScreenshotOptions, TargetInfo } from '../cdp/adapter';
+import { readTargetOptions } from '../cdp/option-observation';
 import { readTargetText } from '../cdp/text-observation';
 import { readTargetSnapshot } from '../cdp/adapter';
 import type { Assertion, Locator, Script, Step, StepType } from '../types/step';
@@ -212,6 +213,8 @@ export async function dispatchTool(name: string, rawArgs: unknown, deps: McpDeps
         }
         return ok(deps.adapter.listTargets());
       }
+      case 'page.read_options':
+        return ok(await readTargetOptions(deps.adapter, rawArgs));
       case 'page.read_text':
         return ok(await readTargetText(deps.adapter, rawArgs));
       case 'page.snapshot': {

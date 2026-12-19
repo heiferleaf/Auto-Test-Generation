@@ -26,6 +26,7 @@ export type RawCdpTarget = {
   title?: string;
   url?: string;
   webSocketDebuggerUrl?: string;
+  parentId?: string;
 };
 
 export type TargetInfo = {
@@ -60,6 +61,8 @@ export type TargetEntry = {
   page?: Page;
   /** 子页面的实际句柄，用于限定输入、点击和截图。 */
   frame?: Frame;
+  /** A native guest has a separate renderer. Null means the host could not be proven. */
+  guestHost?: Page | null;
 };
 
 /** A late attach or read cannot publish an identity after its budget or keep a session alive. */
@@ -240,6 +243,9 @@ export async function enumerateTargets(
             isMain: false,
           },
           target,
+          ...(raw.type?.toLowerCase() === 'webview' ? {
+            guestHost: raw.parentId && rawIdCounts.get(raw.parentId) === 1 ? pagesById.get(raw.parentId) ?? null : null,
+          } : {}),
         });
       }
     }

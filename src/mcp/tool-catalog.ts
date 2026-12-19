@@ -1,6 +1,7 @@
 // MCP Tool 注册表：名称与 design.md §6 / architecture §3-C 对齐。
 // 描述写行为（模型怎么调），不写需求编号。
 
+import { OPTION_ROWS, OPTION_POINTS } from '../cdp/option-observation';
 import { TEXT_CLUES, TEXT_LIMIT } from '../cdp/text-observation';
 import { STEP_TYPE_LIST } from '../script/io';
 
@@ -30,6 +31,15 @@ const locatorProp = {
   additionalProperties: true,
 };
 
+const observationLocator = (description: string) => ({
+  type: 'object', additionalProperties: false, description,
+  properties: {
+    ...Object.fromEntries(TEXT_CLUES.map(key => [key, { type: 'string', pattern: '\\S' }])),
+    textExact: { type: 'boolean', description: '对 name 和 text 使用完整匹配' },
+  },
+  anyOf: TEXT_CLUES.map(key => ({ required: [key] })),
+});
+
 // STEP_TYPE_LIST 从 script/io 复用（那里由 STEP_TYPES 生成）：
 // 全仓只有一处 join，描述与导入期校验不可能漂移。禁止在此手写字面量数组。
 
@@ -44,7 +54,7 @@ const SCRIPT_JSON_RULES =
   `步骤 type 是封闭集合，只接受: ${STEP_TYPE_LIST}；不在列表内的一律在导入期拒绝。`
   + `这是本平台自有的 Script JSON 格式，不是 Playwright API —— 不要写 press/type/dblclick/check/uncheck/tap 这类 Playwright 方法名。`
   + `唯一主界面可省略 target。点击后新建的同源详情子页可用 target:{frameText:"订单 A17"}，填 page.read_text 中持续可见的唯一业务整行，条件和动作分别指定。首次等 5 秒，target 内可加 timeoutMs。`
-  + `输入值用 fill，勾选用 click，下拉用 select，等待用 wait/waitUntil。`
+  + `输入值用 fill，勾选用 click，原生下拉先用 page.read_options，select 步骤的 params.value 填实际值或 params.optionText 填唯一显示标签，等待用 wait/waitUntil。`
   + `选择组用 control.kind="if" 和 control.condition，步骤的 children[0] 对应真，children[1] 对应假，可省略假分支。多步用 sequence 组。不要另写 thenChildren 或 elseChildren。`
   + `选择文件用 selectFile，定位唯一的 input[type=file]，params.files 填 ATG_TEST_FILE_ROOT 下的相对路径数组。另行检查软件内结果。`;
 
@@ -116,15 +126,20 @@ export const TOOL_DEFS: ToolDef[] = [
       type: 'object', required: ['targetId'], additionalProperties: false,
       properties: {
         targetId: { type: 'string', pattern: '\\S', description: 'app.list_targets 返回的当前界面 id' },
-        locator: {
-          type: 'object', additionalProperties: false,
-          description: '省略时读取该界面正文。多个条件须共同指向一个可见区域。',
-          properties: {
-            ...Object.fromEntries(TEXT_CLUES.map(key => [key, { type: 'string', pattern: '\\S' }])),
-            textExact: { type: 'boolean', description: '对 name 和 text 使用完整匹配' },
-          },
-          anyOf: TEXT_CLUES.map(key => ({ required: [key] })),
-        },
+        locator: observationLocator('省略时读取该界面正文。多个条件须共同指向一个可见区域。'),
+      },
+    },
+  },
+  {
+    name: 'page.read_options',
+    description:
+      `只读原生单选下拉框。返回 {disabled, options:[{label,value,group,disabled,selected}], nextOffset}。每页最多 ${OPTION_ROWS} 项、${OPTION_POINTS} 个码点。用 nextOffset 续读至 null。select 步骤按唯一实际值 params.value 或唯一显示标签 params.optionText 选择。再读取 selected，并另查业务回执。`,
+    inputSchema: {
+      type: 'object', required: ['targetId', 'locator'], additionalProperties: false,
+      properties: {
+        targetId: { type: 'string', pattern: '\\S', description: 'app.list_targets 返回的当前界面 id' },
+        locator: observationLocator('定位到唯一可见的原生单选 select'),
+        offset: { type: 'integer', minimum: 0, maximum: Number.MAX_SAFE_INTEGER, description: '从 0 开始的选项偏移' },
       },
     },
   },

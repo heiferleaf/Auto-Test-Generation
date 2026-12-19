@@ -1,4 +1,5 @@
 import type { CdpAdapter, ConnectOptions, TargetInfo, ScreenshotOptions, SelectOptions, CdpConnectionState, VisualCapable, VisualRect } from '../cdp/adapter';
+import type { OptionsRequest, OptionsPage } from '../cdp/option-observation';
 import type { TextRequest, TextObservation } from '../cdp/text-observation';
 import type { Script, Locator } from '../types/step';
 import type { InteractionEvent } from '../recorder/recorder';
@@ -69,6 +70,18 @@ export class WorkbenchAdapter implements CdpAdapter, VisualCapable {
     catch (error) {
       if (error instanceof Error && error.message === '未知方法: snapshotTarget') {
         throw new Error('当前工作台未支持指定界面的快照，请用更新后的版本重新启动工作台');
+      }
+      throw error;
+    }
+  }
+  async readOptions(request: OptionsRequest): Promise<OptionsPage> {
+    try { return await this.call('readOptions', request); }
+    catch (error) {
+      if (error instanceof RpcTransportError) {
+        throw new Error(`选项读取中断（${error.code}），请检查工作台连接`, { cause: error });
+      }
+      if (error instanceof Error && error.message === '未知方法: readOptions') {
+        throw new Error('当前工作台不支持读取选项，请用更新后的版本重新启动工作台');
       }
       throw error;
     }

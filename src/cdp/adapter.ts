@@ -45,7 +45,9 @@ import { elementOperationSource, hasExactClickSubject, hasRecordedButtonPosition
 import { textConditionResult, type TextRequest, type TextObservation } from './text-observation';
 import { nativeClickPointReader, nativeClickSubjectSource } from './native-click';
 import { captureFrameViewport } from './frame-screenshot';
-import { nativeSelectSource } from './native-select';
+import { bindGuestOperation } from './guest-owner';
+import { nativeSelectSource, nativeOptionsSource } from './native-select';
+import type { OptionsRequest, OptionsPage } from './option-observation';
 import { selectFileOnPage } from './native-file';
 import { acquireActivity, assertIdle } from '../session/activity';
 import { currentRunTarget, currentStepResources, insideRootRun, registerRunTargets, selectRunTarget, stepTargetVerifier } from '../session/run-context';
@@ -181,6 +183,7 @@ export interface CdpAdapter {
   snapshotTarget?(id: string): Promise<SerializedNode[]>;
   /** Read a single explicit renderer without changing the cursor used by other clients. */
   readText?(request: TextRequest): Promise<TextObservation>;
+  readOptions?(request: OptionsRequest): Promise<OptionsPage>;
   /** A complete query returns null for no match or a node with boolean visibility. */
   readonly completeElementQuery?: true;
   /** A remote owner can evaluate these conditions with its local adapter's actual capabilities. */
@@ -616,14 +619,16 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
     await entry.target.fill(this.selectorString(sel), value);
   }
 
-  private async evaluateAction(source: string): Promise<void> {
+  private async evaluateAction(source: string, entry = this.operationEntry()): Promise<void> {
     const verifyTarget = stepTargetVerifier(this);
     if (verifyTarget) await verifyTarget();
-    await actionReceipt(this.currentTarget().evaluate(source));
+    await actionReceipt(entry.target.evaluate(source));
   }
 
   async select(loc: Locator, option: string, options?: SelectOptions): Promise<void> {
-    await this.evaluateAction(nativeSelectSource(loc, option, options ?? undefined));
+    const entry = this.operationEntry();
+    const source = nativeSelectSource(loc, option, options ?? undefined);
+    await this.evaluateAction(await bindGuestOperation(entry, source), entry);
   }
 
   async selectFile(locator: Locator, files: readonly string[]): Promise<void> {
@@ -681,6 +686,15 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
 
   async snapshot(): Promise<SerializedNode[]> {
     return this.currentTarget().snapshot();
+  }
+
+  /** Bind the physical renderer without moving the observation cursor used by other clients. */
+  async readOptions({ targetId, locator, offset }: OptionsRequest): Promise<OptionsPage> {
+    const entry = this.operationEntry(targetId);
+    const source = await bindGuestOperation(entry, nativeOptionsSource(locator, offset));
+    const result = await entry.target.evaluate<OptionsPage | { readError: string }>(source);
+    if (result && 'readError' in result) throw new CdpError('CDP_READ_OPTIONS', result.readError);
+    return result;
   }
 
   async readText({ targetId, locator }: TextRequest): Promise<TextObservation> {

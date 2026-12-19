@@ -3,7 +3,7 @@ import { hasLongExactCaption, LONG_CAPTION_SUBJECT_SOURCE } from './long-caption
 import type { Locator } from '../types/step';
 import { EDIT_CONTEXT_VISUAL_OWNER_SOURCE } from './edit-context-visual-owner';
 import { TEXT_LIMIT } from './text-observation';
-import { RENDERED_TEXT_SOURCE } from './rendered-text';
+import { NATIVE_OBSERVATION_TEXT, RENDERED_TEXT_SOURCE } from './rendered-text';
 import { CLICK_HANDLER_SOURCE, CLICK_SUBJECT_SOURCE, DISCLOSURE_SUMMARY_SOURCE } from './click-handler';
 
 /** Follow only the recorder's tag-and-index child paths when native CSS stops at a shadow host. */
@@ -115,6 +115,17 @@ export function cssCandidatesSource(collectRoots: boolean): string {
 
 // Recording and observation run in separate renderer calls and must agree on a button's own name.
 const NAME_HELPERS = String.raw`
+  const indexLabels = roots => {
+    // Resolve each native label once instead of searching all labels for every control.
+    const labelsByControl = new Map();
+    for (const root of roots) for (const label of root.querySelectorAll('label')) {
+      const control = label.control;
+      if (!control) continue;
+      if (!labelsByControl.has(control)) labelsByControl.set(control, []);
+      labelsByControl.get(control).push(label);
+    }
+    return labelsByControl;
+  };
   const hasInputButtonCaption = el => el.localName === 'input' && /^(button|submit|reset)$/.test(el.type);
   const roleOf = (el) => {
     const explicit = el.getAttribute('role');
@@ -123,7 +134,7 @@ const NAME_HELPERS = String.raw`
     if (tag === 'button') return 'button';
     if (tag === 'a' && el.hasAttribute('href')) return 'link';
     if (tag === 'textarea') return 'textbox';
-    if (tag === 'select') return el.multiple ? 'listbox' : 'combobox';
+    if (tag === 'select') return el.hasAttribute('multiple') ? 'listbox' : 'combobox';
     if (tag === 'option') return 'option';
     if (tag === 'input') {
       const type = (el.type || 'text').toLowerCase();
@@ -137,22 +148,30 @@ const NAME_HELPERS = String.raw`
     }
     return undefined;
   };
+  // Chromium includes even hidden options in a wrapping label's innerText.
+  // Select identity must remain stable when its list or current choice changes.
+  const labelText = (el, label) => {
+    if (el.localName !== 'select') return textOf(label);
+    if (label.closest('select, option, optgroup')) return '';
+    return label.querySelector('select') ? contentName(label, true) : textOf(label);
+  };
   const referencedName = el => {
     const labelled = el.getAttribute('aria-labelledby');
     if (!labelled) return '';
     const scope = el.getRootNode();
     return labelled.split(/\s+/).map(id => {
       const label = scope.getElementById(id);
-      return label ? textOf(label) : '';
+      return label ? labelText(el, label) : '';
     }).join(' ').trim();
   };
   // A button's contents contribute text alternatives: a decorative icon can have visible text,
   // and an image can contribute its name without painting any text. Keep visible text independent.
-  const contentName = control => {
+  const contentName = (control, omitSelects = false) => {
     const parts = [];
     const collect = node => {
       if (node.nodeType === Node.TEXT_NODE) { parts.push(node.data); return; }
       if (node.nodeType !== Node.ELEMENT_NODE || Element.prototype.matches.call(node, '[aria-hidden="true"],[inert],script,style')) return;
+      if (omitSelects && node.localName === 'select') return;
       const style = getComputedStyle(node);
       if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') return;
       const spaced = style.display !== 'inline' || node.localName === 'br';
@@ -182,8 +201,8 @@ const NAME_HELPERS = String.raw`
     if (label !== null && ((!namedByContents && !inputButton) || label.trim())) return label;
     const labels = labelsByControl ? labelsByControl.get(el) : el.labels;
     if (labels && labels.length) {
-      const fromLabels = [...labels].map(textOf).join(' ').trim();
-      if (fromLabels || !inputButton) return fromLabels;
+      const fromLabels = [...labels].map(label => labelText(el, label)).join(' ').trim();
+      if (fromLabels || (!inputButton && el.localName !== 'select')) return fromLabels;
     }
     // An input action paints its explicit value as a caption. Editable fields can contain private data.
     if (inputButton && el.hasAttribute('value')) return el.getAttribute('value').replace(/\s+/g, ' ').trim();
@@ -191,6 +210,12 @@ const NAME_HELPERS = String.raw`
     if (namedByContents) return contentName(el) || el.getAttribute('title') || '';
     const explicit = el.getAttribute('alt') || el.getAttribute('title');
     if (explicit) return explicit;
+    // A select's option list is not its name. Retain the form key used by older recordings
+    // only when the control has no label, title or other accessible name.
+    if (el.localName === 'select') {
+      const key = el.getAttribute('name') || el.getAttribute('data-testid');
+      return key || '';
+    }
     // Text on html/body/container ancestors is not their accessible name.
     return roleOf(el) ? textOf(el).trim() : '';
   };
@@ -363,20 +388,22 @@ export function imageElementSource(locator: Locator, operation: string): string 
   });
 }
 
-function identityMatcherSource(exact: boolean, observation = false): string {
+function identityMatcherSource(exact: boolean, observation = false, renderedControl = false): string {
   return `
     let useFormName = false;
     const matchText = (actual, wanted) => loc.textExact ? actual === wanted : actual.includes(wanted);
     ${observation ? 'const visibleRegion = visibilityForPass(true), readRegion = observationReader();' : ''}
+    ${renderedControl ? 'const visibleControl = visibilityForPass(true), controlLabels = loc.name && indexLabels(roots);' : ''}
     const matchesIdentity = node => matchesClues(node, loc);
     const matchesClues = (node, loc) => {
       if (loc.testId !== undefined && node.getAttribute('data-testid') !== loc.testId) return false;
       if (loc.role !== undefined && roleOf(node) !== loc.role) return false;
       if (loc.name !== undefined) {
-        const name = nameOf(node);
+        const name = nameOf(node${renderedControl ? ', controlLabels' : ''});
         if (useFormName && name) return false;
         if (!matchText(useFormName ? node.getAttribute('name') || '' : name, loc.name)) return false;
       }
+      ${renderedControl ? 'if (!visibleControl(node)) return false;' : ''}
       ${observation ? 'if (!visibleRegion(node)) return false;' : ''}
       if (loc.text !== undefined && !matchText(${observation ? 'readRegion(node)' : exact ? 'renderedTextOf(node)' : 'textOf(node)'}, loc.text)) return false;
       return true;
@@ -493,6 +520,8 @@ export function elementOperationSource(locator: Locator, operation: string, opti
   strictIdentity?: boolean;
   /** Match the same visible, non-draft text that a scoped read can return. */
   observeText?: boolean;
+  /** Use native text and label sources and the same final visibility for every locator kind. */
+  controlReader?: string;
   /** Filter semantic actions to the current modal. Explicitly blocked destinations may never be redirected. */
   modalScope?: boolean;
   /** For element crops, combine XPath with the other clues before checking uniqueness. */
@@ -508,14 +537,16 @@ export function elementOperationSource(locator: Locator, operation: string, opti
     const requireUnique = ${options?.requireUnique === true};
     ${collectRootsSource()}
     ${DISCLOSURE_SUMMARY_SOURCE}
-    ${options?.observeText ? `const textOf = nativeObservationText; ${NAME_HELPERS} ${VISIBILITY_SOURCE}` : READ_HELPERS}
+    ${options?.observeText ? `const textOf = nativeObservationText; ${NAME_HELPERS} ${VISIBILITY_SOURCE}`
+      : options?.controlReader ? `${NATIVE_OBSERVATION_TEXT} ${options.controlReader}
+        ${NAME_HELPERS} ${VISIBILITY_SOURCE} const modal = (${MODAL_SCOPE_SOURCE})(document);` : READ_HELPERS}
     ${exact || options?.readRenderedText ? RENDERED_TEXT_SOURCE : ''}
     if (!['role','name','text','testId','css','xpath'].some(key => loc[key] !== undefined && loc[key] !== '')) {
       throw new Error('LOCATOR_EMPTY: 需要元素定位');
     }
     let el = null;
     ${options?.observeText ? 'let xpathNodes = [];' : ''}
-    ${identityMatcherSource(!!exact, options?.observeText)}
+    ${identityMatcherSource(!!exact, options?.observeText, !!options?.controlReader)}
     const cssCandidates = ${cssCandidatesSource(false)};
     const matchingCssCandidates = ${!options?.strictIdentity && hasRecordedButtonPosition(locator) ? recordedButtonCandidatesSource(locator, options?.visibleButton === true) : `() => {
       const candidates = cssCandidates(loc.css);
@@ -725,14 +756,7 @@ export const SNAPSHOT_COLLECT = `(() => {
   ${READ_HELPERS}
   const out = [];
   for (const root of roots) {
-    // Resolve each native label once instead of searching all labels for every control.
-    const labelsByControl = new Map();
-    for (const label of root.querySelectorAll('label')) {
-      const control = label.control;
-      if (!control) continue;
-      if (!labelsByControl.has(control)) labelsByControl.set(control, []);
-      labelsByControl.get(control).push(label);
-    }
+    const labelsByControl = indexLabels([root]);
     for (const el of candidatesByRoot.get(root) || []) {
       const rect = el.getBoundingClientRect();
       // Enumeration already holds the exact host. Its own ancestor chain is the only possible source of a box.

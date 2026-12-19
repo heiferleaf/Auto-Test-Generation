@@ -1,3 +1,10 @@
+export const NATIVE_OBSERVATION_TEXT = String.raw`
+  function nativeObservationText(el) {
+    const get = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'innerText')?.get;
+    return get && el instanceof HTMLElement ? get.call(el) : el.textContent || '';
+  }
+`;
+
 // This read-only source runs inside the selected renderer, including attached webviews.
 export const RENDERED_TEXT_SOURCE = String.raw`
   // A text locator may compare nested candidates. Reuse projection and ancestor
@@ -6,10 +13,7 @@ export const RENDERED_TEXT_SOURCE = String.raw`
     const pass = { included: new Set(), inspected: new Map(), projected: new Map(), styles: new Map() };
     return el => renderedTextOf(el, true, pass);
   }
-  function nativeObservationText(el) {
-    const get = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'innerText')?.get;
-    return get && el instanceof HTMLElement ? get.call(el) : el.textContent || '';
-  }
+  ${NATIVE_OBSERVATION_TEXT}
   // Only a direct check of an editing host may inspect its draft. A formatted
   // child also reports isContentEditable, and must not gain this exception.
   function isEditingHost(scope) {

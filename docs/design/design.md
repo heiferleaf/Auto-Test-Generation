@@ -120,6 +120,7 @@ Tool 是对已有内核的 1:1 封装（`src/mcp/dispatch.ts` 调 `src/index.ts`
 | Tool | 行为 |
 |---|---|
 | `page.snapshot` | 可交互节点。可选 `targetId`，默认当前目标。 |
+| `page.read_options` | 指定 `targetId` 和 `locator` 检查原生单选项，`offset` 可选。返回控件是否禁用、选项和续读偏移。详见[选项发现与回放](electron-coverage-and-replay.md#565-原生单选下拉框的发现与回放)。 |
 | `page.read_text` | 必填 `targetId`，可选 `locator` 限定唯一可见结果区。返回 `{text, truncated}`，排除编辑内容，最多 4000 个 Unicode 码点。详见[读取结果文字](electron-coverage-and-replay.md#555-读取当前软件的结果文字)。 |
 | `page.screenshot` | 返回 png base64；可选 highlight / 落盘。不改 Script schema。 |
 | `script.import` / `script.export` | 校验解析 / 序列化。 |

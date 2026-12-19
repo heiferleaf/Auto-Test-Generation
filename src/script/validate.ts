@@ -262,6 +262,7 @@ export function validateRunnableScript(v: unknown, fromStepId?: string): Script 
           if (s.type === 'fill' && p?.value === undefined) {
             fail(`${path}.params.value`, `步骤 ${s.id} 必须显式提供输入值，空串表示清空`, s.id);
           }
+          if (s.type === 'select' && !validTextLocator(s.locator!)) fail(`${path}.locator`, '下拉框定位条件无效', s.id);
           if (s.type === 'select' && p?.optionText === undefined && p?.value === undefined) fail(`${path}.params.optionText`, '缺少选项值', s.id);
           break;
         case 'wait':

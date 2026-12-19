@@ -9,6 +9,7 @@ import { WebSocketServer, type WebSocket } from 'ws';
 import type { IncomingMessage } from 'node:http';
 import { CdpError, PlaywrightCdpAdapter, readTargetSnapshot } from '../cdp/adapter';
 import { runAssertion } from '../executor/assert';
+import { readTargetOptions } from '../cdp/option-observation';
 import { readTargetText } from '../cdp/text-observation';
 import type { UiKernel } from './shell';
 import type { SharedRun } from '../session/shared-state';
@@ -18,7 +19,7 @@ import { importScript as loadScriptJson } from '../script/io';
 import { KernelSession } from '../session/kernel-session';
 import type { KernelAdapter, RunSceneOptions } from '../session/kernel-adapter';
 
-type RpcReq = { id: number; method: keyof UiKernel | 'loadScript' | 'session.state' | 'refreshTargets' | 'snapshotTarget' | 'readText' | 'playbackTrace'; args: unknown[] };
+type RpcReq = { id: number; method: keyof UiKernel | 'loadScript' | 'session.state' | 'refreshTargets' | 'snapshotTarget' | 'readText' | 'readOptions' | 'playbackTrace'; args: unknown[] };
 type RpcRes = { id: number; ok: true; result?: unknown } | { id: number; ok: false; error: string };
 /** 服务端主动推送消息（非请求/响应），用于录制增量事件、运行进度等。 */
 type WsEvent = { type: 'event'; event: string; data: unknown };
@@ -276,10 +277,12 @@ export function attachKernelBridge(
           send({ id: req.id, ok: true, result });
           return;
         }
-        if (method === 'readText') {
+        if (method === 'readText' || method === 'readOptions') {
           session.assertIdle();
-          if (!Array.isArray(req.args) || req.args.length !== 1) throw new Error('readText 需要一个读取请求');
-          const result = await readTargetText(adapter, req.args[0]);
+          if (!Array.isArray(req.args) || req.args.length !== 1) throw new Error(method + ' 需要一个读取请求');
+          const result = method === 'readOptions'
+            ? await readTargetOptions(adapter, req.args[0])
+            : await readTargetText(adapter, req.args[0]);
           send({ id: req.id, ok: true, result });
           return;
         }

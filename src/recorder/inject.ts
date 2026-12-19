@@ -205,6 +205,15 @@ const ATG_LOCATOR_HELPERS = `(() => {
   };
   window.__atgEncodeLocator = (node, inheritName, scopeAction = false) => {
     if (!node) return {};
+    // A selection must keep its own accessible label through a change of option.
+    // Use the same name as the snapshot for both recorded actions and picked controls.
+    if (node.localName === 'select') {
+      return {
+        name: nameOf(node)?.trim() || undefined,
+        testId: node.getAttribute('data-testid') || undefined,
+        css: window.__atgCssPath(node, scopeAction) || undefined,
+      };
+    }
     // A labelled toolbar or tablist describes the group. A native button owns its own action.
     const inputButton = hasInputButtonCaption(node);
     const nativeButton = scopeAction && inheritName && (node.localName === 'button' || inputButton);
