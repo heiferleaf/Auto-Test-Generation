@@ -1,3 +1,5 @@
+import { UnconfirmedActionError } from './action-outcome';
+
 /** ARIA interaction roles recognized by both recording and pointer hit testing. */
 export const ACTION_ROLES_SOURCE = `
   const actionRoles = new Set('button link menuitem menuitemcheckbox menuitemradio option radio checkbox switch tab treeitem textbox searchbox combobox slider spinbutton listbox menu menubar tablist toolbar tree grid gridcell row'.split(' '));
@@ -113,7 +115,7 @@ export async function acquireClickSubject<T>(read: () => Promise<T | null>, wait
 }
 
 /** Playwright may lose its reply after the application received a physical click. */
-export class UnconfirmedClickError extends Error {
+export class UnconfirmedClickError extends UnconfirmedActionError {
   constructor(cause: unknown) {
     const detail = cause instanceof Error ? cause.message : String(cause);
     super(`点击结果未确认，请先核查软件当前状态，勿自动重发。原始原因：${detail}`, { cause });

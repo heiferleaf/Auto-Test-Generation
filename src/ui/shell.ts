@@ -149,6 +149,14 @@ function technicalDetails(label: string, value: string): HTMLDetailsElement {
   return details;
 }
 
+/** 预览和编辑都按脚本顺序只读展示原始引用，文件目录由执行服务解析。 */
+function fileReferences(files: string[]): HTMLDetailsElement {
+  const details = technicalDetails(`测试文件（相对路径，共 ${files.length} 个）`, files.join('\n'));
+  details.classList.add('ui-shell-file-references');
+  details.open = true;
+  return details;
+}
+
 /** 沿用已导入条件所在字段，避免编辑低优先级副本导致执行结果仍是旧条件。 */
 function assertionEditPatch(step: Step, assertion: Assertion): Partial<Step> {
   return step.type !== 'waitUntil' && step.expect !== undefined
@@ -473,7 +481,7 @@ export class UiShell {
   private stepShots = new Map<string, { png: string; rect?: VisualRect }>();
   private invalidatedShots = new Map<string, string>();
   private missingRunShots = new Set<string>();
-  private stepHasRegion = new Map<string, boolean>();
+  private previewSteps = new Map<string, Step>();
   private renderedScriptKey?: string;
 
   // ---- 嵌入式点选录制（spec §2.3）----
@@ -1198,6 +1206,9 @@ export class UiShell {
         area.appendChild(this.editField(step, 'locator.role', '定位角色(role)', step.locator.role));
       }
       area.appendChild(this.renderLocatorPaths(step, step.locator, 'locator'));
+    }
+    if (step.type === 'selectFile' && step.params?.files?.length) {
+      area.appendChild(fileReferences(step.params.files));
     }
     // 参数：fill/select 的 value、wait 的 durationMs、waitUntil/assert 的 timeoutMs。
     const val = step.params?.value ?? (step.type === 'select' ? step.params?.optionText : undefined);
@@ -2367,7 +2378,11 @@ export class UiShell {
       if (status === 'running' || this.externalMode === 'running') context.textContent += ' · 已有配图，本轮配图待更新';
       else if (!status || status === 'pending') context.textContent += ' · 配图来源未确认';
     }
-    if (stepId && !failure && this.stepHasRegion.get(stepId) === false) context.textContent += ' · 无元素区域，高亮不适用';
+    const step = stepId ? this.previewSteps.get(stepId) : undefined;
+    if (step && !failure && !shotLocatorOf(step)) context.textContent += ' · 无元素区域，高亮不适用';
+    if (step?.type === 'selectFile' && step.params?.files?.length) {
+      context.appendChild(fileReferences(step.params.files));
+    }
   }
 
   private showStoredShot(stepId: string): void {
@@ -2987,9 +3002,9 @@ export class UiShell {
       this.sharedFailure = undefined;
     }
     this.renderedScriptKey = currentScriptKey;
-    this.stepHasRegion.clear();
-    for (const step of this.flattenSteps()) this.stepHasRegion.set(step.id, !!shotLocatorOf(step));
-    for (const id of this.invalidatedShots.keys()) if (!this.stepHasRegion.has(id)) this.invalidatedShots.delete(id);
+    this.previewSteps.clear();
+    for (const step of this.flattenSteps()) this.previewSteps.set(step.id, step);
+    for (const id of this.invalidatedShots.keys()) if (!this.previewSteps.has(id)) this.invalidatedShots.delete(id);
 
     // 持久横幅（演示模式/录制警告）：render 每次重建 DOM，故 banner 必须从实例字段重新渲染，
     // 否则 insertStep 等后续 render 会把它冲掉（此前 banner 在 render 外 prepend 即被此问题吞掉）。

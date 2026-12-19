@@ -8,12 +8,12 @@ import { DEFAULT_WAIT_UNTIL_TIMEOUT_MS } from '../types/step';
 import { runAssertion } from './assert';
 import type { AssertionContext } from '../vision/judge';
 
-// 第三参 ctx 可选：waitUntil 等动作内部会轮询断言，需要把宿主注入透传下去。
-// 放在末尾是为了不破坏现有 handler（注册表单参/双参写法照旧）。
+// 执行宿主提供判定器和预检过的本步文件。它们不写回脚本。
 export type ActionHandler = (
   adapter: CdpAdapter,
   step: Step & { type: Exclude<StepType, 'assert'> },
   ctx?: AssertionContext | null,
+  files?: readonly string[],
 ) => Promise<void>;
 
 const noLoc = (loc: Locator | undefined): Locator => {
@@ -33,6 +33,10 @@ export const actionHandlers: Record<Exclude<StepType, 'assert'>, ActionHandler> 
     const params = step.params ?? {};
     if (params.value !== undefined) await adapter.select(noLoc(step.locator), params.value);
     else await adapter.select(noLoc(step.locator), params.optionText ?? '', { by: 'label' });
+  },
+  selectFile: async (adapter, step, _ctx, files) => {
+    if (!adapter.selectFile || !files?.length) throw new Error(`步骤 ${step.id} 缺少可用的文件选择能力或已检查文件`);
+    await adapter.selectFile(noLoc(step.locator), files);
   },
   hover: async (adapter, step) => {
     await adapter.hover(noLoc(step.locator));
@@ -86,10 +90,11 @@ export async function invokeAction(
   adapter: CdpAdapter,
   step: Step & { type: Exclude<StepType, 'assert'> },
   ctx?: AssertionContext | null,
+  files?: readonly string[],
 ): Promise<void> {
   const handler = actionHandlers[step.type];
   if (!handler) {
     throw new Error(`未知步骤类型: ${step.type}`);
   }
-  await handler(adapter, step, ctx ?? null);
+  await handler(adapter, step, ctx ?? null, files);
 }

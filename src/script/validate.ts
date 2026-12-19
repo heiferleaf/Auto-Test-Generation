@@ -19,7 +19,7 @@ const PLAYWRIGHT_TYPE_HINTS: Readonly<Record<string, string>> = {
   dblclick: '双击请用 click 步骤（确需双击语义时用 eval 步骤派发 dblclick 事件）',
   tap: '触屏轻点请用 click 步骤',
   selectoption: '下拉选择请用 select 步骤（params.optionText 给选项文本）',
-  setinputfiles: '文件上传请用 eval 步骤',
+  setinputfiles: '选择附件请用 selectFile 步骤，params.files 填测试目录下的相对路径数组',
   goto: '页面导航请用 eval 步骤（如 location.href = ...）',
   reload: '页面刷新请用 eval 步骤（如 location.reload()）',
   goback: '后退请用 eval 步骤（如 history.back()）',
@@ -70,6 +70,18 @@ type Obj = Record<string, unknown>;
 const object = (v: unknown): v is Obj => v !== null && typeof v === 'object' && !Array.isArray(v);
 function fail(path: string, message: string, stepId?: string): never { throw new ScriptError(`script.${path} ${message}`, stepId); }
 function nonempty(v: unknown): v is string { return typeof v === 'string' && v.trim().length > 0; }
+
+// Drafts can move between hosts. Reject drive names, network paths, streams and directory traversal
+// before anything can persist a host path. Existence is checked only by the executing service.
+function validateFileReferences(files: unknown, path: string, id: string): void {
+  if (!Array.isArray(files) || !files.length) fail(path, `步骤 ${id} 文件列表必须是非空数组`, id);
+  for (const [index, file] of files.entries()) {
+    if (!nonempty(file) || /[:\x00-\x1f]/.test(file) ||
+        file.split(/[\\/]/).some(part => !part.trim() || part === '.' || part === '..')) {
+      fail(`${path}[${index}]`, `步骤 ${id} 文件必须使用测试目录下的相对路径，不能包含回退或空路径段`, id);
+    }
+  }
+}
 function optionalStrings(v: Obj, keys: string[], path: string, stepId?: string): void {
   for (const key of keys) if (v[key] !== undefined && typeof v[key] !== 'string') fail(`${path}.${key}`, '必须是字符串', stepId);
 }
@@ -165,6 +177,9 @@ export function validateScript(v: unknown): Script {
       if (s.expect !== undefined) assertion(s.expect, `${path}.expect`, id);
       if (s.params !== undefined) {
         if (!object(s.params)) fail(`${path}.params`, '必须是对象', id);
+        if (s.type === 'selectFile' && s.params.files !== undefined) {
+          validateFileReferences(s.params.files, `${path}.params.files`, id);
+        }
         optionalStrings(s.params, ['value', 'optionText', 'key', 'code'], `${path}.params`, id);
         for (const key of ['durationMs', 'timeoutMs']) duration(s.params[key], `${path}.params.${key}`, id);
         if (s.params.assertion !== undefined) assertion(s.params.assertion, `${path}.params.assertion`, id);
@@ -206,7 +221,8 @@ export function validateRunnableScript(v: unknown, fromStepId?: string): Script 
     if (isLeafStep(s)) {
       const p = s.params;
       switch (s.type) {
-        case 'click': case 'fill': case 'select': case 'hover':
+        case 'click': case 'fill': case 'select': case 'selectFile': case 'hover':
+          if (s.type === 'selectFile' && !p?.files?.length) fail(`${path}.params.files`, `步骤 ${s.id} 缺少测试文件`, s.id);
           if (!hasLocator(s.locator)) fail(`${path}.locator`, '缺少有效定位', s.id);
           if (s.type === 'fill' && p?.value === undefined) {
             fail(`${path}.params.value`, `步骤 ${s.id} 必须显式提供输入值，空串表示清空`, s.id);

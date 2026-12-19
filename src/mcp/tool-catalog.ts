@@ -42,7 +42,8 @@ const locatorProp = {
 const SCRIPT_JSON_RULES =
   `步骤 type 是封闭集合，只接受: ${STEP_TYPE_LIST}；不在列表内的一律在导入期拒绝。`
   + `这是本平台自有的 Script JSON 格式，不是 Playwright API —— 不要写 press/type/dblclick/check/uncheck/tap 这类 Playwright 方法名。`
-  + `键盘按键用 eval，输入值用 fill，勾选/双击/轻点用 click，下拉用 select，等待用 wait/waitUntil。`;
+  + `输入值用 fill，勾选用 click，下拉用 select，等待用 wait/waitUntil。`
+  + `选择文件用 selectFile，定位唯一的 input[type=file]，params.files 填 ATG_TEST_FILE_ROOT 下的相对路径数组。另行检查软件内结果。`;
 
 export const TOOL_DEFS: ToolDef[] = [
   {

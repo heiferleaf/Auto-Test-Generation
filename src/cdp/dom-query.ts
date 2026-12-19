@@ -254,6 +254,8 @@ export function exactClickOperationSource(locator: Locator, operation: string): 
 export function elementOperationSource(locator: Locator, operation: string, options?: {
   requireUnique?: boolean; scopedExactText?: boolean; readRenderedText?: boolean; visibleButton?: boolean; visibleSemanticOnly?: boolean;
   includeEditContextOwner?: boolean;
+  /** Enforce every semantic constraint even on a single structural match, without recorded-button fallback. */
+  strictIdentity?: boolean;
 }): string {
   const exact = options?.scopedExactText && hasScopedExactText(locator);
   return `(() => {
@@ -281,7 +283,7 @@ export function elementOperationSource(locator: Locator, operation: string, opti
       return true;
     };
     const cssCandidates = ${cssCandidatesSource(false)};
-    const matchingCssCandidates = ${hasRecordedButtonPosition(locator) ? recordedButtonCandidatesSource(locator, options?.visibleButton === true) : `() => {
+    const matchingCssCandidates = ${!options?.strictIdentity && hasRecordedButtonPosition(locator) ? recordedButtonCandidatesSource(locator, options?.visibleButton === true) : `() => {
       const candidates = cssCandidates(loc.css);
       // Older CSS paths can stand alone; a scoped exact label must still identify even a single candidate.
       return ${exact ? 'candidates.filter(node => visibleOf(node) && matchesIdentity(node))'
@@ -319,6 +321,7 @@ export function elementOperationSource(locator: Locator, operation: string, opti
         el = findMatch('[name]');
       }
     }
+    ${options?.strictIdentity ? 'if (el && (el.nodeType !== 1 || !matchesIdentity(el))) el = null;' : ''}
     const visualStateOf = (node) => {
       const rect = node.getBoundingClientRect();
       const owner = editContextVisualOwnerOf(node);

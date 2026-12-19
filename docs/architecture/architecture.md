@@ -37,7 +37,9 @@ F0 / §5.5 已确认的兼容扩展：`CdpAdapter.select(locator, option, { by?:
 
 真实断线还立即终止 capture 资源：每轮 RecordingCycle 持有收到的 history 与 interrupted 信号；stop 对本轮 drain 和中断竞速，捕获本轮 lease，不等待已失联的底层请求才释放。旧 drain/finally 按 cycle/Promise 身份检查，不能清新槽位或写新历史。pickGeneration 隔离旧命中，watch generation、AbortController 与重试 timer 集合防止迟到端点响应复活旧 watcher。KernelSession 仅把 recording/picking 退到 idle，running 仍由真实执行结果决定。桥的 captureEpoch 隔离旧 owner.close/stop/pick 回调；UI 本地 captureGeneration 忽略旧开始/停止响应，退订事件并保留收到的草稿，明确尾部未取回，不宣称完整录制。
 
-捕获断线收尾随目标 T 与已登记重试 R 为 O(T+R)，桥/UI 轮次判断 O(1)；历史占用随已收事件 E 增长。既有 mergeRecordingEvent 每次复制历史数组，累计录制合并仍可能 O(E²)，本批没有以正确性修复冒充该路径性能优化。2026-11-06 A14 增量：底层 webview CdpSession 增加握手 5s、请求 10s、上下文等待 2s 的内部期限；关闭/发送错误/超时统一结算一次并回收 pending 与 timer，派发后丢失确认标记结果不确定且不重发。上下文表只保存活动上下文，销毁与 cleared 事件即时失效；分段鼠标/文本操作已发生的部分副作用保留在错误原因。单请求结算 O(1)，终止 O(p+c)，空间 O(p+c)，p 为当前未结请求、c 为活动上下文。独立自有 WS 与实际 Node/tsx 探针不等同于所有真实 Electron webview 业务验收；长期 CPU/堆内存和全部取消竞态仍须独立验证。
+录制会话独占历史数组。每次追加或替换末次输入均摊 O(1)，无需复制历史。每轮 T 个界面和 B 个已返回事件使用 O(T+B) 临时空间，单窗口按原序读取，多窗口最坏 O(T+B log B) 时间。断线收尾还会清理 R 个待重试任务。界面计数扣除已合并的连续输入，采集时间仅用于本轮排序，不写入脚本。历史存储随输出步骤数和保留的文本总长增长。
+
+2026-11-06 A14 增量：底层 webview CdpSession 增加握手 5s、请求 10s、上下文等待 2s 的内部期限；关闭/发送错误/超时统一结算一次并回收 pending 与 timer，派发后丢失确认标记结果不确定且不重发。上下文表只保存活动上下文，销毁与 cleared 事件即时失效；分段鼠标/文本操作已发生的部分副作用保留在错误原因。单请求结算 O(1)，终止 O(p+c)，空间 O(p+c)，p 为当前未结请求、c 为活动上下文。独立自有 WS 与实际 Node/tsx 探针不等同于所有真实 Electron webview 业务验收；长期 CPU/堆内存和全部取消竞态仍须独立验证。
 
 录制时原生 submit 若已有 click 则按同一激活去重，有 submitter 则使用其真实控件；没有 submitter 时不猜测任意按钮，发出诊断并作为未覆盖交互。该防误操作修复不代表隐式 Enter/程序性提交已经具有完整录制表达，补齐行为和覆盖缺口仍按后续设计推进。
 
@@ -162,7 +164,7 @@ UI 壳是「人操作界面」，与内核（CDP 适配层 / 录制 / 执行器�
 **步骤模型（CFG 树，加法式升级 `src/types/step.ts`）**
 - `Step` 增加可选递归字段：`children?: Step[]`、`control?: { kind: 'sequence'|'if'|'while'; name?: string; condition?: Assertion; loopCount?: number }`。
   - `control.name`：组名（spec §2.5/D5）。UI 把每个节点当组操作，组名供人识别与 CFG 节点展示，非内部实现 id；可选，不参与执行语义。
-- 叶子步骤 = 现有 8 个 `StepType`（click/fill/select/wait/assert/hover/eval/snapshot）。
+- 叶子步骤与 `src/types/step.ts` 和执行器注册表一致，涵盖点击、填写、选项、文件选择、两种等待、断言、悬停、表达式与快照。
 - `assert` 复用为"选择组"的判断条件；`wait` 分 `wait(waitMs)` 与 `waitUntil(assertion,timeoutMs)`；`repeat` 由 `control.kind='while'` + `loopCount` 表达（循环体=children）。
 - `Script.steps` 仍为 `Step[]`（元素自身可带 children），旧脚本向后兼容。
 - schema 升到 `v2`（`SCRIPT_SCHEMA_V2`），`io.ts` 兼容 v1 扁平导入。
@@ -398,7 +400,9 @@ MCP 可为一次整稿执行请求 `includeProgress`。工作台桥把选项交�
 
 ### D. 步骤模型（概念）
 
-每步建议字段：id、type（click/fill/select/wait/assert/…）、locator（优先 role/name/text/testid）、params、expect（可选）、source（manual|agent|repaired）、meta（窗口/时间）。
+每步由 id、type、source 标识，按需带定位、参数、后置条件、分组和说明。字段契约见[统一步骤模型](../design/design.md)。
+
+文件选择遵循执行宿主的目录配置。浏览器与 MCP 共享的 `script/validate.ts` 只校验引用格式。持有 CDP 连接的 Node 进程在 `executor/script-files.ts` 中解析真实目录和链接、逐一试读、关闭句柄，按步骤 ID 保存本轮文件路径。只对不同引用做文件系统检查。绝对路径不进入 Script、进度或工作台 RPC。`cdp/native-file.ts` 在页面或 Frame 上固定一个真实输入节点，原生内嵌页复用同一定位条件并在 WebSocket 会话释放对象组。读取回执失败时不得再选一次。文件内容和业务效果由后续条件核对。
 
 ### E. 版本更新触发
 

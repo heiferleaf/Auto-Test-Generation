@@ -16,6 +16,7 @@ import { RENDERED_TEXT_SOURCE } from './rendered-text';
 import { elementOperationSource, READ_PAGE_TEXT_SOURCE, SNAPSHOT_COLLECT } from './dom-query';
 import { cropViewport, type CssBox } from './viewport-image';
 import { nativeFillSource } from './native-fill';
+import { dispatchFileSelection, prepareFileSelection } from './native-file';
 import type { Locator } from '../types/step';
 import { acquireClickSubject, hoverOwnedPoint, type ClickPoint } from './click-handler';
 
@@ -538,6 +539,26 @@ export class WebviewCdpTarget implements CdpTarget {
       ? (locator.startsWith('xpath=') ? { xpath: locator } : { css: locator })
       : locator;
     await this.evaluate(nativeFillSource(target, value));
+  }
+
+  async selectFile(locator: Locator, files: readonly string[]): Promise<void> {
+    const { expression, paths } = prepareFileSelection(locator, files);
+    const contextId = await this.resolveContext();
+    const objectGroup = 'atg-file-' + randomUUID();
+    try {
+      // Keep the object in this UI context. Only the browser command receives the host paths.
+      const { objectId } = rendererResult(await this.session.send('Runtime.evaluate', {
+        contextId, objectGroup, expression, returnByValue: false,
+      }));
+      if (!objectId) throw new Error('SELECT_FILE: 无法保留文件输入控件');
+      await dispatchFileSelection(async () => {
+        const reply = await this.session.send('DOM.setFileInputFiles', { objectId, files: paths });
+        if (!reply || typeof reply !== 'object') throw new Error('缺少浏览器确认');
+      });
+    } finally {
+      // Failed renderer lookups may also hold an exception object in the group.
+      await this.session.send('Runtime.releaseObjectGroup', { objectGroup }).catch(() => undefined);
+    }
   }
 
   dispose() {

@@ -5,7 +5,7 @@
 // 理由：TS 联合类型在运行时不存在，跨进程边界校验（bridge-server）必须有运行时值可查。
 // 若各自维护"联合类型 + 校验用字面量数组"，新增类型时极易只改一处而漂移（OCP 风险）。
 export const STEP_TYPES = [
-  'click', 'fill', 'select', 'wait',
+  'click', 'fill', 'select', 'selectFile', 'wait',
   'assert', 'hover', 'eval', 'snapshot',
   'waitUntil', 'repeat',
 ] as const;
@@ -83,6 +83,7 @@ export type Step = {
   params?: {
     value?: string;            // fill 文本 / select option
     optionText?: string;       // select
+    files?: string[];          // selectFile，按选择顺序保存测试目录下的相对引用
     durationMs?: number;       // wait
     timeoutMs?: number;        // waitUntil 等待条件成立的超时
     key?: string;              // wait 文本/键

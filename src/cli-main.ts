@@ -88,6 +88,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
         return 0;
       }
       console.error(`❌ 执行失败，失败步骤: ${result.failedStepId ?? '(未知)'}`);
+      if (result.error) console.error(result.error);
       return 1;
     }
 

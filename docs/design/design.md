@@ -68,7 +68,9 @@
 
 所有模式共用 `src/types/step.ts`。schema 可以是 `electron-auto-test/step/v1` 或 `v2`；`io.ts` 兼容扁平 v1。步骤可带递归 `children` 与 `control.kind`（`sequence` / `if` / `while`），这是 CFG 与执行器已经在用的加法扩展，不是新文件格式。
 
-叶子类型：`click` `fill` `select` `wait` `assert` `hover` `eval` `snapshot` `waitUntil` `repeat`。`repeat` 必须作为带 `children` 的循环组出现，不能当叶子执行。
+叶子类型包括 `click`、`fill`、`select`、`selectFile`、`wait`、`assert`、`hover`、`eval`、`snapshot` 和 `waitUntil`。`repeat` 必须作为带 `children` 的循环组出现。
+
+`selectFile` 使用 `params.files` 保存相对引用。执行宿主先打开整稿涉及的每个测试文件，确认可读后释放句柄，再按业务顺序选择文件。派发回执缺失时停止后续步骤，本轮状态为 `unknown`。详见[文件选择与结果核对](electron-coverage-and-replay.md#510-通过业务附件检验操作覆盖)。
 
 定位 `Locator`：优先 `role` + `name` / `text` / `testId`，脆了再 `css` / `xpath`。回放不要用某一款 App 的 class 当知识。
 
@@ -90,7 +92,7 @@
 
 入口：`package.json` 的 `npm run mcp` → `src/mcp/main.ts`。Codex 项目配置为 `.codex/config.toml`，`command` 为 `npm`、`args` 为 `["--silent", "run", "mcp"]`。打开克隆根目录使用；npm 可从项目子目录向上找到 `package.json`，并在包根执行脚本，因此不用写死 cwd 或本机 Desktop 路径。`--silent` 避免 npm 启动横幅进入协议输出。stdout 只给 JSON-RPC，诊断打 stderr。
 
-Windows 手动入口 `scripts/launch-workbuddy.cmd` 与 `scripts/launch-codebuddy.cmd` 按目标名称调用同一启动程序，与 MCP 共用安装发现、端口选择、CDP 就绪及进程归属检查。成功时输出本次实例的实际调试地址，并将控制权交还调用方，应用保持运行供后续 `app.connect` 接入。失败时保留具体原因并返回非零退出码。可分别用 `WORKBUDDY_EXE` 或 `CODEBUDDY_EXE` 指定安装位置，用 `CDP_PORT` 指定端口。
+Windows 手动入口 `scripts/launch-vscode.cmd`、`scripts/launch-workbuddy.cmd` 与 `scripts/launch-codebuddy.cmd` 按目标名称调用同一启动程序，与 MCP 共用安装发现、端口选择、CDP 就绪及进程归属检查。成功时输出本次实例的实际调试地址，并将控制权交还调用方，应用保持运行供后续 `app.connect` 接入。失败时保留具体原因并返回非零退出码。可分别用 `VSCODE_EXE`、`WORKBUDDY_EXE` 或 `CODEBUDDY_EXE` 指定安装位置，用 `CDP_PORT` 指定端口。
 
 CodeBuddy 通过 `.codebuddy/mcp.json` 在工作区根目录启动同一服务。详细 Codex 接入步骤见 `docs/architecture/architecture.md` §3-C。
 

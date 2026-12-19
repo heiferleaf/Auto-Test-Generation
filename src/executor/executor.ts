@@ -2,11 +2,12 @@
 // 设计依据：docs/design/design.md §6；错误需带 stepId，便于 CLI 输出结构化错误（§8-5）。
 
 import type { CdpAdapter } from '../cdp/adapter';
-import { UnconfirmedClickError } from '../cdp/click-handler';
+import { UnconfirmedActionError } from '../cdp/action-outcome';
 import type { Assertion, Script, Step, Locator } from '../types/step';
 import { isLeafStep, isPureTimer } from '../types/step';
 import { runAssertion, runControlCondition, AssertionError } from './assert';
 import { invokeAction } from './actions';
+import { prepareScriptFiles } from './script-files';
 import type { AssertionContext } from '../vision/judge';
 import { withRootRun, withStepTarget } from '../session/run-context';
 import { ScriptError, validateRunnableScript } from '../script/validate';
@@ -46,6 +47,7 @@ type ExecutionState = {
   onFailure?: (subject: FailureSubject) => void;
   failureReported: boolean;
   ctx: AssertionContext | null;
+  files: ReadonlyMap<string, readonly string[]>;
 };
 
 /** Internal CLI entry: retain the actual failing phase without changing public errors or JSON. */
@@ -59,6 +61,7 @@ export async function runScriptWithFailureSubject(
 ): Promise<void> {
   validateRunnableScript(script, fromStepId);
   return withRootRun(adapter, async () => {
+    const files = await prepareScriptFiles(script, typeof adapter.selectFile === 'function');
     // 进度上报是辅助能力：订阅方回调抛错不得中断脚本执行。
     const report: StepProgress = onStep
       ? async (id, st) => {
@@ -71,7 +74,7 @@ export async function runScriptWithFailureSubject(
       : () => {};
     // started：未指定 fromStepId 时一开始就执行；指定后等到前序命中该 id 才开始。
     const state: ExecutionState = {
-      started: fromStepId === undefined, fromStepId, onFailure, failureReported: false, ctx: ctx ?? null,
+      started: fromStepId === undefined, fromStepId, onFailure, failureReported: false, ctx: ctx ?? null, files,
     };
     for (const step of script.steps) {
       await runNode(adapter, step, report, state);
@@ -219,14 +222,14 @@ async function runStep(adapter: CdpAdapter, step: Step, state: ExecutionState): 
     // Dispatch once before observing the result. A failing postcondition must never resubmit an action.
     phase = step.type === 'waitUntil' ? 'wait-condition' : 'action';
     locator = step.type === 'waitUntil' ? assertionFailureLocator(step.params?.assertion) : step.locator;
-    await invokeAction(adapter, step as Step & { type: Exclude<Step['type'], 'assert'> }, state.ctx);
+    await invokeAction(adapter, step as Step & { type: Exclude<Step['type'], 'assert'> }, state.ctx, state.files.get(step.id));
     if (step.expect) {
       phase = 'postcondition';
       locator = assertionFailureLocator(step.expect);
       await checkExpectation(adapter, step.id, step.expect, state);
     }
   } catch (err) {
-    recordFailure(state, step, err instanceof UnconfirmedClickError ? 'click-acknowledgement' : phase, locator);
+    recordFailure(state, step, err instanceof UnconfirmedActionError ? 'action-acknowledgement' : phase, locator);
     throw withStepContext(err, step.id);
   }
 }

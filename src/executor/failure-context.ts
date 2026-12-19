@@ -4,7 +4,7 @@ import type { RunResult } from '../types/run';
 /** Internal execution evidence; it is not part of the script or wire result. */
 export type FailureSubject = Readonly<{
   stepId: string;
-  phase: 'target' | 'action' | 'click-acknowledgement' | 'assertion' | 'wait-condition' | 'postcondition' | 'branch-condition';
+  phase: 'target' | 'action' | 'action-acknowledgement' | 'assertion' | 'wait-condition' | 'postcondition' | 'branch-condition';
   target?: string;
   locator?: Readonly<Locator>;
 }>;

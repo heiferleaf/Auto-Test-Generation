@@ -110,7 +110,7 @@ export class KernelSession {
         run.result = result;
         const subject = failureSubjectOf(result);
         run.status = result.ok ? 'passed' : 'failed';
-        if (subject?.phase === 'click-acknowledgement') run.status = 'unknown';
+        if (subject?.phase === 'action-acknowledgement') run.status = 'unknown';
         if (result.error) run.error = run.error ? `${result.error}；${run.error}` : result.error;
         if (!result.ok && result.failedStepId) run.failure = await this.failureScene(script, result.failedStepId, subject);
         // Bind the reply to its own completed run before publishing idle to the next caller.

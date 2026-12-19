@@ -38,6 +38,7 @@ import { hasExactClickSubject, hasRecordedButtonPosition, READ_PAGE_TEXT_SOURCE,
 import { nativeClickPointReader, nativeClickSubjectSource } from './native-click';
 import { captureFrameViewport } from './frame-screenshot';
 import { nativeSelectSource } from './native-select';
+import { selectFileOnPage } from './native-file';
 import { acquireActivity, assertIdle } from '../session/activity';
 import { currentRunTarget, insideRootRun, registerRunTargets, selectRunTarget } from '../session/run-context';
 import { probeLiveCdpPort, parseCdpProbeList } from '../ui/cdp-port';
@@ -162,6 +163,8 @@ export interface CdpAdapter {
   click(loc: Locator): Promise<void>;
   fill(loc: Locator, value: string): Promise<void>;
   select(loc: Locator, option: string, options?: SelectOptions): Promise<void>;
+  /** Only the local executor passes preflighted absolute paths to the browser owner. */
+  selectFile?(locator: Locator, files: readonly string[]): Promise<void>;
   hover(loc: Locator): Promise<void>;
   wait(opts: { text?: string; durationMs?: number }): Promise<void>;
   eval(code: string): Promise<unknown>;
@@ -582,6 +585,13 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
 
   async select(loc: Locator, option: string, options?: SelectOptions): Promise<void> {
     await this.currentTarget().evaluate(nativeSelectSource(loc, option, options ?? undefined));
+  }
+
+  async selectFile(locator: Locator, files: readonly string[]): Promise<void> {
+    const entry = this.operationEntry();
+    if (entry.page) return selectFileOnPage(entry.frame ?? entry.page, locator, files);
+    if (entry.target instanceof WebviewCdpTarget) return entry.target.selectFile(locator, files);
+    throw new CdpError('SELECT_FILE', '该界面不支持直接选择文件');
   }
 
   async hover(loc: Locator): Promise<void> {

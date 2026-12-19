@@ -15,6 +15,7 @@ export const TYPE_LABEL: Record<StepType, string> = {
   click: '点击',
   fill: '填充',
   select: '选择',
+  selectFile: '选择文件',
   wait: '等待',
   assert: '断言',
   hover: '悬停',
@@ -86,6 +87,14 @@ function actionBody(step: Step, format: LabelText): string {
   }
   const loc = describeLocator(step.locator, format);
   if (step.type === 'fill' && step.params?.value !== undefined) return `${loc} = ${JSON.stringify(format(step.params.value))}`.trim();
+  if (step.type === 'selectFile') {
+    const files = step.params?.files;
+    const target = loc || '未选择文件控件';
+    if (!files?.length) return `${target} · 未设置文件`;
+    const first = files[0];
+    const name = first.slice(Math.max(first.lastIndexOf('/'), first.lastIndexOf('\\')) + 1);
+    return `${target} · ${format(name)}${files.length > 1 ? ` 等 ${files.length} 个文件` : ''}`;
+  }
   if (step.type === 'select') {
     const value = step.params?.value;
     const option = value ?? step.params?.optionText;
