@@ -327,3 +327,66 @@ it('Agent 执行成功的整页判断配图不框旧控件，失败现场也不�
   expect(app.photos).toEqual(conditions.map(() => ({ target: 'orders' })));
   expect(app.regions).toEqual([]);
 });
+
+it.each([false, true])('导入配图后改定位并删步，首步失败不恢复后续旧图，双主窗口=%s', async two => {
+  const app = await workbench(two);
+  const submit = { role: 'button', name: '提交订单' };
+  const first: Step = { ...action, target: 'orders', locator: submit, expect: { kind: 'titleIs', value: '提交成功' } };
+  const edit = { ...action, id: 'edit', locator: { ...button, name: '旧记录' } };
+  const removed = { ...action, id: 'removed', locator: { ...button, name: '私密备注' } };
+  const imported = {
+    ...script([first, edit, removed, end]),
+    shots: {
+      open: dataUrl(png('red-2x1-deflated')), edit: dataUrl(historical),
+      removed: dataUrl(png('red-half-alpha-2x1')), details: dataUrl(guest),
+    },
+  };
+  app.control('import').click();
+  const input = app.doc.querySelector<HTMLInputElement>('[data-import-file]')!;
+  Object.defineProperty(input, 'files', { value: [{ name: 'orders.json', text: async () => JSON.stringify(imported) }] });
+  input.dispatchEvent(new Event('change', { bubbles: true }));
+  await vi.waitFor(() => expect(app.card(edit.id)).toBeTruthy());
+  expect(app.preview(edit.id)).toBe(imported.shots.edit);
+  app.renameSelected('新记录');
+  expect(app.preview(removed.id)).toBe(imported.shots.removed);
+  app.control('edit').click();
+  app.control('remove').click();
+
+  const updated = two ? undefined : dataUrl(host);
+  const checkDraft = (draft: Script) => {
+    expect.soft(draft.steps.map(step => step.id)).toEqual([first.id, edit.id, end.id]);
+    expect.soft(draft.steps[1].locator?.name).toBe('新记录');
+    expect.soft(draft.shots?.edit).toBe(updated);
+    expect.soft(draft.shots?.removed).toBeUndefined();
+    expect.soft(draft.shots?.details).toBe(imported.shots.details);
+  };
+  checkDraft(await app.exported());
+
+  // Observe the submitted JSON before the shared session starts replacing executed steps' images.
+  const wire = vi.spyOn(WebSocket.prototype, 'send');
+  try {
+    app.control('run-all').click();
+    await vi.waitFor(() => {
+      expect(app.card(first.id).dataset.cfgStatus).toBe('fail');
+      expect(app.control('run-all').disabled).toBe(false);
+    });
+    const runs = wire.mock.calls.flatMap(([raw]) => {
+      if (typeof raw !== 'string') return [];
+      const message = JSON.parse(raw);
+      return message.method === 'playback' ? [message.args[0] as Script] : [];
+    });
+    expect(runs).toHaveLength(1);
+    checkDraft(runs[0]);
+  } finally {
+    wire.mockRestore();
+  }
+
+  expect(app.state().run).toMatchObject({ status: 'failed', result: { ok: false, failedStepId: first.id } });
+  expect(app.state().run?.steps).toEqual({ open: 'fail' });
+  checkDraft(app.state().script!);
+  expect(app.card(edit.id).dataset.cfgStatus).toBe('pending');
+  expect.soft(app.preview(edit.id)).toBe(updated);
+  expect(app.preview(end.id)).toBe(imported.shots.details);
+  checkDraft(await app.exported());
+  expect(app.clicked).toEqual([submit]);
+});

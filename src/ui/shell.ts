@@ -524,6 +524,10 @@ export class UiShell {
     };
     // M3-R5：以当前脚本在 main 分支建首个提交（版本库入口，不可变）。
     this.versionStore = createStore(this.script, 'init');
+    if (opts.script?.shots) {
+      this.hydrateShots(parseShotsMap(opts.script));
+      this.indexPreviewSteps();
+    }
     // 在 UiShell 内部挂**一处**事件委托：列表项点击 → 选中/多选（反向联动），
     // 不依赖 app.ts。用 closest 就近命中，兼容点击列表项内部文字。
     this.mount.addEventListener('click', (e) => {
@@ -885,7 +889,14 @@ export class UiShell {
       field.disabled = editingLocked || (field.hasAttribute('data-target-select') && this.recording);
     }
   }
-  getScript(): Script { return this.script; }
+
+  /** Playback and export must agree on the edited draft, including unexecuted steps.
+   * Only the current cache knows which imported images have been retired or replaced. */
+  getScript(): Script {
+    const shots = this.shotsPayload();
+    const { shots: _imported, ...draft } = this.script;
+    return Object.keys(shots).length ? { ...draft, shots } : draft;
+  }
 
   // ---- 连接 ----
 
@@ -2547,10 +2558,7 @@ export class UiShell {
   // ---- 导入 / 导出 ----
 
   exportScript(): string {
-    const shots = this.shotsPayload();
-    const { shots: _ignored, ...rest } = this.script;
-    const payload = Object.keys(shots).length > 0 ? { ...rest, shots } : rest;
-    return ScriptEditor.save(payload);
+    return ScriptEditor.save(this.getScript());
   }
 
   /**
@@ -2653,6 +2661,16 @@ export class UiShell {
       if (sourceScript && id === previewId) previewChanged = true;
     }
     if (previewChanged) this.applyPreview();
+  }
+
+  private indexPreviewSteps(): void {
+    this.previewSteps.clear();
+    for (const step of this.flattenSteps()) this.previewSteps.set(step.id, step);
+    // Removing a step or branch also retires its pending capture. A late response must
+    // not put the deleted picture back in the draft or the next export.
+    for (const cache of [this.stepShots, this.shotRequests, this.invalidatedShots, this.missingRunShots]) {
+      for (const id of cache.keys()) if (!this.previewSteps.has(id)) cache.delete(id);
+    }
   }
 
   private shotsPayload(): Record<string, string> {
@@ -3058,13 +3076,7 @@ export class UiShell {
       this.sharedFailure = undefined;
     }
     this.renderedScriptKey = currentScriptKey;
-    this.previewSteps.clear();
-    for (const step of this.flattenSteps()) this.previewSteps.set(step.id, step);
-    // Removing a step or branch also retires its pending capture. A late response must
-    // not put the deleted picture back in the draft or the next export.
-    for (const cache of [this.stepShots, this.shotRequests, this.invalidatedShots, this.missingRunShots]) {
-      for (const id of cache.keys()) if (!this.previewSteps.has(id)) cache.delete(id);
-    }
+    this.indexPreviewSteps();
 
     // 持久横幅（演示模式/录制警告）：render 每次重建 DOM，故 banner 必须从实例字段重新渲染，
     // 否则 insertStep 等后续 render 会把它冲掉（此前 banner 在 render 外 prepend 即被此问题吞掉）。

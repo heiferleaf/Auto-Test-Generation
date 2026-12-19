@@ -21,13 +21,16 @@ export function exportScript(script: Script): string {
 
 /** 从脚本 JSON 或侧车 `{ shots }` / 扁平 map 取出 stepId→png。跨 JSON 边界用 ?? {}。 */
 export function parseShotsMap(raw: unknown): Record<string, string> {
-  const obj = (raw ?? {}) as Record<string, unknown>;
-  const src = (obj.shots !== undefined && obj.shots !== null && typeof obj.shots === 'object' && !Array.isArray(obj.shots))
-    ? (obj.shots as Record<string, unknown>)
-    : obj;
-  const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(src ?? {})) {
-    if (k === 'schema' || k === 'app' || k === 'steps' || k === 'note' || k === 'createdAt') continue;
+  const out: Record<string, string> = Object.create(null);
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  const obj = raw as Record<string, unknown>;
+  // A flat sidecar may use any step id, including "schema", "steps" and "shots".
+  // A script with no pictures has a steps array, never a string image in that slot.
+  const nested = obj.shots;
+  const src = nested && typeof nested === 'object' && !Array.isArray(nested)
+    ? nested : Array.isArray(obj.steps) ? undefined : obj;
+  if (!src) return out;
+  for (const [k, v] of Object.entries(src)) {
     if (typeof v === 'string' && v.trim().length > 0) out[k] = v.trim();
   }
   return out;
