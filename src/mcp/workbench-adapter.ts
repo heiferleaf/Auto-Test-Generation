@@ -1,11 +1,11 @@
-import type { CdpAdapter, ConnectOptions, TargetInfo, ScreenshotOptions, SelectOptions, CdpConnectionState } from '../cdp/adapter';
+import type { CdpAdapter, ConnectOptions, TargetInfo, ScreenshotOptions, SelectOptions, CdpConnectionState, VisualCapable, VisualRect } from '../cdp/adapter';
 import type { Script, Locator } from '../types/step';
 import type { InteractionEvent } from '../recorder/recorder';
 import { RpcTransportError, type RpcClient } from '../transport/rpc-client';
 import type { RunResult, RunResultWithProgress } from '../types/run';
 
 /** MCP delegates to the workbench's adapter; it does not create a second CDP connection. */
-export class WorkbenchAdapter implements CdpAdapter {
+export class WorkbenchAdapter implements CdpAdapter, VisualCapable {
   private targets: TargetInfo[] = [];
   private client?: RpcClient;
   private recordingConnection = {};
@@ -73,6 +73,7 @@ export class WorkbenchAdapter implements CdpAdapter {
     }
   }
   query(locator: Locator): Promise<unknown> { return this.call('query', locator); }
+  locateVisual(locator: Locator): Promise<VisualRect> { return this.call('locateVisual', locator); }
   async screenshot(options?: ScreenshotOptions): Promise<Buffer> {
     const result = await this.call<{ __base64?: string }>('screenshot', options);
     if (!result || typeof result.__base64 !== 'string') throw new Error('工作台截图响应缺少 PNG');
