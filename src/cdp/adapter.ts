@@ -664,6 +664,7 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
    * @param onEvent 可选实时回调：录制中每捕获一个增量事件即调用（支撑"边操作边长步骤"）。
    */
   startRecording(onEvent?: (e: InteractionEvent) => void): void {
+    this.requireBrowser();
     this.recordingLease = acquireActivity(this, 'recording');
     let interrupt!: () => void;
     const interrupted = new Promise<void>(resolve => { interrupt = resolve; });
@@ -857,6 +858,7 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
    * 手动 snapshot() 仍看当前下拉（多 webview 点选快照才需要切窗口）。
    */
   startPick(onPick: (locator: Locator, targetId?: string) => void): void {
+    this.requireBrowser();
     const cycle: PickCycle = {
       active: true,
       listener: onPick,

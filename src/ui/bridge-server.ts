@@ -7,7 +7,7 @@
 
 import { WebSocketServer, type WebSocket } from 'ws';
 import type { IncomingMessage } from 'node:http';
-import { PlaywrightCdpAdapter, readTargetSnapshot } from '../cdp/adapter';
+import { CdpError, PlaywrightCdpAdapter, readTargetSnapshot } from '../cdp/adapter';
 import type { UiKernel } from './shell';
 import type { SharedRun } from '../session/shared-state';
 import type { Script, Locator } from '../types/step';
@@ -196,8 +196,14 @@ export function attachKernelBridge(
           send({ id: req.id, ok: true, result: undefined });
           return;
         }
-        if (method === 'startRecording') {
+        if (method === 'startRecording' || method === 'startPick') {
           session.assertIdle();
+          // Reject before changing ownership or dispatching to an adapter that may start polling.
+          if (adapter.getConnectionState?.().connected === false) {
+            throw new CdpError('CDP_NOT_CONNECTED', '尚未连接软件，请先连接后再录制或点选');
+          }
+        }
+        if (method === 'startRecording') {
           const epoch = ++captureEpoch;
           // 注册实时回调：录制中每捕获一个交互即广播给所有客户端（边操作边长步骤）。
           adapter.startRecording((ev) => { if (epoch === captureEpoch) pushEvent('recording', ev); });
@@ -207,7 +213,6 @@ export function attachKernelBridge(
           return;
         }
         if (method === 'startPick') {
-          session.assertIdle();
           const epoch = ++captureEpoch;
           let finished = false;
           // 点选子模式（spec §2.3）：命中后把完整 locator 经 'pick' 事件推给浏览器端，
