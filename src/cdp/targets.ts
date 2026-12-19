@@ -13,6 +13,7 @@ import { visibleSubjectSource, componentClickSource, elementOperationSource, exa
 import { discoverEmbeddedFrames } from './embedded-frames';
 import { fillPinnedDraft, fillPinnedField } from './draft-fill';
 import { topLevelHitPoint } from './frame-hit-point';
+import { prepareClickGeometry } from './click-geometry';
 import { PlaywrightPageTarget, WebviewCdpTarget, type CdpTarget } from './webview-session';
 
 /** CDP 目标类型：page / webview 为 M1 关注对象，保留字符串以兼容其它 CDP 类型。 */
@@ -487,19 +488,29 @@ export async function withClickOnPage<T>(
   finally { await element.dispose().catch(() => {}); }
 }
 
-/** Send one ordered press/release pair. A late press acknowledgement must not schedule another input. */
-async function clickAtPointer(mouse: Mouse): Promise<void> {
+/** Only race the current input. A late move acknowledgement must never resume a pending press. */
+async function waitForPointerReply(send: () => Promise<unknown>, error: string): Promise<void> {
   const timeoutMs = 4000;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`Timeout ${timeoutMs}ms exceeded waiting for click acknowledgement`)), timeoutMs);
+    timer = setTimeout(() => reject(new Error(error)), timeoutMs);
   });
   try {
-    await Promise.race([Promise.all([mouse.down(), mouse.up()]), deadline]);
-  } catch (cause) {
-    throw new UnconfirmedClickError(cause);
+    await Promise.race([send(), deadline]);
   } finally {
     clearTimeout(timer);
+  }
+}
+
+/** After dispatch, a missing acknowledgement leaves the result unknown. Never press again. */
+async function clickAtPointer(mouse: Mouse): Promise<void> {
+  try {
+    await waitForPointerReply(
+      () => Promise.all([mouse.down(), mouse.up()]),
+      'Timeout 4000ms exceeded waiting for click acknowledgement',
+    );
+  } catch (cause) {
+    throw new UnconfirmedClickError(cause);
   }
 }
 
@@ -589,7 +600,7 @@ async function resolveClickOnPage(page: Page | Frame, loc: Locator): Promise<{ l
 
 /** Hover can reveal a different action. Dispatch only at the offset that still belongs to this subject. */
 async function pressOwnedPoint(page: Page | Frame, el: ClickRecipient, source: string, verifySelection?: () => Promise<void>): Promise<void> {
-  await el.scrollIntoViewIfNeeded({ timeout: 4000 });
+  await prepareClickGeometry(el);
   const mouse = 'mouse' in page ? page.mouse : page.page().mouse;
   await hoverOwnedPoint(
     async () => {
@@ -598,7 +609,10 @@ async function pressOwnedPoint(page: Page | Frame, el: ClickRecipient, source: s
       if ('mouse' in page) return local;
       return { ...local, ...await topLevelHitPoint(page, local) };
     },
-    point => mouse.move(point.x, point.y),
+    point => waitForPointerReply(
+      () => mouse.move(point.x, point.y),
+      'CLICK: 鼠标移入等待超时，未按下。请检查应用界面是否仍在响应。',
+    ),
   );
   // A second move can reveal another action after our last hit test.
   await clickAtPointer(mouse);

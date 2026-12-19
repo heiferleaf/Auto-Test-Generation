@@ -7,8 +7,9 @@ function parentPoint(host: Element, point: Point): Point {
   if (!(host instanceof HTMLElement) || !host.isConnected) throw new Error('CLICK: 内嵌页已脱离');
   const box = host.getBoundingClientRect();
   if (!box.width || !box.height || !host.offsetWidth || !host.offsetHeight) throw new Error('CLICK: 内嵌页未显示');
-  for (let ancestor: Element | null = host; ancestor; ancestor = ancestor.parentElement || (ancestor.getRootNode() as ShadowRoot).host) {
+  for (let ancestor: Element | null = host; ancestor; ancestor = ancestor.assignedSlot || ancestor.parentElement || (ancestor.getRootNode() as ShadowRoot).host) {
     const css = getComputedStyle(ancestor);
+    if (css.opacity === '0') throw new Error('CLICK: 内嵌页已不可见');
     const transform = new DOMMatrixReadOnly(css.transform === 'none' ? undefined : css.transform);
     if (!transform.is2D || transform.b || transform.c || transform.a <= 0 || transform.d <= 0 ||
         css.perspective !== 'none' || css.rotate !== 'none' || (css.scale !== 'none' && css.scale.split(/\s+/).some(n => Number(n) <= 0))) {

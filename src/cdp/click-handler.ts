@@ -69,6 +69,8 @@ function ownedClickPointSource(requireCardHandler: boolean): string {
   if (!el.isConnected || Element.prototype.matches.call(el, ':disabled')) throw new Error('CLICK: 目标已脱离或已禁用');
   for (let node = el; node; node = composedParent(node)) {
     if (node.hasAttribute('inert') || node.getAttribute('aria-disabled')?.toLowerCase() === 'true') throw new Error('CLICK: 目标已禁用');
+    // Transparent elements can still receive real pointer events after hover.
+    if (getComputedStyle(node).opacity === '0') throw new Error('CLICK: 目标已不可见');
   }
   const rect = el.getBoundingClientRect();
   const style = getComputedStyle(el);
