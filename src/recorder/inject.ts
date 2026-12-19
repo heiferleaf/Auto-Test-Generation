@@ -892,7 +892,11 @@ export function highlightPaintSource(loc: Locator | undefined | null): string {
     if (!loc.css && !loc.xpath) {
       // Exact captions beat substrings. An ancestor containing the same caption can only
       // yield to its own descendant. Never mark the first of two independent controls.
-      const matches = roots.flatMap(root => [...root.querySelectorAll('*')].filter(matchesIdentity));
+      // Hidden copies kept in the DOM cannot own the frame. Editor hosts can borrow their visual owner.
+      const visibleForFrame = visibilityForPass();
+      const matches = roots.flatMap(root => [...root.querySelectorAll('*')].filter(node =>
+        matchesIdentity(node) && (visibleForFrame(node) || editContextVisualOwnerOf(node))));
+      if (!matches.length) return { ok: false, reason: 'not-visible' };
       const exact = matches.filter(node =>
         (!loc.name || (useFormName ? node.getAttribute('name') : nameOf(node)) === loc.name) &&
         (!loc.text || textOf(node).trim() === loc.text));

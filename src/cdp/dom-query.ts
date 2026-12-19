@@ -195,21 +195,41 @@ export const ELEMENT_NAME_SOURCE = String.raw`
   };
 `;
 
+// Only a synchronous scan may share ancestor styles. A later focus, hover or scroll needs fresh state.
+const VISIBILITY_SOURCE = String.raw`
+  const visibleWithStyles = (el, cache) => {
+    const box = el.getBoundingClientRect();
+    if (box.width <= 0 || box.height <= 0) return false;
+    const visited = cache && [];
+    let visible = true;
+    for (let node = el; node; node = node.assignedSlot || node.parentElement || node.getRootNode().host) {
+      const known = cache?.get(node);
+      if (known !== undefined) { visible = known; break; }
+      visited?.push(node);
+      if (node.hidden || node.hasAttribute('inert') || node.getAttribute('aria-hidden') === 'true') {
+        visible = false;
+        break;
+      }
+      const style = getComputedStyle(node);
+      if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse' || style.opacity === '0') {
+        visible = false;
+        break;
+      }
+    }
+    if (visited) for (const node of visited) cache.set(node, visible);
+    return visible;
+  };
+  const visibleOf = el => visibleWithStyles(el);
+  const visibilityForPass = () => {
+    const cache = new Map();
+    return el => visibleWithStyles(el, cache);
+  };
+`;
+
 const READ_HELPERS = String.raw`
   ${EDIT_CONTEXT_VISUAL_OWNER_SOURCE}
   ${ELEMENT_NAME_SOURCE}
-  const visibleOf = (el) => {
-    const box = el.getBoundingClientRect();
-    if (box.width <= 0 || box.height <= 0) return false;
-    for (let parent = el; parent;) {
-      if (parent.hidden || parent.hasAttribute('inert') || parent.getAttribute('aria-hidden') === 'true') return false;
-      const style = getComputedStyle(parent);
-      if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
-      const scope = parent.getRootNode();
-      parent = parent.parentElement || scope.host || null;
-    }
-    return true;
-  };
+  ${VISIBILITY_SOURCE}
 `;
 
 /** CSS bounds the set of subjects when a script supplies their exact visible text. */
@@ -362,6 +382,8 @@ export function elementOperationSource(locator: Locator, operation: string, opti
   /** For element crops, combine XPath with the other clues before checking uniqueness. */
   intersectXPath?: boolean;
   requireUnique?: boolean; scopedExactText?: boolean; readRenderedText?: boolean; visibleButton?: boolean; visibleSemanticOnly?: boolean;
+  /** Read a visible semantic match first. A hidden-only result still proves existence. */
+  preferVisibleSemantic?: boolean;
   includeEditContextOwner?: boolean; nativeCssClick?: boolean;
 }): string {
   const exact = options?.scopedExactText && hasScopedExactText(locator);
@@ -416,14 +438,20 @@ export function elementOperationSource(locator: Locator, operation: string, opti
     } else {
       const findMatch = (selector) => {
         let found = null;
+        let hidden = null;
+        const visibleForRead = ${options?.preferVisibleSemantic ? 'visibilityForPass()' : 'null'};
         for (const root of roots) for (const candidate of root.querySelectorAll(selector)) {
           if (!matchesIdentity(candidate)${options?.visibleSemanticOnly ? options.includeEditContextOwner
             ? ' || !(visibleOf(candidate) || editContextVisualOwnerOf(candidate))' : ' || !visibleOf(candidate)' : ''}) continue;
+          if (visibleForRead && !visibleForRead(candidate) && !editContextVisualOwnerOf(candidate)) {
+            if (!hidden) hidden = candidate;
+            continue;
+          }
           if (!requireUnique) return candidate;
           if (found) throw new Error('LOCATOR_AMBIGUOUS: 语义定位匹配多个元素');
           found = candidate;
         }
-        return found;
+        return found || hidden;
       };
       el = findMatch('*');
       // Old name-only locators may use a form key. A genuine accessible name always takes priority.
@@ -469,14 +497,14 @@ export function readElementSource(locator: Locator): string {
       enabled: !el.disabled && el.getAttribute('aria-disabled') !== 'true', visible: visual.visible,
       rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height }
     };
-  `, { scopedExactText: true });
+  `, { scopedExactText: true, preferVisibleSemantic: true });
 }
 
 /** A missing DOM target is an observation. Keep it distinct from a legacy adapter without this read. */
 export function readElementTextSource(locator: Locator): string {
   return elementOperationSource(locator, `
     return { renderedText: el?.nodeType === 1 ? renderedTextOf(el) : null };
-  `, { scopedExactText: true, readRenderedText: true });
+  `, { scopedExactText: true, readRenderedText: true, preferVisibleSemantic: true });
 }
 
 /** Read page text including open shadow roots, beyond the interactive snapshot's text limit. */
