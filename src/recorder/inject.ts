@@ -572,15 +572,17 @@ export const RECORD_INJECT = ATG_LOCATOR_HELPERS + `;(() => {
     handledEvents.add(ev);
     try { window.__atgOnEvent(ev); } catch (_) {}
   };
-  const bindRoot = (root) => {
-    if (bound) {
-      if (bound.has(root)) return;
-      bound.add(root);
+  const bindRoot = (root, rescan) => {
+    if (bound?.has(root)) {
+      // An existing open root can contain new nested hosts after a pause.
+      if (!rescan) return;
+    } else {
+      bound?.add(root);
+      TYPES.forEach((t) => root.addEventListener(t, onEv, true));
     }
-    TYPES.forEach((t) => root.addEventListener(t, onEv, true));
     try {
       root.querySelectorAll('*').forEach((n) => {
-        if (n.shadowRoot) bindRoot(n.shadowRoot);
+        if (n.shadowRoot) bindRoot(n.shadowRoot, rescan);
       });
     } catch (_) {}
   };
@@ -629,25 +631,35 @@ export const RECORD_INJECT = ATG_LOCATOR_HELPERS + `;(() => {
     document.addEventListener('focusin', onFocusIn, true);
   };
   window.__atgBindRecorderDocument = bindDocument;
-  const refreshRoots = () => {
+  const refreshRoots = (rescan) => {
     // A queued mutation can outlive a renderer that is being closed.
-    if (typeof document === 'undefined') return;
+    if (window.__recActive === false || typeof document === 'undefined') return;
     bindDocument();
     document.querySelectorAll('iframe').forEach((f) => {
-      try { if (f.contentDocument) bindRoot(f.contentDocument); } catch (_) {}
+      try { if (f.contentDocument) bindRoot(f.contentDocument, rescan); } catch (_) {}
     });
     document.querySelectorAll('*').forEach((n) => {
-      if (n.shadowRoot) bindRoot(n.shadowRoot);
+      if (n.shadowRoot) bindRoot(n.shadowRoot, rescan);
     });
   };
-  refreshRoots();
-  // Observe the surviving Document so the recorder is ready for the next user gesture after a rewrite.
-  new MutationObserver(refreshRoots).observe(document, { childList: true, subtree: true });
-  if (!window.__atgFillTimer) {
-    window.__atgFillTimer = setInterval(() => {
+  // Keep delegated listeners across recordings, but observe the surviving Document only while capturing.
+  const observer = new MutationObserver(() => refreshRoots(false));
+  let pollTimer;
+  window.__atgWatchRecorder = (active) => {
+    if (!active) {
+      observer.disconnect();
+      clearInterval(pollTimer);
+      pollTimer = undefined;
+      return;
+    }
+    if (pollTimer !== undefined) return;
+    refreshRoots(true);
+    observer.observe(document, { childList: true, subtree: true });
+    pollTimer = setInterval(() => {
       try { if (typeof window.__atgPollFill === 'function') window.__atgPollFill(); } catch (_) {}
     }, 200);
-  }
+  };
+  if (window.__recActive !== false) window.__atgWatchRecorder(true);
 })()`;
 
 /** Only multi-window drains carry a clock across CDP. It never reaches the public interaction. */
@@ -729,6 +741,7 @@ export const REC_ACTIVE_ON = `(() => {
   window.__atgFillPointerField = null;
   window.__atgTextFillSeen = new WeakMap();
   window.__atgPasswordFields = new WeakSet();
+  window.__atgWatchRecorder?.(true);
   window.__atgBaselineInitialText?.();
   return true;
 })()`;
@@ -736,6 +749,7 @@ export const REC_ACTIVE_OFF = `(() => {
   // Preserve the already-observed tail before disabling every source of subsequent input.
   try { if (window.__recActive !== false && typeof window.__atgFlushFill === 'function') window.__atgFlushFill(); } catch (_) {}
   window.__recActive = false;
+  window.__atgWatchRecorder?.(false);
   window.__atgIntent = null;
   window.__atgLabelClick = null;
   if (window.__atgIdleTimer) clearTimeout(window.__atgIdleTimer);
