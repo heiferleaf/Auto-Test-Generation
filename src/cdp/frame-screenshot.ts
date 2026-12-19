@@ -1,8 +1,10 @@
 import type { Frame, Locator } from 'playwright';
 import { cropViewport, type CssBox } from './viewport-image.js';
 
+type Capture = { doc: Document; controller: AbortController | null };
+
 // This function runs in the bound Frame. Walk its same-origin embedders from the inside out.
-async function measureViewport(doc: Document, { fullPage, element }: { fullPage: boolean; element: Element | null }) {
+async function measureViewport({ doc, controller }: Capture, { fullPage, element }: { fullPage: boolean; element: Element | null }) {
   const view = doc.defaultView;
   if (!view || view.document !== doc || view === view.top) throw new Error('FRAME_SCREENSHOT: 缺少已绑定的子页面');
   let child: Window = view;
@@ -40,17 +42,21 @@ async function measureViewport(doc: Document, { fullPage, element }: { fullPage:
       throw new Error('FRAME_SCREENSHOT: 当前浏览器无法确认内嵌页是否被遮挡');
     }
     // Chromium's visibility tracking also detects painted overlays which ignore pointer events.
+    const signal = controller?.signal;
+    let observer: IntersectionObserver | undefined;
+    let timeout: number | undefined;
     const entry = await new Promise<IntersectionObserverEntry & { isVisible?: boolean }>((resolve, reject) => {
-      const observer = new parent.IntersectionObserver(([result]) => {
-        clearTimeout(timeout);
-        observer.disconnect();
-        resolve(result);
-      }, { trackVisibility: true, delay: 100 } as IntersectionObserverInit);
-      const timeout = setTimeout(() => {
-        observer.disconnect();
-        reject(new Error('FRAME_SCREENSHOT: 等待内嵌页可见性超时'));
-      }, 1500);
+      const error = new Error('FRAME_SCREENSHOT: 等待内嵌页可见性超时');
+      if (signal?.aborted) throw error;
+      if (signal) signal.onabort = () => reject(error);
+      else timeout = window.setTimeout(() => reject(error), 1500);
+      observer = new parent.IntersectionObserver(([result]) => resolve(result),
+        { trackVisibility: true, delay: 100 } as IntersectionObserverInit);
       observer.observe(host);
+    }).finally(() => {
+      if (signal) signal.onabort = null;
+      clearTimeout(timeout);
+      observer?.disconnect();
     });
     if (!entry.isVisible) throw new Error('FRAME_SCREENSHOT: 指定范围不可见、被遮挡或存在不可核对的变换');
 
@@ -99,21 +105,40 @@ async function measureViewport(doc: Document, { fullPage, element }: { fullPage:
 }
 
 /** Return the bound frame's visible content in its local CSS-pixel coordinates. */
-export async function captureFrameViewport(frame: Frame, fullPage = false, subject?: Pick<Locator, 'evaluateHandle'>): Promise<Buffer> {
-  const documentHandle = await frame.evaluateHandle(() => document);
+export async function captureFrameViewport(
+  frame: Frame, fullPage = false, subject?: Pick<Locator, 'evaluateHandle'>, timeoutMs?: number,
+): Promise<Buffer> {
+  const deadline = timeoutMs === undefined ? undefined : performance.now() + timeoutMs;
+  const remaining = () => {
+    if (deadline === undefined) return undefined;
+    const ms = Math.ceil(deadline - performance.now());
+    if (ms <= 0) throw new Error('FRAME_SCREENSHOT: 内嵌页配图超时');
+    return ms;
+  };
+  const capture = await frame.evaluateHandle(bounded => ({
+    doc: document, controller: bounded ? new AbortController() : null,
+  }), deadline !== undefined);
+  let timer: ReturnType<typeof setTimeout> | undefined;
   let elementHandle;
   try {
+    // Both IntersectionObserver and page timers can pause. Abort the actual observation
+    // from the driver so its cleanup finishes before the highlight is released.
+    if (deadline !== undefined) timer = setTimeout(() => {
+      void capture.evaluate(({ controller }) => controller?.abort()).catch(() => undefined);
+    }, remaining());
     elementHandle = await subject?.evaluateHandle(el => el);
     const options = { fullPage, element: elementHandle ?? null };
-    const before = await documentHandle.evaluate(measureViewport, options);
-    const png = await frame.page().screenshot({ clip: before.clip, scale: 'css', caret: 'initial' });
-    const after = await documentHandle.evaluate(measureViewport, options);
+    const before = await capture.evaluate(measureViewport, options);
+    const png = await frame.page().screenshot({ clip: before.clip, scale: 'css', caret: 'initial', timeout: remaining() });
+    const after = await capture.evaluate(measureViewport, options);
+    remaining();
     if (JSON.stringify(before) !== JSON.stringify(after) ||
         png.readUInt32BE(16) !== before.clip.width || png.readUInt32BE(20) !== before.clip.height) {
       throw new Error('FRAME_SCREENSHOT: 截图期间位置、滚动或视口尺寸已改变');
     }
     return before.elementBox ? cropViewport(png, before.clip, before.elementBox) : png;
   } finally {
-    await Promise.all([documentHandle.dispose(), elementHandle?.dispose()]);
+    clearTimeout(timer);
+    await Promise.all([capture.dispose(), elementHandle?.dispose()]);
   }
 }

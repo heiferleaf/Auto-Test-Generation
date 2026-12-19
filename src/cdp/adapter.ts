@@ -1196,8 +1196,10 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
   }
 
   private async pagePixels(page: Page, frame: Frame | undefined, o: ScreenshotOptions, runEvidence: boolean): Promise<Buffer> {
+    // A window may stop painting while still reporting visible. Only automatic evidence is time-limited.
+    const timeout = runEvidence ? 4_000 : undefined;
     if (frame) {
-      if (!o.element) return captureFrameViewport(frame, o.fullPage);
+      if (!o.element) return captureFrameViewport(frame, o.fullPage, undefined, timeout);
       return hasExactClickSubject(o.element)
         ? withClickOnPage(frame, o.element, el => captureFrameViewport(frame, false, el))
         : captureFrameViewport(frame, false, await resolveImageLocator(frame, o.element));
@@ -1212,9 +1214,7 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
       }
     }
     try {
-      // An Electron window can stop painting while its renderer still reports visible.
-      // Bound run evidence so a stalled image cannot hold the operation or its failure reply.
-      if (runEvidence) return await page.screenshot({ timeout: 4_000 });
+      if (runEvidence) return await page.screenshot({ timeout });
       return await page.screenshot(o.fullPage ? { fullPage: true } : {});
     } catch (err) {
       throw new CdpError('CDP_SCREENSHOT_FAILED', '整窗/视口截图失败', err);
