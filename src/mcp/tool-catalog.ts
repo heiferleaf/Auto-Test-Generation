@@ -148,7 +148,7 @@ export const TOOL_DEFS: ToolDef[] = [
   },
   {
     name: 'page.screenshot',
-    description: '截图；可选 target / highlight locator。返回 png base64，不改 Script schema。',
+    description: '截图。targetId 可指定界面，highlight 接收定位对象。返回 pngBase64 和 byteLength。',
     inputSchema: obj({
       targetId: { type: ['string', 'null'] },
       highlight: locatorProp,
@@ -206,12 +206,12 @@ export const TOOL_DEFS: ToolDef[] = [
   },
   {
     name: 'record.stop',
-    description: '停止录制并返回 InteractionEvent[]。',
+    description: '停止本会话的录制，返回 { events: InteractionEvent[] }。',
     inputSchema: obj(),
   },
   {
     name: 'record.get_steps',
-    description: '把最近一次录制事件转成 Step[]（不写盘、不改 schema）。',
+    description: '读取本会话最近一次已完成的录制，返回 { steps: Step[] }。将 steps 数组放入 Script 后保存。',
     inputSchema: obj(),
   },
 ];

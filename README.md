@@ -88,13 +88,13 @@ node scripts/launch-target.mjs --name codebuddy --port 9222
 | **探查** | `page.snapshot` | 某层的可交互节点快照 |
 | | `page.click` / `page.fill` | 单步探针（确认 locator 用） |
 | | `page.wait` / `page.waitUntil` | 等待；`waitUntil` 支持 `textContains` 等断言 |
-| | `page.screenshot` | 截图，可带 locator 画高亮框 |
+| | `page.screenshot` | 用 `targetId` 指定界面，用 `highlight` 传定位对象，例如 `{"highlight":{"role":"button","name":"保存"}}` |
 | **脚本** | `script.import` | **校验并解析** Script JSON（非法步骤类型在这一步被拒） |
 | | `script.export` | 序列化为 JSON 字符串（存盘前先调） |
 | | `script.open` | 推进工作台 UI |
 | **执行** | `actions.execute_steps` | 执行脚本，失败时定位步骤。可用 `includeProgress: true` 读取本轮步骤状态。 |
 | | `assert.run` | 执行单条断言 |
-| **录制** | `record.start` / `record.stop` / `record.get_steps` | 录制并转成 Step[] |
+| **录制** | `record.start` / `record.stop` / `record.get_steps` | 同一会话内停录得到 `{ events }`，再取 `{ steps }`。把其中的步骤数组放进 Script。 |
 
 ---
 

@@ -432,7 +432,7 @@
         "name": "在数据管理中复查这份文件的分享记录"
       },
       "meta": {
-        "note": "打开设置后，通过 app.list_targets 和 page.snapshot 在唯一含“数据管理”按钮的窗口绑定 {{DATA_MANAGEMENT_TARGET_ID}}。末步要求在“分享的文件”中找到该文件，找不到则停在此步。"
+        "note": "打开设置后，通过 app.list_targets 和 page.snapshot 在唯一含“数据管理”按钮的窗口绑定 {{DATA_MANAGEMENT_TARGET_ID}}。末步要求在“分享的文件”中找到该文件，找不到则停在此步。此组沿用旧编号，只核对记录，没有撤销动作。需要撤销时应在授权范围内另行定位该文件的撤销操作并核对撤销结果，不能从头重复上传或创建链接。"
       },
       "children": [
         {
