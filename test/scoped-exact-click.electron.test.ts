@@ -463,6 +463,7 @@ describe.runIf(!!executablePath)('scoped exact clicks through public MCP in Elec
 
   describe('equal button IDs across roots in a native guest', () => {
     const named = { css: '#open', role: 'button', name: 'Open Cobalt', textExact: true };
+    const descendant = { ...named, css: 'main #open' };
 
     it.each([
       { mode: 'separate', locator: named, opens: true },
@@ -473,6 +474,9 @@ describe.runIf(!!executablePath)('scoped exact clicks through public MCP in Elec
       { mode: 'mixed', locator: { css: '#open' }, opens: false },
       { mode: 'mixed', locator: { css: '#open', testId: 'cobalt' }, opens: true },
       { mode: 'mixed', locator: { ...named, name: 'Open Jasper' }, opens: false },
+      { mode: 'mixed', locator: descendant, opens: true },
+      { mode: 'mixed-same-name', locator: descendant, opens: false },
+      { mode: 'mixed', locator: { ...descendant, name: 'Open Jasper' }, opens: false },
     ])('checks $locator before pressing in $mode roots', async ({ mode, locator, opens }) => {
       // The host and the guest both have the requested button. Only the guest's second item may open.
       const arrange = `(() => {
@@ -483,11 +487,12 @@ describe.runIf(!!executablePath)('scoped exact clicks through public MCP in Elec
           const host = document.createElement('section');
           host.id = item;
           desk.append(host);
-          const shadow = item === 'Cobalt' || (item === 'Amber' && ${mode !== 'mixed'});
+          const shadow = item === 'Cobalt' || (item === 'Amber' && ${!mode.startsWith('mixed')});
           const button = document.createElement('button');
           (shadow ? host.attachShadow({ mode: 'open' }) : host).append(button);
           button.id = item === 'Jasper' ? 'outside' : 'open';
-          button.setAttribute('aria-label', 'Open ' + item);
+          const sameName = ${mode === 'mixed-same-name'} && item === 'Amber';
+          button.setAttribute('aria-label', 'Open ' + (sameName ? 'Cobalt' : item));
           button.dataset.testid = item.toLowerCase();
           button.textContent = item;
           if (${mode === 'renamed-last'} && item === 'Cobalt') {
@@ -508,7 +513,7 @@ describe.runIf(!!executablePath)('scoped exact clicks through public MCP in Elec
       await inspect('webview', arrange);
       const snapshot = await call<SerializedNode[]>('page.snapshot', { targetId: targets.webview });
       expect(snapshot.filter(node => node.visible && node.role === 'button').map(node => node.name).sort())
-        .toEqual(['Open Amber', 'Open Cobalt', 'Open Jasper']);
+        .toEqual([mode === 'mixed-same-name' ? 'Open Cobalt' : 'Open Amber', 'Open Cobalt', 'Open Jasper']);
       const selected = "document.getElementById('Cobalt').shadowRoot.querySelector('#open')";
       if (mode === 'aria-hidden') await inspect('webview', selected + ".setAttribute('aria-hidden', 'true')");
       const result = await replay('webview', { id: 'open-guest', type: 'click', source: 'agent', locator });
@@ -518,6 +523,7 @@ describe.runIf(!!executablePath)('scoped exact clicks through public MCP in Elec
       }
       expect.soft(await inspect('page', 'window.openEvents')).toEqual([]);
       expect.soft(await inspect('webview', 'window.openEvents')).toEqual(opens ? ['pointerdown/Cobalt', 'click/Cobalt'] : []);
+      if (!opens && locator.css === descendant.css) expect.soft(result.error).toMatch(/\S/);
       expect(result).toMatchObject(opens ? { ok: true } : { ok: false, failedStepId: 'open-guest' });
     }, 30_000);
   });

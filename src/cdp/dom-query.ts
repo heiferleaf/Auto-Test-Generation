@@ -36,12 +36,76 @@ function collectRootsSource(collectElement = ''): string {
   `;
 }
 
+// Only top-level descendant combinators may cross a host. Each remaining fragment is native CSS,
+// including explicit combinators and the complete arguments of attribute and pseudo-class selectors.
+const SHADOW_DESCENDANTS_SOURCE = String.raw`
+  const descendantBranches = css => {
+    const branches = [[]];
+    let start = 0, depth = 0, gap = false, afterCombinator = true;
+    // An escaped character (including a hex escape's optional space), comment or string is one token.
+    const tokens = /\\(?:[\da-f]{1,6}(?:\r\n|[ \t\n\r\f])?|[\s\S])|\/\*[\s\S]*?\*\/|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|[\s\S]/gi;
+    for (const { 0: token, index } of css.matchAll(tokens)) {
+      if (token.startsWith('/*')) continue;
+      if (depth === 0) {
+        if (/^[ \t\n\r\f]$/.test(token)) { gap = !afterCombinator; continue; }
+        afterCombinator = token === ',' || token === '>' || token === '+' || token === '~';
+        if (token === ',' || (gap && !afterCombinator)) {
+          branches.at(-1).push(css.slice(start, index));
+          start = index;
+          if (token === ',') { branches.push([]); start++; }
+        }
+        gap = false;
+      }
+      if (token === '[' || token === '(') depth++;
+      if (token === ']' || token === ')') depth--;
+    }
+    branches.at(-1).push(css.slice(start));
+    return branches.filter(branch => branch.length > 1);
+  };
+  const addShadowDescendants = (matches, branch) => {
+    // Roots are discovered parent first. A prefix ending at a host or one of its ancestors
+    // scopes the entire open root, so only the longest such prefix needs to be carried in.
+    const inherited = new Map();
+    for (const root of roots) {
+      const start = inherited.get(root) || 0;
+      // Keep same-root relationships intact. In ".a .b > button", .b cannot also be its own .a.
+      if (start) {
+        const suffix = branch.slice(start).join('');
+        for (const node of root.querySelectorAll(suffix)) matches.add(node);
+      }
+      const lengths = new Map();
+      let prefix = '';
+      for (let end = start; end < branch.length - 1; end++) {
+        prefix += branch[end];
+        const hits = root.querySelectorAll(prefix);
+        if (!hits.length) break;
+        for (const node of hits) lengths.set(node, end + 1);
+      }
+      if (!start && !lengths.size) continue;
+      // Document order visits parents first. Share their scope instead of climbing from each candidate.
+      for (const node of root.querySelectorAll('*')) {
+        const length = Math.max(lengths.get(node) || start, lengths.get(node.parentElement) || start);
+        lengths.set(node, length);
+        if (node.shadowRoot) inherited.set(node.shadowRoot, length);
+      }
+    }
+  };
+`;
+
 /** Search the same open roots and recorder paths for observation and native webview pointer dispatch. */
 export function cssCandidatesSource(collectRoots: boolean): string {
   return `css => {
     ${collectRoots ? collectRootsSource() : ''}
     const direct = roots.flatMap(root => [...root.querySelectorAll(css)]);
-    if (direct.length || roots.length === 1) return direct;
+    if (roots.length === 1) return direct;
+    ${SHADOW_DESCENDANTS_SOURCE}
+    const branches = descendantBranches(css);
+    if (branches.length) {
+      const matches = new Set(direct);
+      for (const branch of branches) addShadowDescendants(matches, branch);
+      return [...matches];
+    }
+    if (direct.length) return direct;
     ${RECORDED_SHADOW_PATH_SOURCE}
     return recordedShadowPath(css);
   }`;
