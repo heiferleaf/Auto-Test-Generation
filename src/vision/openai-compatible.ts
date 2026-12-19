@@ -6,7 +6,7 @@
 // 但内核**不绑定**它：宿主可注入任意 VisionJudge 替换本实现。
 
 import { loadVisionConfig, visionConfigError, type VisionConfig } from './config';
-import type { VisionJudge, VisionJudgeRequest, VisionJudgeResult } from './judge';
+import { UnavailableVisionResult, type VisionJudge, type VisionJudgeRequest, type VisionJudgeResult } from './judge';
 
 /** 默认端点（OpenAI 官方；用户应显式配置 VISION_API_BASE 指向自己的供应商）。 */
 export const DEFAULT_BASE_URL = 'https://api.openai.com/v1';
@@ -74,11 +74,12 @@ function extractJson(text: string): Record<string, unknown> | undefined {
  * 把模型输出收敛为 {passed, reason}。
  *
  * 外部边界纪律：模型返回缺字段/类型不对是常态，不能崩也不能默认通过。
- * 只有 `passed === true`（严格布尔）才算通过，其余一律 false。
+ * 只有布尔值可以决定业务分支，无法判断的结果仅作为断言失败返回。
  */
 function normalizeResult(raw: unknown): VisionJudgeResult {
   const o = (raw ?? {}) as Record<string, unknown>;
-  const passed = o.passed === true;
+  if (typeof o.passed !== 'boolean') return new UnavailableVisionResult('模型结果缺少布尔类型的 passed');
+  const passed = o.passed;
   const reason = typeof o.reason === 'string' && o.reason.trim() ? o.reason.trim() : undefined;
   return passed ? { passed: true, reason } : { passed: false, reason: reason ?? '模型判定为不成立' };
 }
@@ -151,7 +152,7 @@ export function createOpenAICompatibleJudge(
 
         const parsed = extractJson(content);
         if (!parsed) {
-          return { passed: false, reason: `模型未返回可解析的 JSON：${content.slice(0, 120)}` };
+          return new UnavailableVisionResult('模型未返回可解析的 JSON');
         }
         return normalizeResult(parsed);
       } finally {

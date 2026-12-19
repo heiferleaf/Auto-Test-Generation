@@ -5,9 +5,8 @@
 
 import type { CdpAdapter, VisualCapable } from '../cdp/adapter';
 import type { Assertion, AssertionKind, Locator } from '../types/step';
-import { judgeOf, type AssertionContext as JudgeContext, type VisionJudgeResult } from '../vision/judge';
+import { judgeOf, UnavailableVisionResult, type AssertionContext as JudgeContext, type VisionJudgeResult } from '../vision/judge';
 import { createOpenAICompatibleJudge } from '../vision/openai-compatible';
-import { visionConfigError } from '../vision/config';
 import { READ_PAGE_TEXT_SOURCE, readElementTextSource } from '../cdp/dom-query';
 import { screenshotMatches } from './screenshot-assertion';
 
@@ -176,47 +175,35 @@ export const assertionHandlers: Record<AssertionKind, AssertionHandler> = {
 
     // 空提示词：调模型也问不出东西，直接失败并说明，别浪费一次调用。
     if (!prompt) {
-      return { passed: false, reason: 'visionPrompt 缺少提示词（Assertion.value 为空）' };
+      return new UnavailableVisionResult('visionPrompt 缺少提示词（Assertion.value 为空）');
     }
 
     const visual = adapter as Partial<VisualCapable>;
     if (typeof visual.screenshot !== 'function') {
-      return { passed: false, reason: '当前适配器不支持截图（需 VisualCapable）' };
+      return new UnavailableVisionResult('当前适配器不支持截图（需 VisualCapable）');
     }
 
     const buf = await visual.screenshot(
       a.locator ? { element: a.locator } : {},
     );
     if (!buf || buf.length === 0) {
-      return { passed: false, reason: '截图为空，无法做视觉判定' };
+      return new UnavailableVisionResult('截图为空，无法做视觉判定');
     }
 
     // 判定函数优先级：宿主注入 > 按环境变量/本地配置构造的默认实现。
     // 注入优先是为了让宿主能塞自己的网关或 mock，内核不写死供应商。
     const judge = judgeOf(ctx) ?? createOpenAICompatibleJudge();
-    // 防御性兜底：当前 createOpenAICompatibleJudge() 恒返回对象，故此分支不可达。
-    // 保留它是因为 judge 可能来自宿主注入，而跨 WS/JSON 边界时 undefined 会变 null；
-    // 若将来默认构造改为"配置缺失则返回 undefined"，这里就是最后一道不静默造假的闸。
-    // 请勿当作死代码删掉，也不要指望它会命中。
-    if (!judge) {
-      const why = visionConfigError() ?? '视觉判定函数未注入';
-      return { passed: false, reason: `visionPrompt 未配置：${why}` };
-    }
 
     let result: VisionJudgeResult;
     try {
       result = await judge.judge({ prompt, image: buf });
     } catch (err) {
-      // 调用失败一律算失败并带原因 —— 静默跳过等于测试造假（用户拍板决策 3）。
-      return {
-        passed: false,
-        reason: `visionPrompt 调用失败：${err instanceof Error ? err.message : String(err)}`,
-      };
+      return new UnavailableVisionResult(`visionPrompt 调用失败：${err instanceof Error ? err.message : String(err)}`);
     }
 
-    // 外部边界兜底：模型/宿主可能返回 null 或非布尔 passed，
-    // 只有严格 true 才算通过，其余按失败处理并保留原因。
-    const r = (result ?? {}) as Partial<VisionJudgeResult>;
+    if (result instanceof UnavailableVisionResult) return result;
+    if (typeof result?.passed !== 'boolean') return new UnavailableVisionResult('visionPrompt 缺少布尔判定结果');
+    const r = result;
     if (r.passed === true) {
       return { passed: true, reason: r.reason };
     }
@@ -245,4 +232,11 @@ export async function runAssertion(
   if (!Number.isFinite(waitMs) || waitMs < 0) throw new Error('断言 waitMs 必须是非负有限数值');
   if (waitMs > 0) await new Promise<void>((resolve) => setTimeout(resolve, waitMs));
   return handler(adapter, a, ctx ?? null);
+}
+
+/** Only an actual observation can choose a branch or terminate a conditional loop. */
+export async function runControlCondition(adapter: CdpAdapter, assertion: Assertion, ctx?: JudgeContext | null): Promise<AssertionOutcome> {
+  const outcome = await runAssertion(adapter, assertion, ctx);
+  if (outcome instanceof UnavailableVisionResult) throw new Error(outcome.reason);
+  return outcome;
 }

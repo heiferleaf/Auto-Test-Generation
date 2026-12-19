@@ -25,6 +25,12 @@ export type VisionJudgeResult = {
   reason?: string;
 };
 
+/** Keep the wire shape of a failed assertion without authorizing an Else action on a lost verdict. */
+export class UnavailableVisionResult implements VisionJudgeResult {
+  readonly passed = false;
+  constructor(readonly reason: string) {}
+}
+
 /**
  * 判定函数：截图 + 提示词 → 是否成立。
  *

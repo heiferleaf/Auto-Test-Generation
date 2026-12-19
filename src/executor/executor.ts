@@ -5,7 +5,7 @@ import type { CdpAdapter } from '../cdp/adapter';
 import { UnconfirmedClickError } from '../cdp/click-handler';
 import type { Assertion, Script, Step, Locator } from '../types/step';
 import { isLeafStep, isPureTimer } from '../types/step';
-import { runAssertion, AssertionError } from './assert';
+import { runAssertion, runControlCondition, AssertionError } from './assert';
 import { invokeAction } from './actions';
 import type { AssertionContext } from '../vision/judge';
 import { withRootRun, withStepTarget } from '../session/run-context';
@@ -149,7 +149,7 @@ async function runNode(adapter: CdpAdapter, node: Step, onStep: StepProgress, st
           if (node.target !== undefined) await adapter.selectTarget(node.target);
           phase = 'branch-condition';
           locator = assertionFailureLocator(ctrl.condition);
-          const condition = ctrl.condition ? await runAssertion(adapter, ctrl.condition, state.ctx) : { passed: true };
+          const condition = ctrl.condition ? await runControlCondition(adapter, ctrl.condition, state.ctx) : { passed: true };
           if (state.started) await onStep(node.id, 'pass');
           return condition;
         });
