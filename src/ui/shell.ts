@@ -710,17 +710,12 @@ export class UiShell {
       this.shotRequests.delete(stepId);
       this.storedStepShot(stepId, d.shot);
     }
-    if (status === 'running') {
-      this.previewStepId = stepId;
-      this.previewFromHover = false;
-      this.showStoredShot(stepId);
-    }
     this.setStepStatus(stepId, status);
   };
 
   /**
    * 记下某一步的高亮截图。旧内核不逐步截图时收不到 shot，此处不会被调用 ——
-   * 那一步就保持「未运行，暂无截图」，不给假图充数。
+   * 缺图与步骤是否执行分别处理，不用其他步骤的图替代。
    */
   private storedStepShot(stepId: string, png: string): void {
     this.stepShots.set(stepId, { png });
@@ -2200,7 +2195,13 @@ export class UiShell {
     // 上一步的旧状态（滞后一步）。R3 的高亮占位框曾踩过同一个坑，此处同理。
     // CFG 与列表项共用同一 stepStatus Map，状态不各算一套。
     this.cfgView?.setStatus(stepId, status);
-    if (this.mount.querySelector('[data-stage]')?.getAttribute('data-preview-step') === stepId) this.updatePreviewContext(stepId);
+    if (status === 'running') {
+      this.previewStepId = stepId;
+      this.previewFromHover = false;
+      this.showStoredShot(stepId);
+    } else if (this.mount.querySelector('[data-stage]')?.getAttribute('data-preview-step') === stepId) {
+      this.updatePreviewContext(stepId);
+    }
     this.onStepStatusChange?.(stepId, status);
   }
 
@@ -2398,7 +2399,10 @@ export class UiShell {
     if (!shot) {
       if (img) img.remove();
       this.clearHighlight();
-      if (hint) hint.textContent = this.invalidatedShots.get(stepId) ?? SHOT_HINT_NONE;
+      const step = this.previewSteps.get(stepId);
+      const empty = this.getStepStatus(stepId) === 'pending' ? SHOT_HINT_NONE
+        : step && isPureTimer(step) ? '定时等待无界面配图。' : '暂无截图';
+      if (hint) hint.textContent = this.invalidatedShots.get(stepId) ?? empty;
       if (this.failureScene?.stepId === stepId) this.showFailureScene(this.failureScene);
       return;
     }

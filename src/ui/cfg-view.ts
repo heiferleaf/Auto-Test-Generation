@@ -1089,25 +1089,33 @@ export class CfgView {
     const el = this.nodeEls.get(stepId);
     if (!el) return; // 未知节点：防御性跳过（边界安全）
     el.setAttribute('data-cfg-status', status);
+    this.updateShotHint(el);
     // className 同步运行态 class（保留 is-fail 等以供测试 .className 断言）。
     el.classList.remove('is-pending', 'is-running', 'is-pass', 'is-fail');
     el.classList.add(`is-${status}`);
-    const label = el.querySelector<HTMLElement>('[data-cfg-leaf] > [data-cfg-status-label]');
+    // A control group's status says nothing about which child ran.
+    const label = el.querySelector<HTMLElement>(':scope > [data-cfg-leaf] > [data-cfg-status-label]');
     if (label) label.textContent = status === 'pass' ? '✓ 通过' : status === 'fail' ? '× 失败' : status === 'running' ? '执行中' : '未执行';
     if (status === 'running') this.panNodeIntoView(el);
   }
 
   /**
    * 标记该步是否已有高亮截图（原地更新，不整树重建）。
-   * 无图时卡片显示「未运行，暂无截图」：没跑过的步骤给不出该步的图，
-   * 显示提示比给一张靶机初始状态的图诚实。
+   * 截图和执行状态可能以任意顺序到达。纯等待等步骤已执行也可能没有配图。
    */
   setShot(stepId: string, hasShot: boolean): void {
     const el = this.nodeEls.get(stepId);
     if (!el) return;
     el.setAttribute('data-cfg-shot', hasShot ? 'has' : 'none');
-    const hint = el.querySelector('[data-cfg-shot-hint]');
-    if (hint) hint.textContent = hasShot ? '' : SHOT_HINT_NONE;
+    this.updateShotHint(el);
+  }
+
+  private updateShotHint(el: HTMLElement): void {
+    const hint = el.querySelector(':scope > [data-cfg-leaf] > [data-cfg-shot-hint]');
+    if (!hint) return;
+    const status = el.getAttribute('data-cfg-status');
+    hint.textContent = el.getAttribute('data-cfg-shot') === 'has' ? ''
+      : !status || status === 'pending' ? SHOT_HINT_NONE : '暂无截图';
   }
 
   /** 运行中把当前步平滑移到画布中心（200–300ms），不要 jump。 */
