@@ -8,7 +8,7 @@ import { buildCfgGraph } from '../src/ui/cfg-view';
 import { runScript, AssertionError } from '../src/executor/executor';
 import type { Script, Step } from '../src/types/step';
 import { PlaywrightCdpAdapter, type CdpAdapter } from '../src/cdp/adapter';
-import { RECORD_INJECT } from '../src/recorder/inject';
+import { RECORD_DRAIN, RECORD_INJECT } from '../src/recorder/inject';
 import { chromium, type Browser } from 'playwright';
 import * as targetDiscovery from '../src/cdp/targets';
 import { independentDom } from './helpers/independent-dom';
@@ -278,12 +278,31 @@ describe('录制注入覆盖 contenteditable / iframe / shadow', () => {
     let injections = 0;
     let phase: 'initial' | 'hold-old' | 'new-fails' | 'new-succeeds' = 'initial';
     let releaseOld: (() => void) | undefined;
+    // Identify installation by what this command enables on an untouched page.
+    // Its text can change on each attempt, for example with a fresh expiry time.
+    function installsRecorder(source: string) {
+      const probe = independentDom('<input aria-label="Probe">');
+      try {
+        probe.window.eval(source);
+        const input = probe.window.document.querySelector('input');
+        input.value = 'probe';
+        input.dispatchEvent(new probe.window.Event('input', { bubbles: true }));
+        return probe.window.eval(RECORD_DRAIN).some((event: Step) =>
+          event.type === 'fill' && event.params?.value === 'probe');
+      } finally { probe.window.close(); }
+    }
     const controlledTarget = {
       evaluate: async (source: string): Promise<any> => {
-        if (source === RECORD_INJECT) {
+        if (installsRecorder(source)) {
           injections++;
           if ((phase === 'initial' && injections === 1) || phase === 'new-fails') throw new Error('WEBVIEW_NO_CONTEXT: controlled target not ready');
-          if (phase === 'hold-old') return new Promise(resolve => { releaseOld = () => { view.window.eval(source); resolve(true); }; });
+          if (phase === 'hold-old') return new Promise(resolve => {
+            releaseOld = () => {
+              releaseOld = undefined;
+              view.window.eval(source);
+              resolve(true);
+            };
+          });
         }
         return view.window.eval(source);
       },

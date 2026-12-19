@@ -3,15 +3,16 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { chromium, type Browser } from 'playwright';
 import { afterEach, expect, it, onTestFinished, vi } from 'vitest';
 import { PlaywrightCdpAdapter } from '../src/cdp/adapter';
+import { RECORD_DRAIN } from '../src/recorder/inject';
 import type { InteractionEvent } from '../src/recorder/recorder';
-import { JSDOM } from './helpers/dom';
+import { JSDOM, type TestDom } from './helpers/dom';
 
 afterEach(() => { vi.restoreAllMocks(); });
 
 async function recordWindows(
   onDrain: (id: string) => Promise<void>,
   onEvent?: (event: InteractionEvent) => void,
-  evaluate?: (id: string, read: () => unknown) => Promise<unknown>,
+  evaluate?: (id: string, read: (renderer?: TestDom['window']) => unknown) => Promise<unknown>,
   ids = ['open', 'submit'],
 ) {
   // Run actual DOM listeners. The transport can delay either renderer execution or delivery of its response.
@@ -26,7 +27,7 @@ async function recordWindows(
     isClosed: () => false,
     context: () => context,
     evaluate: async (expression: string) => {
-      const read = () => windows[index].eval(expression);
+      const read = (renderer = windows[index]) => renderer.eval(expression);
       const result = evaluate ? await evaluate(id, read) : read();
       if (Array.isArray(result) && result.length) await onDrain(id);
       return result;
@@ -70,6 +71,36 @@ async function recordWindows(
     disconnect() { connected = false; browser.emit('disconnected'); },
   };
 }
+
+it('断线十秒后才在新页面执行的录制初始化不能读取输入或留下事件', async () => {
+  const { window: late } = new JSDOM('<input id="note" aria-label="Note">', { runScripts: 'outside-only' });
+  onTestFinished(() => late.close());
+  const pending: Array<() => unknown> = [];
+  const { adapter, typeNote, disconnect } = await recordWindows(
+    async () => {}, undefined, async (_, run) => {
+      pending.push(() => run(late));
+      return run();
+    }, ['fresh'],
+  );
+  typeNote('fresh', 'on time');
+  const startup = pending.slice();
+  expect(await adapter.stopRecording()).toMatchObject([{ type: 'fill', params: { value: 'on time' } }]);
+  disconnect();
+  const input = late.document.querySelector('input')!;
+  const reads = vi.spyOn(input, 'value', 'get');
+  // Replay only the startup traffic to a delayed renderer. Any prefix could be the last delivery.
+  vi.spyOn(late.Date, 'now').mockReturnValue(Date.now() + 10_000);
+  expect(startup.length).toBeGreaterThan(0);
+  for (const deliver of startup) {
+    await deliver();
+    input.focus();
+    input.value = 'after expiry';
+    input.dispatchEvent(new late.InputEvent('input', { bubbles: true }));
+    input.blur();
+    expect.soft(reads).not.toHaveBeenCalled();
+    expect(late.eval(RECORD_DRAIN)).toEqual([]);
+  }
+});
 
 async function returnLast(id: string, slower: string) {
   if (id === slower) await new Promise<void>(resolve => setImmediate(resolve));

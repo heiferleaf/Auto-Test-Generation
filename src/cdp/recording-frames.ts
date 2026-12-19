@@ -1,38 +1,56 @@
 import { randomUUID } from 'node:crypto';
 import type { Frame, Page } from 'playwright';
-import { RECORD_DRAIN, RECORD_INJECT, REC_ACTIVE_OFF, REC_ACTIVE_ON } from '../recorder/inject';
+import { RECORD_INJECT, RECORD_LEASE_MS, REC_ACTIVE_OFF, REC_ACTIVE_ON } from '../recorder/inject';
 import { assertEmbeddedAccess, embeddedFrameEntry } from './embedded-frames';
 import type { TargetEntry } from './targets';
 
 type FrameDocument = { title: string; token: string };
 const currentDocument = '({ title: document.title, token: window.__atgFrameToken })';
 
+/** Start once per document. A retry must neither reset its first edit nor reopen an expired grant. */
+function startHost(owner: string, started: number): string {
+  return `(() => {
+    const owner = ${JSON.stringify(owner)};
+    const until = ${Date.now() + RECORD_LEASE_MS};
+    // Keep the last start time across stops so a delayed older activation cannot replace a
+    // newer owner. Renewals use the opaque owner, never this ordering hint.
+    if (window.__atgRecordingStarted >= ${started} || Date.now() >= until) return;
+    window.__atgDiscardRecording?.();
+    window.__recBuf = [];
+    window.__atgRecordingOwner = owner;
+    window.__atgRecordingUntil = until;
+    // Installation can already read the focused field. Grant permission before installing,
+    // in the same renderer task, so a delayed or partially delivered start cannot collect.
+    ${RECORD_INJECT};
+    ${REC_ACTIVE_ON};
+    window.__atgRecordingStarted = ${started};
+  })()`;
+}
+
 /** Run before page scripts, including in srcdoc. Never cross an inaccessible intermediate parent. */
 function frameRecorder(owner: string): string {
   return `(() => {
     const owner = ${JSON.stringify(owner)};
-    if (window === top) {
-      // A reloaded host has a new global object. Its descendants need the owner before their scripts run.
-      window.__atgRecordingOwner = owner;
-      ${RECORD_INJECT};
-      ${REC_ACTIVE_ON};
-      return null;
-    }
+    // A stale preload can outlive a half-open transport. Only the controller can start a host.
+    if (window === top) return null;
     let view = window;
     while (view !== top) {
       const parentView = view.frameElement?.ownerDocument.defaultView;
       if (!parentView || parentView !== view.parent) return null;
       view = parentView;
     }
-    if (view.__atgRecordingOwner !== owner) return null;
+    if (view.__atgRecordingOwner !== owner || !view.__atgRecorderActive?.()) return null;
     if (window.__atgRecordingOwner !== view.__atgRecordingOwner) {
+      window.__atgDiscardRecording?.();
+      window.__recBuf = [];
       window.__atgRecordingOwner = view.__atgRecordingOwner;
+      window.__atgRecordingHost = view;
       window.__atgStopFrameRecording = () => ${REC_ACTIVE_OFF};
       const token = window.__atgFrameToken = crypto.getRandomValues(new Uint32Array(4)).join('-');
       // A submit can synchronously remove or navigate this frame before the next Node poll.
       // Move only the undrained tail. Clone into the host realm so it retains no child objects.
       window.__atgLeaveRecording = () => {
-        if (view.__atgRecordingOwner !== owner || window.__atgRecordingOwner !== owner) return;
+        if (window.__atgRecordingOwner !== owner || !window.__atgRecorderActive()) return;
         // Parent pagehide can run first. Let descendants hand off their buffers before
         // ordinary stop removes the listeners in the whole subtree.
         for (let i = 0; i < window.frames.length; i++) {
@@ -54,7 +72,6 @@ function frameRecorder(owner: string): string {
         }
       };
       window.addEventListener('pagehide', window.__atgLeaveRecording, { once: true });
-      ${RECORD_DRAIN};
       ${RECORD_INJECT};
       ${REC_ACTIVE_ON};
     }
@@ -65,7 +82,12 @@ function frameRecorder(owner: string): string {
 /** Frame creation need not produce Target.targetCreated. Keep these listeners local to one recording. */
 export class RecordingFrames {
   private readonly owner = randomUUID();
+  private readonly started = performance.timeOrigin + performance.now();
   private readonly source = frameRecorder(this.owner);
+  private hosts: TargetEntry[] = [];
+  private readonly renewing = new WeakSet<object>();
+  private readonly installing = new WeakSet<object>();
+  private readonly heartbeat = setInterval(() => this.renew(), 1000);
   private readonly pages = new Map<Page, () => Promise<void>>();
   private readonly pending = new Map<Frame, Promise<void>>();
   private readonly discovered = new Map<Frame, FrameDocument>();
@@ -92,18 +114,40 @@ export class RecordingFrames {
     return this.pending.size && now - this.pendingSince < 1000 ? this.pendingSince : now;
   }
 
-  watch(targets: TargetEntry[]): void {
-    let known: Set<Frame | undefined> | undefined;
-    for (const { page, frame } of targets) {
-      if (frame || !page?.addInitScript || page.isClosed() || this.pages.has(page)) continue;
-      known ??= new Set(targets.map(t => t.frame));
-      this.watchPage(page, known);
+  /** Same-origin descendants check their host directly. Never send a heartbeat to every frame. */
+  trackHosts(targets: TargetEntry[]): void {
+    this.hosts = targets.filter(t => !t.frame);
+  }
+
+  private renew(): void {
+    // Use the send time. An evaluation queued behind a frozen renderer grants no extra time.
+    const source = `(() => {
+      if (window.__atgRecordingOwner !== ${JSON.stringify(this.owner)} || !window.__atgRecorderActive?.()) return;
+      window.__atgRecordingUntil = Math.max(window.__atgRecordingUntil, ${Date.now() + RECORD_LEASE_MS});
+    })()`;
+    for (const { page, target } of this.hosts) {
+      // Refreshing the target list can wrap the same live Page in a new CdpTarget.
+      const host = page ?? target;
+      if (page?.isClosed() || this.renewing.has(host)) continue;
+      this.renewing.add(host);
+      void target.evaluate(source).catch(() => { /* A lost grant expires in the renderer. */ })
+        .finally(() => this.renewing.delete(host));
     }
   }
 
-  private watchPage(page: Page, known: Set<Frame | undefined>): void {
-    // The owner token also makes a late init script or evaluate harmless after stop/restart.
-    const marked = page.evaluate(`window.__atgRecordingOwner = ${JSON.stringify(this.owner)}`).catch(() => {});
+  install({ page, target }: TargetEntry, known: Set<Frame | undefined>): Promise<unknown> | undefined {
+    const host = page ?? target;
+    if (this.installing.has(host)) return;
+    this.installing.add(host);
+    const setup = target.evaluate(startHost(this.owner, this.started))
+      .finally(() => this.installing.delete(host));
+    if (page?.addInitScript && !page.isClosed() && !this.pages.has(page)) {
+      this.watchPage(page, known, setup.catch(() => {}));
+    }
+    return setup;
+  }
+
+  private watchPage(page: Page, known: Set<Frame | undefined>, marked: Promise<unknown>): void {
     const preload = page.addInitScript(this.source).catch(() => undefined);
     const setup = Promise.all([marked, preload]);
     this.preparing.add(setup);
@@ -131,6 +175,14 @@ export class RecordingFrames {
       });
       this.pending.set(frame, task);
     };
+    const navigated = (frame: Frame) => {
+      if (frame !== page.mainFrame()) return changed(frame);
+      // A new top-level document has no owner. Its children wait for this controller's
+      // fresh grant, including those created before the preload saw an active host.
+      if (this.pages.has(page)) {
+        marked = page.evaluate(startHost(this.owner, this.started)).catch(() => {});
+      }
+    };
     const detached = (frame: Frame) => {
       this.detached = true;
       this.pending.delete(frame);
@@ -139,14 +191,14 @@ export class RecordingFrames {
     const close = async () => {
       this.pages.delete(page);
       page.off('frameattached', changed);
-      page.off('framenavigated', changed);
+      page.off('framenavigated', navigated);
       page.off('framedetached', detached);
       page.off('close', close);
       try { await (await preload)?.dispose(); } catch { /* The page already closed. */ }
     };
     this.pages.set(page, close);
     page.on('frameattached', changed);
-    page.on('framenavigated', changed);
+    page.on('framenavigated', navigated);
     page.on('framedetached', detached);
     page.on('close', close);
     for (const frame of page.frames()) changed(frame, known.has(frame));
@@ -194,6 +246,8 @@ export class RecordingFrames {
   }
 
   async stop(): Promise<void> {
+    clearInterval(this.heartbeat);
+    this.hosts = [];
     await this.settle([...this.pages.values()].map(close => close()));
     this.pending.clear();
     this.preparing.clear();

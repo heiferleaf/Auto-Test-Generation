@@ -16,8 +16,8 @@ export type { Locator } from '../types/step';
 import type { InteractionEvent } from '../recorder/recorder';
 import { appendRecordingEvent, emitRecordingEvent } from '../recorder/recorder';
 import {
-  RECORD_INJECT, RECORD_DRAIN, timedRecordDrain, REC_STATS_DRAIN, PICK_INJECT, PICK_DRAIN, PICK_STOP,
-  REC_ACTIVE_ON, REC_ACTIVE_OFF, highlightPaintSource, CLICK_HIGHLIGHT_PAINT, HIGHLIGHT_CLEAR, sanitizeLocator,
+  RECORD_DRAIN, timedRecordDrain, REC_STATS_DRAIN, PICK_INJECT, PICK_DRAIN, PICK_STOP,
+  REC_ACTIVE_OFF, highlightPaintSource, CLICK_HIGHLIGHT_PAINT, HIGHLIGHT_CLEAR, sanitizeLocator,
   normalizeHighlightResult, type HighlightPaintResult,
 } from '../recorder/inject';
 import { buildCoverage, normalizeStats, type RecordingCoverage, type TargetCoverage } from '../recorder/coverage';
@@ -546,6 +546,7 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
       }
     }
     this.targets = targets;
+    if (this.recording) this.recordingCycle?.frames.trackHosts(targets);
     // 重新枚举会产生全新的 TargetEntry 对象；把 this.current 重新指向同 id 的新条目，
     // 避免其悬空在旧列表上（录制中途 refresh 若悬空，后续 fill/click 会作用于失效目标）。
     if (prevId) {
@@ -711,11 +712,8 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
       if (t.frame) continue;
       void t.target.evaluate(RECORD_DRAIN).catch(() => undefined);
     }
+    cycle.frames.trackHosts(this.targets);
     this.injectRecorderIntoTargets();
-    for (const t of this.targets) {
-      if (t.frame) continue;
-      void t.target.evaluate(REC_ACTIVE_ON).catch(() => undefined);
-    }
     // 再开启动态监听：中途新开的 webview 也能被录到。
     this.startTargetWatch();
     // 实时增量轮询：周期性 drain 各 target 缓冲，把新增事件通过 onEvent 推给订阅者。
@@ -833,11 +831,13 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
     this.recordingListener = null;
     try {
       const collect = async () => {
-        await Promise.all([drain, framesStopped]);
+        await framesStopped;
         if (this.recordingCycle !== cycle) return;
         if (cycle) this.targets = cycle.frames.publish(this.targets, injected);
         const targets = [...this.targets];
-        await Promise.all(targets.map(t => this.withDrainTimeout(t.target, REC_ACTIVE_OFF)));
+        // Preserve each responsive window's tail before a stalled incremental read can exhaust
+        // its remaining grant. Only the final read must wait for the earlier batch to finish.
+        await Promise.all([drain, ...targets.map(t => this.withDrainTimeout(t.target, REC_ACTIVE_OFF))]);
         if (this.recordingCycle !== cycle) return;
         // Deactivation flushes pending edits. Read stats after this flush so the final fill is counted.
         const [coverage] = await Promise.all([
@@ -995,12 +995,13 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
   private injectRecorderIntoTargets(): void {
     const cycle = this.recordingCycle;
     if (!cycle || !this.recording) return;
-    cycle.frames.watch(this.targets);
+    let known: Set<Frame | undefined> | undefined;
     for (const t of this.targets) {
       if (t.frame) continue;
       if (this.injectedTargets.has(t.info.id)) continue;
-      void t.target.evaluate(RECORD_INJECT)
-        .then(() => {
+      known ??= new Set(this.targets.map(entry => entry.frame));
+      void cycle.frames.install(t, known)
+        ?.then(() => {
           if (this.recording && this.recordingCycle === cycle) this.injectedTargets.add(t.info.id);
         })
         .catch((err) => {

@@ -248,10 +248,62 @@ const ATG_LOCATOR_HELPERS = `(() => {
   window.__atgObservationOf = (el) => window.__atgActionable(el) ? window.__atgEncodeLocator(el, false) : {};
 })()`;
 
+/** Leave headroom for the existing 200ms poll, including background timer coalescing. */
+export const RECORD_LEASE_MS = 3500;
+
+// Only a normal stop may flush the last edit. On expiry, discard it without reading the field.
+const stopRecorder = (discard: boolean) => `(() => {
+  if (window.__atgLeaveRecording) {
+    window.removeEventListener('pagehide', window.__atgLeaveRecording);
+    window.__atgLeaveRecording = undefined;
+  }
+  const owner = window.__atgRecordingOwner;
+  if (owner) {
+    // A new frame may already be listening before Node has published its handle. Keep the
+    // host's grant intact until its descendants have checked it and flushed their tails.
+    for (let i = 0; i < window.frames.length; i++) {
+      try {
+        const child = window.frames[i];
+        if (child.__atgRecordingOwner === owner) child.${discard ? '__atgDiscardRecording' : '__atgStopFrameRecording'}?.();
+      } catch (_) { /* A cross-origin child cannot belong to this recorder. */ }
+    }
+  }
+  ${discard ? 'window.__recBuf = [];' : 'try { window.__atgFlushFill?.(); } catch (_) {}'}
+  window.__recActive = false;
+  window.__atgRecordingOwner = undefined;
+  window.__atgRecordingHost = undefined;
+  window.__atgRecordingUntil = undefined;
+  window.__atgWatchRecorder?.(false);
+  window.__atgIntent = null;
+  window.__atgLabelClick = null;
+  if (window.__atgIdleTimer) clearTimeout(window.__atgIdleTimer);
+  window.__atgIdleTimer = null;
+  window.__atgPendingFill = null;
+  window.__atgTextFillSeen = null;
+  window.__atgPasswordFields = null;
+  window.__atgRecordedFillClick = null;
+  window.__atgFillPointerField = null;
+  return true;
+})()`;
+export const REC_ACTIVE_OFF = stopRecorder(false);
+
 /** 在目标上下文内执行的注入脚本（字符串形式，供 CdpTarget.evaluate 使用）。 */
 export const RECORD_INJECT = ATG_LOCATOR_HELPERS + `;(() => {
   window.${REC_BUF} = window.${REC_BUF} || [];
   if (window.__atgIdleTimer) { try { clearTimeout(window.__atgIdleTimer); } catch (_) {} window.__atgIdleTimer = null; }
+  window.__atgDiscardRecording = () => ${stopRecorder(true)};
+  // Standalone use does not have a controller. Managed documents already have an owner and deadline.
+  if (!window.__atgRecordingOwner && window.__recActive === undefined) window.__atgRecordingUntil = Infinity;
+  const active = window.__atgRecorderActive = () => {
+    if (window.__recActive === false) return false;
+    const owner = window.__atgRecordingOwner;
+    const host = window.__atgRecordingHost || window;
+    try {
+      if (host.__atgRecordingOwner === owner && Date.now() < host.__atgRecordingUntil) return true;
+    } catch (_) { /* A navigation can make the previous host inaccessible. */ }
+    window.__atgDiscardRecording();
+    return false;
+  };
   const locOf = (el) => window.__atgLocOf(el);
   // A roleless handler's caption is visible text. An ancestor's label would describe another object.
   const clickLocator = node => window.__atgEncodeLocator(node, window.__atgInteractive(node, false), true);
@@ -283,6 +335,7 @@ export const RECORD_INJECT = ATG_LOCATOR_HELPERS + `;(() => {
   // Disable the value-reading focus listener left by older recorder versions in a live renderer.
   window.__atgFillSeen = null;
   window.__atgBaselineInitialText = () => {
+    if (!active()) return;
     // Native text controls can commit pre-recording edits when a later click moves focus.
     const field = focusedFillable();
     if (!isPassword(field) && isPlainTextControl(field)) window.__atgTextFillSeen?.set(field, field.value);
@@ -318,7 +371,7 @@ export const RECORD_INJECT = ATG_LOCATOR_HELPERS + `;(() => {
     const ec = el?.editContext;
     if (!ec || typeof ec.addEventListener !== 'function' || boundEditors.get(el) === ec) return false;
     const onUpdate = () => {
-      if (el.isConnected && el.editContext === ec) window.__atgEmitFill(el);
+      if (active() && el.isConnected && el.editContext === ec) window.__atgEmitFill(el);
     };
     ec.addEventListener('textupdate', onUpdate);
     ec.addEventListener('textformatupdate', onUpdate);
@@ -327,18 +380,15 @@ export const RECORD_INJECT = ATG_LOCATOR_HELPERS + `;(() => {
   };
   window.__atgBindEditContext = bindEditContext;
   if (!window.__atgTextFillSeen && window.__recActive !== false) window.__atgTextFillSeen = new WeakMap();
-  let pendingFill = window.__atgPendingFill || null;
   // Page time origins differ. Compare absolute capture times instead of CDP reply times.
   const capturedAt = () => performance.timeOrigin + performance.now();
   const stamp = (event, time = capturedAt()) =>
     Object.defineProperty(event, '__atgCapturedAt', { value: time });
-  let idleTimer = window.__atgIdleTimer || null;
   const flushFill = () => {
-    if (window.__recActive === false) return;
-    if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; window.__atgIdleTimer = null; }
-    if (!pendingFill) return;
-    const fill = pendingFill;
-    pendingFill = null;
+    if (!active()) return;
+    if (window.__atgIdleTimer) { clearTimeout(window.__atgIdleTimer); window.__atgIdleTimer = null; }
+    const fill = window.__atgPendingFill;
+    if (!fill) return;
     window.__atgPendingFill = null;
     if (!fill.passwordEdit && typeof fill.val !== 'string') return;
     const event = fill.passwordEdit ? { type: 'fill', locator: fill.loc, passwordEdit: true }
@@ -358,15 +408,15 @@ export const RECORD_INJECT = ATG_LOCATOR_HELPERS + `;(() => {
   window.__atgFlushFill = flushFill;
   const queueFill = fill => {
     fill.time = capturedAt();
+    const pendingFill = window.__atgPendingFill;
     if (pendingFill && !sameLocator(pendingFill.loc, fill.loc)) flushFill();
-    pendingFill = fill;
+    if (!active()) return;
     window.__atgPendingFill = fill;
-    if (idleTimer) clearTimeout(idleTimer);
-    idleTimer = setTimeout(flushFill, 400);
-    window.__atgIdleTimer = idleTimer;
+    if (window.__atgIdleTimer) clearTimeout(window.__atgIdleTimer);
+    window.__atgIdleTimer = setTimeout(flushFill, 400);
   };
   const emitFill = (el, observeOnly = false) => {
-    if (window.__recActive === false) return;
+    if (!active()) return;
     const node = fillableOf(el);
     if (!node) return;
     const raw = fillValue(node);
@@ -398,7 +448,7 @@ export const RECORD_INJECT = ATG_LOCATOR_HELPERS + `;(() => {
   };
   const submitClicks = window.__atgSubmitClicks || (window.__atgSubmitClicks = new WeakMap());
   window.__atgOnEvent = (ev) => {
-    if (window.__recActive === false) return;
+    if (!active()) return;
     try {
       if (window.${PICK_FLAG} && ev.type === 'click') return;
       let el = ev.target;
@@ -503,7 +553,7 @@ export const RECORD_INJECT = ATG_LOCATOR_HELPERS + `;(() => {
   };
   window.__atgPollFill = () => {
     try {
-      if (!window.__recActive) return;
+      if (!active() || !window.__recActive) return;
       const ae = focusedFillable();
       if (!ae) return;
       bindEditContext(ae);
@@ -522,7 +572,7 @@ export const RECORD_INJECT = ATG_LOCATOR_HELPERS + `;(() => {
   // Snapshot the editing field before a pointer moves focus to the clicked control.
   // These delegates can be updated even in a renderer with an older recorder installed.
   window.__atgTrackFillIntent = (ev) => {
-    if (window.__recActive === false) return;
+    if (!active()) return;
     window.__atgLabelClick = null;
     window.__atgRecordedFillClick = null;
     window.__atgIntent = null;
@@ -531,7 +581,7 @@ export const RECORD_INJECT = ATG_LOCATOR_HELPERS + `;(() => {
   };
   window.__atgBaselineFocusedFill = (ev) => {
     try {
-      if (window.__recActive === false) return;
+      if (!active()) return;
       const el = typeof ev.composedPath === 'function' ? (ev.composedPath()[0] || ev.target) : ev.target;
       if (!(el instanceof Element) || baselineClickFill(el) || !isFillable(el) || isPassword(el)) return;
       const seen = window.__atgTextFillSeen;
@@ -567,7 +617,7 @@ export const RECORD_INJECT = ATG_LOCATOR_HELPERS + `;(() => {
   // A composed event reaches document and its ShadowRoot. Deduplicate event identity, never content.
   const handledEvents = new WeakSet();
   const onEv = (ev) => {
-    if (window.__recActive === false) return;
+    if (!active()) return;
     if (handledEvents.has(ev)) return;
     handledEvents.add(ev);
     try { window.__atgOnEvent(ev); } catch (_) {}
@@ -588,7 +638,7 @@ export const RECORD_INJECT = ATG_LOCATOR_HELPERS + `;(() => {
   };
   const onKeyDown = (ev) => {
     try {
-      if (window.__recActive === false) return;
+      if (!active()) return;
       if (window.${PICK_FLAG}) return;
       const key = ev.key || '';
       if (key === 'Shift' || key === 'Control' || key === 'Alt' || key === 'Meta') return;
@@ -611,7 +661,7 @@ export const RECORD_INJECT = ATG_LOCATOR_HELPERS + `;(() => {
   };
   const onFocusIn = (ev) => {
     try {
-      if (window.__recActive === false) return;
+      if (!active()) return;
       const el = typeof ev.composedPath === 'function' ? (ev.composedPath()[0] || ev.target) : ev.target;
       if (!(el instanceof Element)) return;
       window.__atgBindEditContext(el);
@@ -634,7 +684,7 @@ export const RECORD_INJECT = ATG_LOCATOR_HELPERS + `;(() => {
   window.__atgBindRecorderDocument = bindDocument;
   const refreshRoots = (rescan) => {
     // A queued mutation can outlive a renderer that is being closed.
-    if (window.__recActive === false || typeof document === 'undefined') return;
+    if (typeof document === 'undefined' || !active()) return;
     bindDocument();
     // An iframe has its own Element constructor, focus and event buffer. Its recorder runs there.
     document.querySelectorAll('*').forEach((n) => {
@@ -644,14 +694,14 @@ export const RECORD_INJECT = ATG_LOCATOR_HELPERS + `;(() => {
   // Keep delegated listeners across recordings, but observe the surviving Document only while capturing.
   const observer = new MutationObserver(() => refreshRoots(false));
   let pollTimer;
-  window.__atgWatchRecorder = (active) => {
-    if (!active) {
+  window.__atgWatchRecorder = (enable) => {
+    if (!enable) {
       observer.disconnect();
       clearInterval(pollTimer);
       pollTimer = undefined;
       return;
     }
-    if (pollTimer !== undefined) return;
+    if (pollTimer !== undefined || !active()) return;
     refreshRoots(true);
     observer.observe(document, { childList: true, subtree: true });
     pollTimer = setInterval(() => {
@@ -734,6 +784,9 @@ export const PICK_STOP = `(() => { if (typeof window.__atgPickCancel === 'functi
 /** 开始录制后才轮询当前可填节点；未录制时打字不得灌进 __recBuf。每次开录重置 fill 基线，避免把已有文档当一次填充。 */
 export const REC_ACTIVE_ON = `(() => {
   window.__recActive = true;
+  // Standalone injection has no controller. Adapter-managed captures always carry an owner.
+  if (!window.__atgRecordingOwner) window.__atgRecordingUntil = Infinity;
+  if (window.__atgRecorderActive && !window.__atgRecorderActive()) return false;
   window.__atgStats = { intents: 0, emitted: 0, dropped: 0, recovered: 0, reasons: {} };
   window.__atgIntent = null;
   window.__atgLabelClick = null;
@@ -743,38 +796,6 @@ export const REC_ACTIVE_ON = `(() => {
   window.__atgPasswordFields = new WeakSet();
   window.__atgWatchRecorder?.(true);
   window.__atgBaselineInitialText?.();
-  return true;
-})()`;
-export const REC_ACTIVE_OFF = `(() => {
-  // A frame can be listening before its Playwright handle has been published. Stop it in
-  // the same turn as its owner, even if a navigation races the final target snapshot.
-  if (window.__atgLeaveRecording) {
-    window.removeEventListener('pagehide', window.__atgLeaveRecording);
-    window.__atgLeaveRecording = undefined;
-  }
-  const owner = window.__atgRecordingOwner;
-  window.__atgRecordingOwner = undefined;
-  if (owner) {
-    for (let i = 0; i < window.frames.length; i++) {
-      try {
-        const child = window.frames[i];
-        if (child.__atgRecordingOwner === owner) child.__atgStopFrameRecording?.();
-      } catch (_) { /* A cross-origin child cannot belong to this recorder. */ }
-    }
-  }
-  // Preserve the already-observed tail before disabling every source of subsequent input.
-  try { if (window.__recActive !== false && typeof window.__atgFlushFill === 'function') window.__atgFlushFill(); } catch (_) {}
-  window.__recActive = false;
-  window.__atgWatchRecorder?.(false);
-  window.__atgIntent = null;
-  window.__atgLabelClick = null;
-  if (window.__atgIdleTimer) clearTimeout(window.__atgIdleTimer);
-  window.__atgIdleTimer = null;
-  window.__atgPendingFill = null;
-  window.__atgTextFillSeen = null;
-  window.__atgPasswordFields = null;
-  window.__atgRecordedFillClick = null;
-  window.__atgFillPointerField = null;
   return true;
 })()`;
 
