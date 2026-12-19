@@ -17,11 +17,11 @@
 |---|---|---|
 | S1 / S2 默认界面 | [运行前后的窗口变化](../../test/live-default-scope.browser.test.ts)在 Chrome 159 核对 8 种情况。新窗尚在等待第一个响应时即拒绝无目标提交，主界面实收零次。受控 Electron 45.4.1 另测明确指向原窗口、临时窗口关闭后恢复、主页面与原生内嵌页交替操作。[无原生清单](../../test/independent-fallback-identity.test.ts)时另核对页面身份。 | 仅运行开始时固定归属。新会话和已失效对象仍需重新观察。 |
 | S1 同源子页面 | [公开工具回放](../../test/independent-same-origin-frame-live.test.ts)验证局部高亮、填写、延迟结果、点击及主界面恢复。跳转跨源后，刷新前后均拒绝旧稿。Chrome 159 和 Electron 45.4.1 均验证旧目标计时失败时阻止后续提交。原生内嵌页和空白同源子页可分别提交。 | 并行负载下，Electron 和 Chrome 都曾出现子页截图可见性等待超时。保留原时限，两端各复验动态录制与同源操作 19 项通过。高负载时仍可能拿不到步骤图。导航中的操作及多客户端差异仍须分别核对。 |
-| S1 / S2 / S3 组件内定位 | Chrome 159 与受控 Electron 45.4.1 分别通过 [26 项组合操作和配图测试](../../test/combined-action-target.browser.test.ts)，对照重复标识、同名异角色、主子页异位、预拍与实收操作。独立检查透明输入、焦点迁移、标签改绑与富文本嵌套后，核对原值、事件次数和失败步骤。 | 限普通页与可访问子页的本次样例。单独的 HTML 表单 `name` 能被旧查询识别时，仍须核实是否有相符的可访问名称。 |
+| S1 / S2 / S3 组件内定位 | Chrome 159 与受控 Electron 45.4.1 分别通过 [47 项组合操作和配图测试](../../test/combined-action-target.browser.test.ts)，对照重复标识、同名异角色、主子页异位、预拍与实收操作。独立检查透明输入、焦点迁移、标签改绑与富文本嵌套后，核对原值、事件次数和失败步骤。 | 限普通页与可访问子页的本次样例。单独的 HTML 表单 `name` 能被旧查询识别时，仍须核实是否有相符的可访问名称。 |
 | S1 文件交接 | [受控 Chrome 和 Electron](../../test/select-file-live.test.ts) 使用独立样例，核对文件顺序、内容、移除、无效文件时零提交及提交后的失败。 | 目标应用的附件业务结果还需在应用内确认。对话生成文件、直接上传和分享分别记录。 |
 | S2 选择与循环 | [同名下拉框](../../test/independent-select-identity.test.ts)检查选中值与事件次数。[队列](../../test/conditional-loop-mcp.test.ts)逐轮判断，核对已处理数量和空队列重跑。 | 末次步骤状态不等同于每轮完整历史。 |
 | S2 元素断言 | [Chrome 页面与 Frame](../../test/independent-element-image-scope.test.ts) 和 [Electron 内嵌页](../../test/scoped-exact-click.electron.test.ts) 对比裁剪像素、拒绝冲突线索。 | [语义定位](../../test/independent-observation-states-live.test.ts) 可排除同名隐藏副本。多个独立可见项或未消歧的结构定位仍拒绝画框。 |
-| S2 同名操作 | [实际点击与工作台配图](../../test/independent-visible-click-live.test.ts)核对透明副本、启用等待、悬停换对象和禁用。多个可见同名按钮零按下、零写入。 | 预拍和派发各自定位。同一次派发锁定原对象，预拍与派发之间仍可能发生页面变化。 |
+| S2 同名操作 | [实际点击与工作台配图](../../test/independent-visible-click-live.test.ts)核对透明副本、启用等待、悬停换对象和禁用。多个可见同名按钮零按下、零写入。 | 没有 CSS 的 XPath 点击在本次预拍与派发间锁定对象，实测同名替换、禁用、菜单操作改名、表单提交值或目的地属性改变时均零派发。其他定位方式没有统一的跨预拍保证。 |
 | S3 工作台 | [真实工作台入口和本地 WebSocket](../../test/independent-step-evidence-scope.test.ts) 核对编辑、删除、首步失败和再次导出。[特殊步骤名](../../test/independent-shot-map-keys.test.ts)核对新客户端回读。 | 未验证超大图片稿或可选版本插件。使用感受待用户验收。 |
 | S4 人工录制 | [录制时序](../../test/recording-history-contract.test.ts)核对重复事件与停录历史。Chrome 159、Electron 45.4.1 各通过 [12 项动态子页用例](../../test/dynamic-same-origin-recording.browser.test.ts)，含提交后立即关闭、外层一并移除、同名结果页拒绝旧步骤、重载后继续录制、停录与新一轮输入。 | [失联测试](../../test/recording-connection-loss.browser.test.ts)在 Chrome 159 核对断开 5 秒、保留浏览器侧连接后刷新、调试暂停恢复和仅重连时，主子页均无新增读值。未交付暂存已清空。[迟到安装](../../test/independent-record-stop-order.test.ts)另用模拟时钟核对。断开可能丢失未送达的最后编辑。未验操作系统休眠与手工文件选择。 |
 
@@ -36,7 +36,9 @@
 
 以上整稿复验未覆盖 CodeBuddy 真机、云端分享及手工录制文件选择。软件内业务、成员权限和持久副作用按每次实际执行分别确认。
 
-WorkBuddy 5.11.3 的[产物操作样例](../../examples/workbuddy-office-delivery.md)另有分段实测。对话已提交一次，原任务完成后从等待产物处连续跑过 24 步，分别打开 Word、PPT 和各自的分享菜单。新任务 30 步连续回放、图片生成和文件正文未确认。[上传与分享样例](../../examples/workbuddy-personal-library-and-link.script.json)有 43 个叶步骤，直接操作个人资料库、单文件链接和分享记录。两份模板均经 `script.import` 读取。上传后从目标库重新打开文件、查到唯一分享记录及撤销仍欠一条连续的业务证据。末组旧编号含 revoke，实际只查记录。不能将个人资料库推定为任意知识库。
+WorkBuddy 5.11.3 的[产物示例与恢复方法](../../examples/workbuddy-office-delivery.md)分段验证。早期任务从等待产物开始连续通过 24 步，能打开 Word、PPT 及各自分享菜单。新任务提交一次并取得两份交付卡。本地合成文件的 Word 数据、PPT 三页内容和页序正确，主界面选中 Word，另查到匹配的独立页面标题。等待“查看所有产物”稳定时超时。页面报告隐藏时，截图、点击分享及重启后的任务导航也曾超时。独立 Electron 45.4.1 同进程遮挡下 18 次操作均收到一次可信按下及点击，未复现该停滞。新任务 30 步连续通过、正文在软件内可读以及图片生成仍未验证。
+
+[资料库与分享样例](../../examples/workbuddy-personal-library-and-link.script.json)含 44 个叶步骤，按授权单独提取组执行。个人资料库查到旧合成文件、位置和代号摘要。未核实库内重开、单文件链接创建、记录和撤销，未发送给联系人。末组仅查询记录。个人资料库不能代表任意知识库。[公开 MCP 受控用例](../../test/draft-snapshot-fill-mcp.browser.test.ts)验证当前错误文案、重复结果、错误位置、相似代号和无关弹窗。夹具的上传与复制仅核对控件动作，不能证明业务结果。Chrome 159 的草稿和产物用例共 56 项通过。用公开 MCP 分别导入 30 步、44 步模板及单独提取的 8 步资料库查询稿。原尺寸重启后仍能识别任务，但后台页面等待稳定失败，未重发生成、上传或复制。服务按本次持有的句柄停止，后两次成功启动的测试实例均未确认正常退出，随后启动器终止所持进程，已复查进程与监听消失。
 
 ### Agent 盲测与重跑
 
