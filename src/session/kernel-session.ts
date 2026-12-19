@@ -2,13 +2,18 @@ import { StepTrace } from './step-trace';
 import { randomUUID } from 'node:crypto';
 import type { KernelAdapter, RunSceneOptions } from './kernel-adapter';
 import { CdpError } from '../cdp/adapter';
-import type { Script, Step } from '../types/step';
+import type { Script, Step, StepTarget } from '../types/step';
 import type { SessionSnapshot, SharedRun } from './shared-state';
 import { assertIdle, SessionBusyError } from './activity';
 import { isLeafStep, isPureTimer, stepAssertion, stepLocator } from '../types/step';
 import { withRootRun, withStepTarget } from './run-context';
 import { validateRunnableScript } from '../script/validate';
 import { assertionFailureLocator, failureSubjectOf, type FailureSubject } from '../executor/failure-context';
+
+// Frame bindings live in the current operation. Only legacy exact IDs belong on the wire.
+function exactId(target?: StepTarget): string | undefined {
+  return typeof target === 'string' ? target : undefined;
+}
 
 /** One server owns the operation, progress and terminal evidence for every connected client. */
 export class KernelSession {
@@ -105,7 +110,7 @@ export class KernelSession {
             try {
               const locator = stepLocator(step);
               // Burn the executed object's frame into this step's PNG, so cached history needs no live coordinates.
-              const options = { ...(step.target ? { target: step.target } : {}), ...(locator ? { highlight: locator } : {}) };
+              const options = { ...(typeof step.target === 'string' ? { target: step.target } : {}), ...(locator ? { highlight: locator } : {}) };
               const png = await this.captureRunScene(Object.keys(options).length ? options : undefined);
               shots[stepId] = `data:image/png;base64,${png.toString('base64')}`;
             } catch (error) { run.error ??= `步骤 ${stepId} 截图缺失：${error instanceof Error ? error.message : String(error)}`; }
@@ -136,7 +141,7 @@ export class KernelSession {
       const locator = step.locator;
       if (!capture || !locator) throw new Error('适配器无法确认本轮点击对象配图');
       const png = await withStepTarget(this.adapter, step.target, true,
-        () => capture.call(this.adapter, locator, step.target));
+        () => capture.call(this.adapter, locator, exactId(step.target)));
       return { shot: png.toString('base64') };
     } catch (error) {
       return { error: `步骤 ${step.id} 截图缺失：${error instanceof Error ? error.message : String(error)}` };
@@ -148,7 +153,7 @@ export class KernelSession {
     if (preview.target !== undefined && preview.target !== step.target) return;
     try {
       const png = await withStepTarget(this.adapter, step.target, true,
-        () => this.captureRunScene({ target: step.target, highlight: preview.highlight }));
+        () => this.captureRunScene({ target: exactId(step.target), highlight: preview.highlight }));
       return Buffer.isBuffer(png) ? png.toString('base64') : undefined;
     } catch {
       return undefined;
@@ -165,7 +170,8 @@ export class KernelSession {
     while (stack.length) { const candidate = stack.pop()!; if (candidate.id === stepId) { step = candidate; break; } stack.push(...(candidate.children ?? [])); }
     const confirmed = subject?.stepId === stepId ? subject : undefined;
     const target = confirmed ? confirmed.target : step?.target;
-    const scene: NonNullable<SharedRun['failure']> = { stepId, target };
+    const id = exactId(target);
+    const scene: NonNullable<SharedRun['failure']> = { stepId, target: id };
     if (confirmed?.phase === 'target') {
       // The selected renderer never became trustworthy; photographing the previous page would invent evidence.
       scene.error = '目标选择失败，无法确认失败界面；未采集截图或高亮区域';
@@ -177,8 +183,8 @@ export class KernelSession {
     try {
       // The run's frozen index resolves to the original entry, even if observation selected another interface.
       await withStepTarget(this.adapter, target, true, async () => {
-        if (target) await this.adapter.selectTarget(target);
-        scene.pngBase64 = (await this.captureRunScene(target ? { target } : undefined)).toString('base64');
+        if (id) await this.adapter.selectTarget(id);
+        scene.pngBase64 = (await this.captureRunScene(id ? { target: id } : undefined)).toString('base64');
         if (confirmed?.locatorError) {
           // The action could not confirm its subject. A generic read could now return a replacement.
           scene.error = confirmed.locatorError;

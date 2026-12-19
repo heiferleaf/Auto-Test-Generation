@@ -18,7 +18,7 @@
 
 | 场景 | 可复现入口 | 仍需核实 |
 |---|---|---|
-| S1 功能分析、成稿、维护 | [操作指南](../../.agents/skills/electron-cdp-test/SKILL.md)、[版本化样品室](../../test/fixtures/versioned-sample-room/README.md)、[维护稿](../../examples/workbuddy.script.json) | 同一能力的直接界面操作和委托内置助手分别取证。复核跨会话目标与中途新建、替换的内嵌页面。[文件选择](../../test/select-file-live.test.ts)已覆盖原生文件输入控件。仅系统选择窗口、目录和手工录制仍未覆盖，具体软件的上传结果需单独确认。 |
+| S1 功能分析、成稿、维护 | [操作指南](../../.agents/skills/electron-cdp-test/SKILL.md)、[版本化样品室](../../test/fixtures/versioned-sample-room/README.md)、[维护稿](../../examples/workbuddy.script.json) | 同一能力的直接界面操作和委托内置助手分别取证。同源详情页可按业务行从初态重新打开，独立窗口与原生 webview 仍须重新核实。[文件选择](../../test/select-file-live.test.ts)已覆盖原生文件输入控件。仅系统选择窗口、目录和手工录制仍未覆盖，具体软件的上传结果需单独确认。 |
 | S2 稳定功能回归 | [执行顺序](../../test/step-trace-contract.test.ts)、[执行记录](../../test/mcp-execution-progress-receipt.test.ts)、[执行契约](../../test/replay-contract.test.ts) | 进度表只记录每步最后状态，长轨迹只保留末尾及总次数。重复写入要核对软件回执和实际次数，丢失响应时先观察结果。 |
 | S3 展示和编辑 | [应用入口交互](../../test/ui-core-e2e.test.ts)、[步骤摘要](../../test/workbench-step-summaries.test.ts) | 选中步骤核对真实截图、对象位置、失败现场。手动修改、插入和调整后重跑与导出，用户体验待验收。 |
 | S4 人工录制 | [录制回放](../../test/independent-record-replay.test.ts)、[实际客户端准备](../../test/fixtures/workbuddy-expected.md) | 核对录制的对象、动作、业务效果以及停止、导出和重放的一致性。 |
@@ -28,6 +28,8 @@
 | 场景 | 已核对的结果 | 仍待确认 |
 |---|---|---|
 | S1 / S2 默认界面 | [运行前后的窗口变化](../../test/live-default-scope.browser.test.ts)在 Chrome 159 核对 8 种情况。新窗尚在等待第一个响应时即拒绝无目标提交，主界面实收零次。受控 Electron 45.4.1 另测明确指向原窗口、临时窗口关闭后恢复、主页面与原生内嵌页交替操作。[无原生清单](../../test/independent-fallback-identity.test.ts)时另核对页面身份。 | 仅运行开始时固定归属。新会话和已失效对象仍需重新观察。 |
+| S1 / S2 / S3 从初态打开详情页 | [整稿回放](../../test/frame-business-target.browser.test.ts)与[工作台互通](../../test/frame-business-target.test.ts)覆盖新建同源子页、重连、精确业务行、点选、截图与失败。悬停、聚焦、同框重载或回执换单后停止。[超时测试](../../test/frame-target-lifetime.test.ts)用未完成的读取检查资源释放。 | 只在单一可信主界面查找可见同源 iframe。真实 VS Code 验证关闭引导后打开资源管理器、读到未打开文件夹，拒绝把主界面这行文字当子页。未在其他实际客户端证明相同的详情回放。 |
+| S1 轻量模型初态成稿 | 无实施上下文的轻量模型通过公开 MCP 和操作指南，在陌生 Electron 收件台中区分两张同名详情的 WX-73 和 WX-730。共 24 次调用。第一次执行请求的嵌套 JSON 传参被截断，校验拒绝。修正后只签收 WX-73 一次。读回流水后补全断言，另一全新实例按最终稿通过 5 步，再跑在历史为空的前置断言处停止，应用账本仍为 1 条。 | 样例从空历史、固定流水起点运行。换成真实软件时须按本次新增回执判断，脚本需自行写防重条件。尚未证明未知软件的全部功能均能发现。 |
 | S1 同源子页面 | [公开工具回放](../../test/independent-same-origin-frame-live.test.ts)验证局部高亮、填写、延迟结果、点击及主界面恢复。跳转跨源后，刷新前后均拒绝旧稿。Chrome 159 和 Electron 45.4.1 均验证旧目标计时失败时阻止后续提交。原生内嵌页和空白同源子页可分别提交。 | 并行负载下，Electron 和 Chrome 都曾出现子页截图可见性等待超时。保留原时限，两端各复验动态录制与同源操作 19 项通过。高负载时仍可能拿不到步骤图。导航中的操作及多客户端差异仍须分别核对。 |
 | S1 / S2 / S3 组件内定位 | Chrome 159 与受控 Electron 45.4.1 分别通过 [47 项组合操作和配图测试](../../test/combined-action-target.browser.test.ts)，对照重复标识、同名异角色、主子页异位、预拍与实收操作。独立检查透明输入、焦点迁移、标签改绑与富文本嵌套后，核对原值、事件次数和失败步骤。 | 限普通页与可访问子页的本次样例。单独的 HTML 表单 `name` 能被旧查询识别时，仍须核实是否有相符的可访问名称。 |
 | S1 文件交接 | [受控 Chrome 和 Electron](../../test/select-file-live.test.ts) 使用独立样例，核对文件顺序、内容、移除、无效文件时零提交及提交后的失败。 | 目标应用的附件业务结果还需在应用内确认。对话生成文件、直接上传和分享分别记录。 |

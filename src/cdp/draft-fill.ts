@@ -57,6 +57,10 @@ export async function fillPinnedField(editor: ElementHandle<HTMLElement>, value:
     el.focus();
     scope(el.ownerDocument).require(el);
     if (!focused()) throw new Error('FILL: 焦点或编辑对象已变化');
+    // Never let Playwright wait for a different record to unlock the same input.
+    if (el.matches(':disabled') || el.readOnly || !el.getClientRects().length) {
+      throw new Error('FILL: 聚焦后目标不再可编辑，未填入');
+    }
     ${TRUSTED_EDIT_GUARD}
     return () => {
       win.clearTimeout(timer);
@@ -77,7 +81,9 @@ export async function fillPinnedField(editor: ElementHandle<HTMLElement>, value:
 }
 
 /** Leave selection and beforeinput to the browser so an editor can apply the edit to its own model. */
-export async function fillPinnedDraft(editor: ElementHandle<HTMLElement | SVGElement>, identity: Locator, value: string): Promise<void> {
+export async function fillPinnedDraft(
+  editor: ElementHandle<HTMLElement | SVGElement>, identity: Locator, value: string, verifyTarget?: () => Promise<void>,
+): Promise<void> {
   const prepare = `pinned => ${elementOperationSource(identity, `
     if (!el || el !== pinned || !el.isContentEditable || el.parentElement?.isContentEditable || el.editContext) {
       throw new Error('FILL: 已观察的编辑对象已变化');
@@ -94,6 +100,9 @@ export async function fillPinnedDraft(editor: ElementHandle<HTMLElement | SVGEle
     el.focus();
     scope(el.ownerDocument).require(el);
     if (!focused()) throw new Error('FILL: 焦点或编辑对象已变化');
+    if (!el.isContentEditable || el.matches('[aria-readonly="true" i],[aria-disabled="true" i]') || !el.getClientRects().length) {
+      throw new Error('FILL: 聚焦后目标不再可编辑，未填入');
+    }
     ${DRAFT_READBACK}
     const hadValue = matches();
 
@@ -113,6 +122,7 @@ export async function fillPinnedDraft(editor: ElementHandle<HTMLElement | SVGEle
   const observation = await editor.evaluateHandle((node, source) => (0, eval)(source)(node) as DraftEdit, prepare);
   try {
     try {
+      if (verifyTarget) await verifyTarget();
       await editor.fill(value, { timeout: 1500 });
     } finally {
       await observation.evaluate(edit => edit.release()).catch(() => undefined);

@@ -32,11 +32,14 @@ export async function dispatchFileSelection(send: () => Promise<void>): Promise<
   catch { throw new UnconfirmedActionError('SELECT_FILE: 文件派发结果未确认，请先检查应用内的附件，不要自动重试'); }
 }
 
-export async function selectFileOnPage(page: Page | Frame, locator: Locator, files: readonly string[]): Promise<void> {
+export async function selectFileOnPage(
+  page: Page | Frame, locator: Locator, files: readonly string[], verifyTarget?: () => Promise<void>,
+): Promise<void> {
   // A handle keeps the checked node even if an application reorders candidates before dispatch.
   const { expression, paths } = prepareFileSelection(locator, files);
   const input = await page.evaluateHandle<HTMLInputElement>(expression);
   try {
+    if (verifyTarget) await verifyTarget();
     await dispatchFileSelection(() => input.setInputFiles(paths, { timeout: 10_000 }));
   } finally {
     await input.dispose().catch(() => undefined);

@@ -361,9 +361,11 @@ export async function resolveImageLocator(scope: Page | Frame, loc: Locator): Pr
  * 许多桌面壳只认真实鼠标；querySelector+click 会「步骤通过、靶机不动」。
  * 候选顺序：可见文本 / label / css。count() 为 0 立即换下一路，避免每路卡 3s。
  */
-export async function clickOnPage(page: Page | Frame, loc: Locator, attempt?: ClickAttempt): Promise<void> {
+export async function clickOnPage(
+  page: Page | Frame, loc: Locator, attempt?: ClickAttempt, verifyTarget?: () => Promise<void>,
+): Promise<void> {
   await withClickOnPage(page, loc, async (chosen, subjectSource, verifySelection) => {
-    if (!subjectSource) return clickLocatedSubject(page, chosen);
+    if (!subjectSource) return clickLocatedSubject(page, chosen, verifyTarget);
     const hadHandler = await chosen.evaluate((node, source) => (0, eval)(source)(node),
       `el => { ${CLICK_HANDLER_SOURCE} return hasClickHandler(el); }`);
     const inspect = `pinned => {
@@ -371,7 +373,7 @@ export async function clickOnPage(page: Page | Frame, loc: Locator, attempt?: Cl
       if (current !== pinned) throw new Error('CLICK: 精确定位对象已变化');
       return (${hadHandler ? CARD_CLICK_POINT_SOURCE : ELEMENT_CLICK_POINT_SOURCE})(pinned);
     }`;
-    await pressOwnedPoint(page, chosen, inspect, verifySelection);
+    await pressOwnedPoint(page, chosen, inspect, verifySelection, verifyTarget);
   }, 'dispatch', attempt);
 }
 
@@ -599,11 +601,15 @@ async function resolveClickOnPage(page: Page | Frame, loc: Locator): Promise<{ l
 }
 
 /** Hover can reveal a different action. Dispatch only at the offset that still belongs to this subject. */
-async function pressOwnedPoint(page: Page | Frame, el: ClickRecipient, source: string, verifySelection?: () => Promise<void>): Promise<void> {
+async function pressOwnedPoint(
+  page: Page | Frame, el: ClickRecipient, source: string,
+  verifySelection?: () => Promise<void>, verifyTarget?: () => Promise<void>,
+): Promise<void> {
   await prepareClickGeometry(el);
   const mouse = 'mouse' in page ? page.mouse : page.page().mouse;
   await hoverOwnedPoint(
     async () => {
+      if (verifyTarget) await verifyTarget();
       await verifySelection?.();
       const local = await el.evaluate((node, expression) => (0, eval)(expression)(node) as ClickPoint, source);
       if ('mouse' in page) return local;
@@ -619,7 +625,7 @@ async function pressOwnedPoint(page: Page | Frame, el: ClickRecipient, source: s
 }
 
 /** Delegated rows and cards can contain other actions, even when the row itself has a button role. */
-async function clickLocatedSubject(page: Page | Frame, el: ClickRecipient): Promise<void> {
+async function clickLocatedSubject(page: Page | Frame, el: ClickRecipient, verifyTarget?: () => Promise<void>): Promise<void> {
   const route = await el.evaluate((node, { nativeHandlerSource, scope }) => {
     (0, eval)(scope)(node.ownerDocument).require(node);
     if (/^(INPUT|SELECT|TEXTAREA)$/.test(node.tagName)) return 'surface';
@@ -633,12 +639,12 @@ async function clickLocatedSubject(page: Page | Frame, el: ClickRecipient): Prom
       const same = await el.evaluate((current, expected) => current === expected, pinned, { timeout: 4000 });
       if (!same) throw new Error('CLICK: 定位所指的对象已变化');
     };
-    await pressOwnedPoint(page, pinned, route === 'card' ? CARD_CLICK_POINT_SOURCE : ELEMENT_CLICK_POINT_SOURCE, verifySelection);
+    await pressOwnedPoint(page, pinned, route === 'card' ? CARD_CLICK_POINT_SOURCE : ELEMENT_CLICK_POINT_SOURCE, verifySelection, verifyTarget);
   } finally { await pinned.dispose(); }
 }
 
 /** Replace the located native/contenteditable or EditContext buffer without retrying a dispatched action. */
-export async function fillOnPage(page: Page | Frame, loc: Locator, value: string): Promise<void> {
+export async function fillOnPage(page: Page | Frame, loc: Locator, value: string, verifyTarget?: () => Promise<void>): Promise<void> {
   const l = loc ?? {};
   const identities: PwLocator[] = [];
   if (l.testId) identities.push(page.getByTestId(l.testId));
@@ -688,7 +694,7 @@ export async function fillOnPage(page: Page | Frame, loc: Locator, value: string
           !await targets[0].element.evaluate((node, pinned) => node === pinned, editor, { timeout: 1500 }))) {
           throw new Error('FILL: locator 无法确定唯一编辑目标，请补充名称或定位信息');
         }
-        await fillPinnedDraft(editor, identity, value);
+        await fillPinnedDraft(editor, identity, value, verifyTarget);
         return;
       }
     }
@@ -729,13 +735,14 @@ export async function fillOnPage(page: Page | Frame, loc: Locator, value: string
 
     // A focus handler can rename the same input or mount another copy of the row.
     const verifySelection = match ? async () => {
+      if (verifyTarget) await verifyTarget();
       const same = await identities[0].evaluateAll((nodes, { source, state }) => {
         const editor = state.fields[0] ?? state.targets[0]?.host;
         const subject = (0, eval)(source)(nodes, editor);
         return !!editor && subject === state.subject && state.hostOf?.(subject) === editor;
       }, { source: match, state: references });
       if (!same) throw new Error('FILL: 定位所指的编辑对象已变化');
-    } : undefined;
+    } : verifyTarget;
 
     // Commit to one located target before dispatch. A rejected action can already have changed the app.
     if (chosen.kind === 'native') {

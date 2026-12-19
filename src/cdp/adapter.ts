@@ -38,6 +38,7 @@ import {
 } from './targets.js';
 import { WebviewCdpTarget, type CdpTarget } from './webview-session';
 import { hasLongExactCaption } from './long-caption';
+import { frameResolver } from './frame-target';
 import { assertEmbeddedAccess } from './embedded-frames';
 import { RecordingFrames } from './recording-frames';
 import { elementOperationSource, hasExactClickSubject, hasRecordedButtonPosition, readElementSource, textConditionSource, textObservationSource } from './dom-query';
@@ -47,7 +48,7 @@ import { captureFrameViewport } from './frame-screenshot';
 import { nativeSelectSource } from './native-select';
 import { selectFileOnPage } from './native-file';
 import { acquireActivity, assertIdle } from '../session/activity';
-import { currentRunTarget, currentStepResources, insideRootRun, registerRunTargets, selectRunTarget } from '../session/run-context';
+import { currentRunTarget, currentStepResources, insideRootRun, registerRunTargets, selectRunTarget, stepTargetVerifier } from '../session/run-context';
 import { probeLiveCdpPort, parseCdpProbeList } from '../ui/cdp-port';
 import { resolveHostJudge } from '../vision/host';
 import { chooseFreePort, ownedBrowserEndpoint, requireRunningLauncher, spawnTargetProcess, TargetReadinessTimeout, waitForTargetReady } from './launch-process';
@@ -292,6 +293,7 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
             throw new CdpError('CDP_RUN_CONNECTION_CHANGED', '运行期间连接已改变，不能继续操作旧界面');
           }
         },
+        ...frameResolver(defaultEntry),
         validateTimerTarget: async (id) => {
           const frame = entries.get(id)?.frame;
           if (frame) await assertEmbeddedAccess(frame);
@@ -586,7 +588,7 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
     // 主窗口：Playwright 真实指针。许多 Electron 壳只认鼠标，DOM e.click() 会「调用成功、界面不动」。
     if (entry.page) {
       if (entry.frame) await assertEmbeddedAccess(entry.frame);
-      await clickOnPage(entry.frame || entry.page, loc, currentStepResources<ClickAttempt>(this));
+      await clickOnPage(entry.frame || entry.page, loc, currentStepResources<ClickAttempt>(this), stepTargetVerifier(this));
       return;
     }
     if (entry.target instanceof WebviewCdpTarget) {
@@ -603,7 +605,7 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
     const entry = this.operationEntry();
     if (entry.page) {
       if (entry.frame) await assertEmbeddedAccess(entry.frame);
-      await fillOnPage(entry.frame || entry.page, loc, value);
+      await fillOnPage(entry.frame || entry.page, loc, value, stepTargetVerifier(this));
       return;
     }
     if (entry.target instanceof WebviewCdpTarget) {
@@ -615,6 +617,8 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
   }
 
   private async evaluateAction(source: string): Promise<void> {
+    const verifyTarget = stepTargetVerifier(this);
+    if (verifyTarget) await verifyTarget();
     await actionReceipt(this.currentTarget().evaluate(source));
   }
 
@@ -625,7 +629,7 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
   async selectFile(locator: Locator, files: readonly string[]): Promise<void> {
     const entry = this.operationEntry();
     if (entry.frame) await assertEmbeddedAccess(entry.frame);
-    if (entry.page) return selectFileOnPage(entry.frame ?? entry.page, locator, files);
+    if (entry.page) return selectFileOnPage(entry.frame ?? entry.page, locator, files, stepTargetVerifier(this));
     if (entry.target instanceof WebviewCdpTarget) return entry.target.selectFile(locator, files);
     throw new CdpError('SELECT_FILE', '该界面不支持直接选择文件');
   }
@@ -651,6 +655,8 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
       const interval = Math.min(200, Math.max(1, Math.floor(timeout / 2)));
       do {
         const result = textConditionResult(await target.evaluate(check));
+        const verifyTarget = stepTargetVerifier(this);
+        if (verifyTarget) await verifyTarget();
         const remaining = deadline - Date.now();
         if (result.matchesText) {
           if (timeout === 0 || remaining >= 0) return;
@@ -1169,6 +1175,9 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
           }
         }
         const png = page ? await this.pagePixels(page, entry.frame, o, purpose !== 'requested') : await guest!.captureViewport(o);
+        // The application can switch records while a capture is queued or painted.
+        const verifyTarget = stepTargetVerifier(this);
+        if (verifyTarget) await verifyTarget();
         if (o.savePath) {
           mkdirSync(dirname(o.savePath), { recursive: true });
           writeFileSync(o.savePath, png);

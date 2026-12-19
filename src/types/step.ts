@@ -98,10 +98,14 @@ export type Assertion = {
 export const STEP_SOURCES = ['manual', 'agent', 'repaired', 'recorded'] as const;
 export type StepSource = typeof STEP_SOURCES[number];
 
+/** A visible, stable line inside a same-origin detail frame; independent of a session's ID. */
+export type FrameTarget = Readonly<{ frameText: string; timeoutMs?: number }>;
+export type StepTarget = string | FrameTarget;
+
 export type Step = {
   id: string;
   type: StepType;
-  target?: string;     // 工具识别的实际上下文标识；省略时的自动绑定仍在整改，不保证跨步切回主界面。
+  target?: StepTarget; // 省略时使用本次运行已确认的唯一主界面。
   locator?: Locator;
   params?: {
     value?: string;            // fill 文本 / select option

@@ -1,11 +1,11 @@
-import type { Locator } from '../types/step';
+import type { Locator, StepTarget } from '../types/step';
 import type { RunResult } from '../types/run';
 
 /** Internal execution evidence; it is not part of the script or wire result. */
 export type FailureSubject = Readonly<{
   stepId: string;
   phase: 'target' | 'action' | 'action-acknowledgement' | 'assertion' | 'wait-condition' | 'postcondition' | 'branch-condition';
-  target?: string;
+  target?: StepTarget;
   locator?: Readonly<Locator>;
   locatorError?: string;
 }>;
@@ -18,6 +18,7 @@ export { assertionLocator as assertionFailureLocator } from '../types/step';
 export function snapshotFailureSubject(subject: FailureSubject): FailureSubject {
   return Object.freeze({
     ...subject,
+    ...(typeof subject.target === 'object' ? { target: Object.freeze({ ...subject.target }) } : {}),
     locator: subject.locator && Object.freeze({ ...subject.locator }),
   });
 }

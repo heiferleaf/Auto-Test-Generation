@@ -1,16 +1,19 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import type { FrameTarget, StepTarget } from '../types/step';
 import { acquireActivity } from './activity';
 
 /** Concrete adapters provide actual target references; none of these references crosses JSON. */
 type RunTargets = {
   defaultTarget(): object;
   resolveTarget(id: string): object;
+  resolveFrame?(ref: FrameTarget): Promise<object>;
+  releaseFrames?(): void;
   validate(): void;
   validateTimerTarget(id: string): Promise<void>;
 };
 type RootRun = { owner: object; targets?: RunTargets; active: boolean };
 type StepResources = { release?: () => Promise<void> };
-type Operation = { root: RootRun; target?: object; step?: StepResources };
+type Operation = { root: RootRun; target?: object; step?: StepResources; verifyTarget?: () => Promise<void> };
 type CaptureTargets = () => Promise<RunTargets>;
 const providers = new WeakMap<object, CaptureTargets>();
 const operations = new AsyncLocalStorage<Operation>();
@@ -36,7 +39,7 @@ export async function withRootRun<T>(owner: object, run: () => Promise<T>): Prom
     return await operations.run({ root }, run);
   } finally {
     if (root) root.active = false;
-    release();
+    try { root?.targets?.releaseFrames?.(); } finally { release(); }
   }
 }
 
@@ -63,10 +66,25 @@ export function currentStepResources<T extends StepResources>(owner: object): Pa
 
 /** A fresh scope per leaf/condition prevents explicit targets from leaking into subsequent steps. */
 export async function withStepTarget<T>(
-  owner: object, id: string | undefined, needsRenderer: boolean, run: () => Promise<T>,
+  owner: object, id: StepTarget | undefined, needsRenderer: boolean, run: () => Promise<T>,
 ): Promise<T> {
   const operation = operationOf(owner);
   const targets = operation?.root.targets;
+  // Object bindings must never become an implicit click on an older adapter's current page.
+  if (typeof id === 'object') {
+    if (!operation || !targets?.resolveFrame) throw new Error('当前适配器不能按业务标识定位同源子页');
+    targets.validate();
+    const resolve = targets.resolveFrame;
+    const binding = { ...id };
+    const target = await resolve(binding);
+    targets.validate();
+    const verifyTarget = async () => {
+      targets.validate();
+      if (await resolve(binding) !== target) throw new Error('详情页已变化，停止本次操作');
+      targets.validate();
+    };
+    return operations.run({ ...operation, target, verifyTarget }, run);
+  }
   // Alternative adapters keep their existing behavior; physical binding belongs to their implementation.
   if (!operation || !targets) return run();
   if (needsRenderer || id !== undefined) targets.validate();
@@ -76,7 +94,12 @@ export async function withStepTarget<T>(
     await targets.validateTimerTarget(id);
     targets.validate();
   }
-  return operations.run({ ...operation, target }, run);
+  return operations.run({ ...operation, target, verifyTarget: undefined }, run);
+}
+
+/** Hover, focus or an asynchronous reply can change the record without replacing its controls. */
+export function stepTargetVerifier(owner: object): (() => Promise<void>) | undefined {
+  return operationOf(owner)?.verifyTarget;
 }
 
 /** Adapter methods read this request's reference instead of the observation cursor. */

@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { deepStrictEqual } from 'node:assert';
+import type { Step } from '../../src/types/step';
 
-type Captured = { type: string; target?: string; locator?: { name?: string; testId?: string }; params?: { value?: unknown } };
+type Captured = { type: string; target?: Step['target']; locator?: { name?: string; testId?: string }; params?: { value?: unknown } };
 
 /** Every check owns its controls. The renderer counters observe the actual fill and button activation. */
 export function recordReplayForm(targets: { id: string; type: string }[]) {

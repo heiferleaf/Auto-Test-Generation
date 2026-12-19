@@ -4,6 +4,10 @@
 > 项目约定见 [项目约定](../../AGENTS.md)。日常使用 `npm test` 启动默认回归，真机用例按环境开关启用，
 > 真机测试靠 `CODEBUDDY_LIVE=1` / `WORKBUDDY_LIVE=1` 环境变量开启，命令仍是 `npm test -- <文件>`。
 
+## 从列表进入动态详情页
+
+`test/frame-business-target.test.ts` 验证整稿校验与工作台互通。启用 `FRAME_BUSINESS_TARGET_LIVE=1`，分别指定 `INDEPENDENT_CHROME_EXE` 或 `INDEPENDENT_ORDER_ELECTRON` 运行 `test/frame-business-target.browser.test.ts`。从没有详情子页的状态出发，至少两轮使用相同稿件，对照应用记录、分支走向及真实配图。故意放入相近编号和隐藏副本，再制造两条可见匹配、移除重建和标识变化。失败要查动作计数、步骤归属与现场来源。同一子页分别在悬停、聚焦、提交后或等待中切换业务行，核实没有误写、误读回执或继续操作。对照未切换时的单次写入。输入框聚焦后转为只读时立即停止，避免等另一条记录恢复可写。用 `test/frame-target-lifetime.test.ts` 模拟获取文档、宿主元素和内容 Frame 时卡住，逐个检查超时、资源回收、跨轮积压和新页恢复。另用未公开夹具考察 Agent 能否从列表开始探查、恢复初态并一次回放。
+
 ## 文件导入顺序和失败提示
 
 运行 `npm test -- test/workbench-import-order.test.ts`。从 `app.boot()` 提交本地文件，分别控制主脚本和截图文件读取完成的先后。交叉验证取消、后选失败、同名重选、外部开稿与运行会话替换。检查提示中的原因、脚本卡片及实际导出的步骤和图片，迟到结果返回前不插入额外导出。

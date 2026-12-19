@@ -3,6 +3,7 @@
 // OCP 重构（M1.5）：以策略注册表取代 switch，新增断言 kind 只需追加一项。
 // 同时偿还 M1 占位债：visible/titleIs/urlMatches/expr 真实判定，消除"假绿"。
 
+import { stepTargetVerifier } from '../session/run-context';
 import type { CdpAdapter, VisualCapable } from '../cdp/adapter';
 import type { Assertion, AssertionKind, Locator } from '../types/step';
 import { judgeOf, UnavailableVisionResult, type AssertionContext as JudgeContext, type VisionJudgeResult } from '../vision/judge';
@@ -248,7 +249,11 @@ export async function runAssertion(
   const waitMs = a.waitMs ?? 0;
   if (!Number.isFinite(waitMs) || waitMs < 0) throw new Error('断言 waitMs 必须是非负有限数值');
   if (waitMs > 0) await new Promise<void>((resolve) => setTimeout(resolve, waitMs));
-  return handler(adapter, a, ctx ?? null);
+  const outcome = await handler(adapter, a, ctx ?? null);
+  // Both a successful reply and a false branch must belong to the original record.
+  const verifyTarget = stepTargetVerifier(adapter);
+  if (verifyTarget) await verifyTarget();
+  return outcome;
 }
 
 /** Only an actual observation can choose a branch or terminate a conditional loop. */

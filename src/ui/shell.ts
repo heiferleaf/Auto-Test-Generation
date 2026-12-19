@@ -1340,7 +1340,8 @@ export class UiShell {
 
     if (step.type === 'eval' && step.params?.code !== undefined) area.appendChild(technicalDetails('执行代码', step.params.code));
     if (compactLabel(step.id) !== step.id) area.appendChild(technicalDetails('步骤 ID', step.id));
-    if (step.target) area.appendChild(technicalDetails('界面来源', step.target));
+    if (typeof step.target === 'object') area.appendChild(technicalDetails('详情页业务标识', step.target.frameText));
+    else if (step.target) area.appendChild(technicalDetails('界面来源', step.target));
 
     // 确定/删除放进同一行等宽：截图里确定是左对齐小条、删除独占整行，那才是要改的布局。
     const actions = document.createElement('div');
@@ -1469,7 +1470,9 @@ export class UiShell {
       this.missingRunShots.delete(stepId);
       this.shotRequests.delete(stepId);
       this.stepShots.delete(stepId);
-      this.invalidatedShots.set(stepId, this.connected ? '定位已修改，旧截图已失效，正在重新获取…' : '定位已修改，旧截图已失效；连接目标后重新获取截图。');
+      this.invalidatedShots.set(stepId, typeof saved.target === 'object'
+        ? '定位已修改，运行到该步骤时采集详情页配图。'
+        : this.connected ? '定位已修改，旧截图已失效，正在重新获取…' : '定位已修改，旧截图已失效；连接目标后重新获取截图。');
       if (this.failureScene?.stepId === stepId) this.failureScene = undefined;
     }
     this.script = ScriptEditor.updateNested(this.script, stepId, saved);
@@ -1798,9 +1801,11 @@ export class UiShell {
       const condition = ctrl.condition ?? { kind: 'visible' as const };
       patch = { control: { ...ctrl, condition: { ...condition, locator: clean } } };
     }
-    if (targetId) patch.target = targetId;
+    // Picking edits the locator. A transient observation ID cannot replace a reusable binding.
+    if (targetId && typeof step.target !== 'object') patch.target = targetId;
     this.editorDraft = { ...step, ...patch };
     this.exitPickMode();
+    if (typeof step.target === 'object') this.setBanner('已更新定位，回放时仍按详情页业务标识查找。');
   }
 
   /** 退出点选态：退订事件、调内核 cancelPick、清目标、重渲染。
@@ -2120,6 +2125,9 @@ export class UiShell {
   /** 预演单步：只定位、不操作。定位失败（含内核抛错）一律算"当前状态下不存在"，不算失败。 */
   private async probeStep(step: Step, loc: Locator): Promise<DryRunStepResult> {
     const what = describeLocator(loc) || step.id;
+    if (typeof step.target === 'object') {
+      return { stepId: step.id, outcome: 'notYetPresent', message: '运行到此步骤时核对详情页业务标识' };
+    }
     try {
       // 跨 WS 边界兜底：不依赖解构默认值，显式 ?? {}（§4.1 清单 1）。
       const rect = (await this.kernel.locateVisual(loc)) ?? {};
@@ -2168,7 +2176,7 @@ export class UiShell {
       const entry: { highlight?: Locator; target?: string } = {};
       const loc = shotLocatorOf(step);
       if (loc) entry.highlight = loc;
-      if (step.target) entry.target = step.target;
+      if (typeof step.target === 'string') entry.target = step.target;
       plan[step.id] = entry;
     }
     return plan;
@@ -2186,6 +2194,13 @@ export class UiShell {
     this.previewFromHover = false;
     this.stepShots.delete(stepId);
     this.render();
+    if (typeof step.target === 'object') {
+      // The client cannot recover a run-local Frame from the current observation cursor.
+      scene.state = 'unavailable';
+      scene.error = '本次运行未提供详情页失败截图。';
+      this.showFailureScene(scene);
+      return;
+    }
     await this.captureStepShot(stepId, undefined, step.target);
     if (this.failureScene !== scene) return;
     scene.state = this.stepShots.has(stepId) ? 'ready' : 'unavailable';
@@ -2364,6 +2379,7 @@ export class UiShell {
   /** A draft follows the same default as replay. An Agent's observation cursor may be on another page. */
   private async captureDraftShot(step: Step): Promise<void> {
     if (!this.connected || isPureTimer(step)) return;
+    if (typeof step.target === 'object') return;
     let target = step.target;
     if (!target) {
       try {
@@ -2783,7 +2799,7 @@ export class UiShell {
         const step = steps[index];
         const subject = step ? `第 ${index + 1} 步「${describeStepBrief(step)}」` : `步骤 ${id}`;
         const context = failed ? `运行中断：${subject}失败。` : `运行在${subject}中断。`;
-        if (failed && step?.target && this.runNoticeText?.includes('CDP_TARGET_NOT_FOUND:') && this.runNoticeText.includes(step.target)) {
+        if (failed && typeof step?.target === 'string' && this.runNoticeText?.includes('CDP_TARGET_NOT_FOUND:') && this.runNoticeText.includes(step.target)) {
           diagnostic = this.runNoticeText.replace(/^运行中断：/, '');
           return `${context} 找不到这一步所需的界面，请检查该界面是否仍然打开。`;
         }

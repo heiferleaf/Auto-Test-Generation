@@ -3,6 +3,10 @@
 > 配套：`docs/requirements/requirements.md`（产品目标与用例）、`docs/architecture/architecture.md`（技术选型与模块边界）、`docs/design/visual-mask-ui-spec.md`（工作台交互基线）。
 > 本文维护执行契约。2026 年 11 月的独立审查发现部分设计没有满足需求，遗留问题见[复核范围](../audit/2026-11-21-open-requirements.md)。目标与失败归属见[专项设计](target-identity-and-failure-subject-20261106.md)。变更遵循[回放设计](electron-coverage-and-replay.md)和最新工作台时序，遇到冲突以确认的需求为准。
 
+## 从主界面打开详情子页
+
+Script 的叶步骤和 if、while 条件可把 `target` 写成 `{"frameText":"订单 A17"}`，可选的 `timeoutMs` 只限制首次找页。字符串仍表示当前会话的精确编号，省略仍取运行起点的唯一主界面。条件的目标不下传给子步骤。工作台展示并保留业务行，运行时按实际绑定的页面配图。调用单步观察工具时仍使用当前 targetId。详见[运行约束](electron-coverage-and-replay.md#564-按可见业务标识绑定同源详情页)。
+
 ---
 
 ## 1 现在的 M3 是什么

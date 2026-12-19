@@ -301,7 +301,9 @@ describe.runIf(process.env.GENERIC_OBSERVATION_LIVE === '1')('公开 MCP 录制�
     expect(await page.locator('output').textContent()).toBe('down:查看明细|click:查看明细|down:归档|click:归档|');
     const mainId = main?.id ?? (await call<Target[]>('app.list_targets')).find(t => t.isMain)?.id;
     if (!mainId) throw new Error('未找到主页面');
-    childId ??= stopped.events[1]?.target;
+    const recordedId = stopped.events[1]?.target;
+    if (typeof recordedId !== 'string' || !recordedId.trim()) throw new Error('保存动作应录到有效的详情页编号');
+    childId ??= recordedId;
     expect(childId).toMatch(/\S/);
     expect(childId).not.toBe(mainId);
     for (const actions of [stopped.events, steps]) {

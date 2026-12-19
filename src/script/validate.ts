@@ -71,6 +71,19 @@ const object = (v: unknown): v is Obj => v !== null && typeof v === 'object' && 
 function fail(path: string, message: string, stepId?: string): never { throw new ScriptError(`script.${path} ${message}`, stepId); }
 function nonempty(v: unknown): v is string { return typeof v === 'string' && v.trim().length > 0; }
 
+// Reject malformed bindings even in unvisited branches before any earlier step can write.
+function validateStepTarget(value: unknown, path: string, id: string): void {
+  if (value === undefined || nonempty(value)) return;
+  if (!object(value) || Object.keys(value).some(key => key !== 'frameText' && key !== 'timeoutMs')
+      || !nonempty(value.frameText) || /[\n\r\u2028\u2029]/.test(value.frameText)) {
+    fail(path, '必须是非空字符串或包含单行业务标识 frameText 的子页目标', id);
+  }
+  const timeout = value.timeoutMs;
+  if (timeout !== undefined && (typeof timeout !== 'number' || !Number.isInteger(timeout) || timeout < 1 || timeout > 60_000)) {
+    fail(path + '.timeoutMs', '必须是 1 到 60000 之间的整数毫秒', id);
+  }
+}
+
 // Drafts can move between hosts. Reject drive names, network paths, streams and directory traversal
 // before anything can persist a host path. Existence is checked only by the executing service.
 function validateFileReferences(files: unknown, path: string, id: string): void {
@@ -192,8 +205,7 @@ export function validateScript(v: unknown): Script {
         if (s.control.condition !== undefined) assertion(s.control.condition, `${path}.control.condition`, id);
       }
       if (!(STEP_SOURCES as readonly unknown[]).includes(s.source)) fail(`${path}.source`, '未知或缺少步骤来源', id);
-      optionalStrings(s, ['target'], path, id);
-      if (s.target !== undefined && !nonempty(s.target)) fail(`${path}.target`, '不能为空', id);
+      validateStepTarget(s.target, `${path}.target`, id);
       if (s.locator !== undefined) locator(s.locator, `${path}.locator`, id);
       if (s.expect !== undefined) assertion(s.expect, `${path}.expect`, id);
       if (s.params !== undefined) {

@@ -172,7 +172,7 @@ async function evaluateCondition(adapter: CdpAdapter, node: Step, onStep: StepPr
   let phase: FailureSubject['phase'] = 'target';
   try {
     return await withStepTarget(adapter, node.target, true, async () => {
-      if (node.target !== undefined) await adapter.selectTarget(node.target);
+      if (typeof node.target === 'string') await adapter.selectTarget(node.target);
       phase = 'branch-condition';
       if (!condition) throw new Error('缺少判断条件');
       const result = await runControlCondition(adapter, condition, state.ctx);
@@ -223,7 +223,7 @@ async function runStep(adapter: CdpAdapter, step: Step, state: ExecutionState): 
   let locator: Locator | undefined;
   try {
     // Target selection is part of the step, so a disappeared target retains the same failure id.
-    if (step.target !== undefined) await adapter.selectTarget(step.target);
+    if (typeof step.target === 'string') await adapter.selectTarget(step.target);
 
     if (step.type === 'assert') {
       const assertion = step.expect ?? step.params?.assertion;

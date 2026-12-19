@@ -43,6 +43,7 @@ const locatorProp = {
 const SCRIPT_JSON_RULES =
   `步骤 type 是封闭集合，只接受: ${STEP_TYPE_LIST}；不在列表内的一律在导入期拒绝。`
   + `这是本平台自有的 Script JSON 格式，不是 Playwright API —— 不要写 press/type/dblclick/check/uncheck/tap 这类 Playwright 方法名。`
+  + `唯一主界面可省略 target。点击后新建的同源详情子页可用 target:{frameText:"订单 A17"}，填 page.read_text 中持续可见的唯一业务整行，条件和动作分别指定。首次等 5 秒，target 内可加 timeoutMs。`
   + `输入值用 fill，勾选用 click，下拉用 select，等待用 wait/waitUntil。`
   + `选择组用 control.kind="if" 和 control.condition，步骤的 children[0] 对应真，children[1] 对应假，可省略假分支。多步用 sequence 组。不要另写 thenChildren 或 elseChildren。`
   + `选择文件用 selectFile，定位唯一的 input[type=file]，params.files 填 ATG_TEST_FILE_ROOT 下的相对路径数组。另行检查软件内结果。`;
@@ -96,7 +97,7 @@ export const TOOL_DEFS: ToolDef[] = [
   {
     name: 'app.list_targets',
     description:
-      '列出当前连接的 page 和 webview。用 page.snapshot({ targetId }) 观察相关界面。脚本在唯一可信主界面执行的步骤可省略 target；内嵌界面的步骤使用本次识别的 id。新会话重新识别显式绑定。',
+      '列出当前连接的 page 和 webview。用 page.snapshot({ targetId }) 观察相关界面。脚本在唯一可信主界面执行的步骤可省略 target；同源子页的 id 以 frame- 开头，脚本可用 target:{frameText:"稳定业务整行"}。新会话重新识别字符串编号。',
     inputSchema: obj(),
   },
   {

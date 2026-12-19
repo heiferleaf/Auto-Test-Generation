@@ -1,0 +1,144 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>订单 A17</title>
+<style>
+  body { margin: 0 0 0 20px; font: 13px sans-serif }
+  iframe { position: absolute; top: 80px; width: 295px; height: 220px; border: 0 }
+  #stamp { position: absolute; left: 245px; top: 160px; width: 15px; height: 15px; background: red }
+  #line { white-space: pre }
+  textarea, input { width: 90px; height: 18px }
+</style>
+<i id="stamp"></i>
+<div id="line">  订单 A17  </div>
+<button id="submit">确认订单</button>
+<button id="cancel">取消订单</button>
+<output>未提交</output>
+<script>
+  const role = location.pathname.slice(1)
+  const mode = location.search.slice(1)
+  const line = document.querySelector('#line')
+  const receipt = document.querySelector('output')
+  const submit = document.querySelector('#submit')
+  for (const type of ['pointerdown', 'click', 'beforeinput', 'input', 'change']) {
+    document.addEventListener(type, e => {
+      console.log('action:' + [role, e.target.id, type, e.isTrusted].join('/'))
+    }, true)
+  }
+  submit.onclick = () => { receipt.textContent = '办理完成 ' + role }
+
+  if (role === 'host') {
+    document.title = '订单中心'
+    receipt.textContent = '办理完成 live'
+    function add(name, onRight = false) {
+      const frame = document.createElement('iframe')
+      frame.name = name
+      const origin = name === 'foreign' ? 'http://orders.test:8080' : ''
+      if (name === 'sandbox') frame.sandbox.add('allow-scripts')
+      frame.src = origin + '/' + name + '?' + mode
+      frame.style.left = onRight ? '330px' : '10px'
+      if (name === 'hidden') frame.style.opacity = '0'
+      if (name === 'border') frame.style.cssText = 'height:0;width:0;border:2px solid'
+      document.body.append(frame)
+      return frame
+    }
+    function decoys() {
+      add('hidden')
+      add('draft')
+    }
+    const toolbar = document.createElement('span')
+    toolbar.innerHTML = '<button id="open">打开详情</button><button id="switch">刷新订单</button><button id="finish">结束</button>'
+    document.body.append(toolbar)
+    document.querySelector('#open').onclick = () => {
+      decoys()
+      setTimeout(() => add('live', true), 500)
+    }
+    if (mode === 'missing') decoys()
+    else if (mode === 'foreign' || mode === 'sandbox' || mode === 'border') add(mode)
+    else if (!mode.startsWith('empty')) {
+      const original = add('live', true)
+      if (mode === 'ambiguous') add('other')
+      if (mode === 'mixed') add('sibling')
+      document.querySelector('#switch').onclick = () => {
+        function ready() { receipt.textContent = '刷新完成' }
+        if (mode === 'replace') {
+          original.remove()
+          add('live', true).onload = ready
+        } else if (mode === 'reload') {
+          const previous = original.contentDocument
+          original.onload = () => {
+            if (previous !== original.contentDocument) ready()
+          }
+          original.contentWindow.location.reload()
+        } else if (mode === 'remove') {
+          original.remove()
+          ready()
+        } else if (mode === 'duplicate') {
+          add('other').onload = ready
+        } else if (mode === 'recover') {
+          const label = original.contentDocument.querySelector('#line')
+          label.textContent = ''
+          ready()
+          setTimeout(() => { label.textContent = '订单 A17' }, 2500)
+        } else {
+          original.contentDocument.querySelector('#line').textContent = '订单 A170'
+          ready()
+        }
+      }
+    }
+  } else if (role === 'sibling') {
+    document.title = '订单 B83'
+    line.textContent = '订单 B83'
+  } else if (role === 'draft') {
+    line.textContent = '订单 A170'
+    document.body.insertAdjacentHTML('beforeend', `
+      <div hidden>订单 A17</div><div style="opacity:0">订单 A17</div>
+      <input value="订单 A17"><textarea>订单 A17</textarea>
+      <div contenteditable>订单 A17</div>`)
+  } else if (role === 'live') {
+    document.querySelector('#stamp').style.background = mode === 'empty2' ? 'blue' : 'lime'
+    receipt.textContent = '待办理'
+    function switchOrder(event) {
+      line.textContent = '订单 B83'
+      console.log('action:live/' + event.target.id + '/' + event.type + '/B83')
+    }
+    if (mode === 'mouseover') submit.onmouseover = switchOrder
+    function unrelatedSuccess() {
+      line.textContent = '订单 B83'
+      receipt.textContent = '审核成功'
+    }
+    if (mode === 'postcondition') submit.onclick = unrelatedSuccess
+    if (mode === 'poll' || mode === 'poll-stable') {
+      submit.onclick = () => { receipt.textContent = '正在办理' }
+      // Only the wait condition calls this probe. Keep the first observation pending
+      // and let the app publish its result after that read, independent of CDP latency.
+      window.readApproval = () => {
+        const observed = receipt.textContent
+        console.log('action:live/read/' + line.textContent.trim() + '/' + observed)
+        if (observed === '正在办理') queueMicrotask(() => {
+          if (mode === 'poll') unrelatedSuccess()
+          else receipt.textContent = '审核成功'
+        })
+        return observed === '审核成功'
+      }
+    }
+    if (mode.startsWith('native') || mode.startsWith('editable')) {
+      document.body.insertAdjacentHTML('beforeend', mode.startsWith('native')
+        ? '<input id="note" aria-label="订单备注" value="原备注">'
+        : '<div id="note" role="textbox" aria-label="订单备注" contenteditable>原备注</div>')
+      const note = document.querySelector('#note')
+      if (mode === 'native-locked') {
+        note.onfocus = () => {
+          note.onfocus = null
+          note.readOnly = true
+          console.log('action:live/note/locked/' + line.textContent.trim())
+          setTimeout(() => {
+            line.textContent = '订单 B83'
+            note.readOnly = false
+            console.log('action:live/note/unlocked/' + line.textContent)
+          }, 600)
+        }
+      } else if (!mode.endsWith('-stable')) note.onfocus = switchOrder
+      note.oninput = () => { receipt.textContent = '已写入 ' + (note.value ?? note.textContent) }
+    }
+  }
+</script>
