@@ -778,7 +778,14 @@ export class CfgView {
     let base: string;
     const named = compactLabel(this.stepIndex.get(node.id)?.control?.name?.trim() ?? '');
     switch (kind) {
-      case 'while': base = `${named || '循环'} ×${node.loopCount ?? 1}`; break;
+      case 'while': {
+        const condition = this.stepIndex.get(node.id)?.control?.condition;
+        const count = node.loopCount ?? 1;
+        base = condition
+          ? `${named || '循环'} · 最多 ${count} 次 · ${describeAssertion(condition)}`
+          : `${named || '循环'} ×${count}`;
+        break;
+      }
       case 'if': base = `${named || '选择'} · ${describeAssertion(this.stepIndex.get(node.id)?.control?.condition)}`; break;
       case 'sequence': base = named || '顺序组'; break;
       default:

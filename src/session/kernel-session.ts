@@ -180,7 +180,7 @@ export class KernelSession {
         let locator = confirmed?.locator;
         if (!confirmed && step) {
           // Legacy adapters still use the actual observer's scope, never a redundant locator on a page-wide condition.
-          if (step.control?.kind === 'if') locator = assertionFailureLocator(step.control.condition);
+          if (step.control?.kind === 'if' || step.control?.kind === 'while') locator = assertionFailureLocator(step.control.condition);
           else if (step.type === 'assert' || step.type === 'waitUntil') locator = assertionFailureLocator(stepAssertion(step));
           else locator = step.locator;
         }

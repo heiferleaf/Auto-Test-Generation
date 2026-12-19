@@ -218,6 +218,8 @@ export class ScriptEditor {
   static setGroupKind(script: Script, groupId: string, kind: 'sequence' | 'if' | 'while'): Script {
     const found = ScriptEditor.flatten(script).find((s) => s.id === groupId);
     if (!found) return script;
+    // 再次选择原类型不重建已有结构，否则会丢弃循环条件或选择组的 Else 分支。
+    if (found.control?.kind === kind) return script;
     const body = groupBody(found);
     const name = found.control?.name;
     let control: Step['control'];

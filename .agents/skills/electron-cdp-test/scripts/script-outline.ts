@@ -27,7 +27,11 @@ function conditionDescription(condition: Assertion | undefined): string {
 }
 
 function describeOperations(step: Step): string[] {
-  if (!isLeafStep(step)) return step.control?.kind === 'if' ? [conditionDescription(step.control.condition)] : [];
+  if (!isLeafStep(step)) {
+    const control = step.control;
+    return control?.kind === 'if' || (control?.kind === 'while' && control.condition)
+      ? [conditionDescription(control.condition)] : [];
+  }
   if (step.type === 'assert') return [conditionDescription(stepAssertion(step))];
   const labels: string[] = [];
   if (step.type === 'waitUntil') labels.push(conditionDescription(stepAssertion(step)));
@@ -73,7 +77,10 @@ function describe(raw: unknown): string {
     const control = step.control;
     let kind: string = step.type;
     if (control && !isLeafStep(step)) {
-      kind = control.kind === 'while' ? `while ×${control.loopCount ?? 1}` : control.kind;
+      kind = control.kind;
+      if (control.kind === 'while') {
+        kind = `while ${control.condition ? '最多 ' : '×'}${control.loopCount ?? 1}`;
+      }
     }
     const columns = [quote(step.id), kind];
     if (branch) columns.push(branch);

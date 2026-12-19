@@ -165,13 +165,13 @@ UI 壳是「人操作界面」，与内核（CDP 适配层 / 录制 / 执行器�
 - `Step` 增加可选递归字段：`children?: Step[]`、`control?: { kind: 'sequence'|'if'|'while'; name?: string; condition?: Assertion; loopCount?: number }`。
   - `control.name`：组名（spec §2.5/D5）。UI 把每个节点当组操作，组名供人识别与 CFG 节点展示，非内部实现 id；可选，不参与执行语义。
 - 叶子步骤与 `src/types/step.ts` 和执行器注册表一致，涵盖点击、填写、选项、文件选择、两种等待、断言、悬停、表达式与快照。
-- `assert` 复用为"选择组"的判断条件；`wait` 分 `wait(waitMs)` 与 `waitUntil(assertion,timeoutMs)`；`repeat` 由 `control.kind='while'` + `loopCount` 表达（循环体=children）。
+- 选择组与条件循环共享 `Assertion`。等待固定时间用 `wait` 的 `durationMs`，等待条件用 `waitUntil`。循环组由 `control.kind='while'`、次数上限 `loopCount`、可选 `condition` 与循环体 `children` 组成。
 - `Script.steps` 仍为 `Step[]`（元素自身可带 children），旧脚本向后兼容。
 - schema 升到 `v2`（`SCRIPT_SCHEMA_V2`），`io.ts` 兼容 v1 扁平导入。
 
 **执行器（递归 `runNode`，`src/executor/executor.ts`）**
-- `runScript` 改为对每元素调用新增递归 `runNode(node)`：sequence 遍历 children、if 求值 `condition` 后分支、while 按 `loopCount` 回退 children。
-- `runScript(adapter, script, onStep?, fromStepId?)` 增可选 `fromStepId`（spec §2.7「从此处运行」）：前序跳过起点之前的步骤，命中起点（叶或组）后正常执行其后序节点。未 started 时下钻 sequence/while 寻找起点；if 仅当起点在其子树内才求值条件（避免无副作用跳过）；叶子处 gate 执行与进度上报。未传时从头执行（向后兼容）。
+- `runNode` 对顺序组依次执行子步骤，选择组先判断再进入对应分支。循环组每轮先判断上限，再读取可选条件。判断为假时正常退出，读取失败则定位到组，子动作失败保留原步骤。分支与循环复用相同的目标绑定、条件求值和进度通知。
+- 仅传入 `fromStepId` 时预先定位起点及其祖先，定位时间与脚本规模成正比，辅助空间与嵌套深度成正比。起点之前的无关组不求值。进入起点所在分支和循环仍检查条件，未到达起点明确失败。循环体中途开始只影响首轮，后续按完整循环体执行，轮次不跨运行保存。
 - 单叶子步骤逻辑（`selectTarget` + 断言/动作分发）原样复用；`actions.ts`/`assert.ts` 注册表不动（OCP）。
 
 显式读取界面时，MCP 刷新目标后以一条工作台内部消息 `snapshotTarget(id)` 提交观察。持有 CDP 连接的进程同步选中该目标并开始从实际对象读取，另一个 Agent 随后切换窗口只影响后续观察。省略目标的快照继续读取当前界面。显式切换仍遵守工作台忙态，旧服务提示更新重启。
@@ -233,12 +233,9 @@ executor.runScript(adapter, script, onStep, fromStepId?)   ← 进度在 Node �
 - `class CfgView` —— DOM 渲染组件。只负责画图与上报点击（`onSelect(stepId)`），不决定联动（由 `UiShell` 编排，符合 SRP/DIP）。仅依赖 `Script`/`Step` 类型，**不 import 执行器/playwright/内核**（DIP）。
 
 **图模型约定（与执行器 `runNode` 严格一致，不可自行发明）**：
-- `if` 组：`children[0]=then`（边 `kind:'true'`）、`children[1]=else`（边 `kind:'false'`）。依据 `src/executor/executor.ts`：
-  `const chosen = result.passed ? branches[0] : branches[1]`。若画反则用户所见流向与真实执行相反——最危险的 UI 谬误。只有一个 child 时不得臆造 false 边。
-- `while` 组：循环头→首子 `flow`，末子→循环头 `loop`（回环）；`loopCount` 暴露在节点上供「×N」显示。
+- `if` 组按执行器的 `runNode` 映射分支。条件为真时走 `children[0]`，为假时走 `children[1]`。只有一个子节点时不绘制 Else 边。
+- `while` 组的循环头到首子为 `flow`，末子到循环头为 `loop`。固定次数显示「×N」，含条件时显示「最多 N 次」及条件摘要。
 - 顺序/顶层兄弟：`flow` 链式边。
-
-**`if` 约定依据的执行器引用**：`src/executor/executor.ts` 的 `runNode`（`chosen = result.passed ? branches[0] : branches[1]`）。图模型以此为准，保证可视化与真实执行一致。
 
 **边界安全（§4.1）**：`buildCfgGraph` 对 `children` 含 `null` 的坏数据跳过而非抛错（渲染路径崩了会白屏）；`setStatus` 对未知 stepId 静默跳过。
 
@@ -283,7 +280,7 @@ executor.runScript(adapter, script, onStep, fromStepId?)   ← 进度在 Node �
 | 模块 | 文件 | 职责 | 本次改动 |
 |---|---|---|---|
 | 步骤类型 | `src/types/step.ts` | CFG 递归字段 + v2 schema | 加法扩展（兼容 v1）；**R3**：`STEP_TYPES`/`CONTROL_KINDS` 改为运行时常量，类型由其反推（单一真相源） |
-| 执行器 | `src/executor/executor.ts` | 线性→递归 `runNode` | 新增递归调度，复用 `runStep`；**R3**：新增 `StepProgress` 逐叶子进度上报（控制流节点自身不报）+ `childrenOf` 坏子节点守卫；**R6**：`runScript(…, fromStepId?)` 从此处运行（前序跳过 + 下钻寻起点 + if 子树守卫） |
+| 执行器 | `src/executor/executor.ts` | 递归 `runNode` | `runStep` 负责叶子操作。实际执行的叶子与实际求值的条件组上报进度。纯结构组不产生动作进度。支持从指定起点运行。 |
 | CLI | `src/cli.ts` | 汇总运行结果 | **R3**：`onStep` 透传给 `runScript`；**R6**：`fromStepId` 透传 |
 | CDP 适配层 | `src/cdp/adapter.ts` | 真机控制 | **R3**：`playback(script, onStep?)` 进程内可选进度回调（跨 WS 不传，函数不可序列化）；**R5**：实现 `Pickable`（`startPick(onPick)`/`cancelPick`，注入 `PICK_INJECT` + 轮询 `PICK_DRAIN`，`disconnect` 兜底 `cancelPick`）；**R6**：`playback(script, onStep, fromStepId?)` |
 | 脚本 IO | `src/script/io.ts` | schema 校验 + 往返 | 增 v2 常量、children 递归校验；**R4**：递归校验 `control.kind ∈ CONTROL_KINDS`（本地导入路径的边界门槛，与桥边界 `assertRunnableScript` 对等，防未知 kind 静默错渲 / 被执行器跳过） |

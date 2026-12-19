@@ -249,11 +249,11 @@ export function assertionKindLabel(kind: AssertionKind): string {
 /**
  * 判断某步是否需要「在软件中点选」按钮，并返回点选回写的目标字段（spec §2.3）。
  * - waitUntil / assert（带 params.assertion）→ 写回 assertion.locator
- * - 选择组（control.kind==='if'）→ 写回 control.condition.locator
+ * - 选择组或带条件的循环组 → 写回 control.condition.locator
  * 其余类型返回 undefined（不显示按钮）。
  */
 function pickFieldFor(step: Step): 'assertion-locator' | 'condition-locator' | undefined {
-  if (step.control?.kind === 'if') return 'condition-locator';
+  if (step.control?.kind === 'if' || (step.control?.kind === 'while' && step.control.condition)) return 'condition-locator';
   if (step.type === 'waitUntil' || step.type === 'assert' || step.expect) return 'assertion-locator';
   return undefined;
 }
@@ -623,6 +623,10 @@ export class UiShell {
         if (id) { this.script = ScriptEditor.addElseBranch(this.script, id); this.render(); }
         break;
       }
+      case 'add-loop-condition':
+      case 'remove-loop-condition':
+        this.toggleLoopCondition(el.getAttribute('data-step-id') ?? '');
+        break;
       case 'remove-else': {
         const id = el.getAttribute('data-step-id') ?? this.selectedStepId ?? '';
         if (id) { this.script = ScriptEditor.removeElseBranch(this.script, id); this.render(); }
@@ -861,11 +865,15 @@ export class UiShell {
       : run.status === 'failed' && detail ? `运行中断：${detail}` : undefined;
   }
 
+  private get editingLocked(): boolean {
+    return this.running || this.externalMode !== 'idle' || this.pickMode || this.recordingStopping;
+  }
+
   /** Keep native controls in sync without rebuilding the CFG during progress events. */
   private syncActivityControls(): void {
     this.syncConnectionHeader();
-    const editingLocked = this.running || this.externalMode !== 'idle' || this.pickMode || this.recordingStopping;
-    const edits = new Set(['insert', 'insert-type', 'import', 'clear', 'remove', 'save-edit', 'wrap-sequence', 'wrap-if', 'wrap-while', 'pack-choice', 'unpack', 'add-else', 'remove-else']);
+    const editingLocked = this.editingLocked;
+    const edits = new Set(['insert', 'insert-type', 'import', 'clear', 'remove', 'save-edit', 'wrap-sequence', 'wrap-if', 'wrap-while', 'pack-choice', 'unpack', 'add-else', 'remove-else', 'add-loop-condition', 'remove-loop-condition']);
     for (const button of this.mount.querySelectorAll<HTMLButtonElement>('button[data-action]')) {
       const action = button.dataset.action;
       if (action === 'run-all') button.disabled = this.running || this.externalMode !== 'idle' || this.recording || this.pickMode || this.recordingStopping;
@@ -1174,7 +1182,15 @@ export class UiShell {
     if (step.control) {
       area.appendChild(this.editField(step, 'control.name', '组名', step.control.name ?? ''));
       if (step.control.kind === 'while') {
-        area.appendChild(this.editField(step, 'control.loopCount', '循环次数', String(step.control.loopCount ?? 1)));
+        const conditional = !!step.control.condition;
+        area.appendChild(this.editField(step, 'control.loopCount', conditional ? '最多循环次数' : '循环次数', String(step.control.loopCount ?? 1)));
+        const toggle = document.createElement('button');
+        toggle.type = 'button';
+        toggle.textContent = conditional ? '移除循环条件' : '添加循环条件';
+        toggle.dataset.action = conditional ? 'remove-loop-condition' : 'add-loop-condition';
+        toggle.dataset.stepId = step.id;
+        toggle.setAttribute('aria-expanded', String(conditional));
+        area.appendChild(toggle);
       }
       if (step.control.kind === 'if') {
         const hasElse = !!(step.children && step.children[1]);
@@ -1276,12 +1292,12 @@ export class UiShell {
       area.appendChild(technicalDetails('后置校验', lines.join('\n')));
     }
     const condition = step.control?.condition;
-    if (step.control?.kind === 'if') {
+    if (step.control?.kind === 'if' || (step.control?.kind === 'while' && condition)) {
       const cond = condition ?? ({ kind: 'visible' } as Assertion);
       const options = ASSERTION_UI_KINDS.some(o => o.value === cond.kind) ? ASSERTION_UI_KINDS
         : [...ASSERTION_UI_KINDS, { value: cond.kind, label: assertionKindLabel(cond.kind) }];
       const kindRow = this.wrapAssertSlot('kind', this.editSelect(
-        step, 'condition.kind', '类型', options, cond.kind,
+        step, 'condition.kind', step.control.kind === 'while' ? '每轮开始前须满足' : '类型', options, cond.kind,
         (v) => this.onKindChange(step.id, 'condition', v),
       ));
       const help = assertionKindHelp(cond.kind);
@@ -1597,7 +1613,22 @@ export class UiShell {
     return row;
   }
 
-  /** 断言/条件类型变更：即时写回步骤并重渲染编辑区（让期望值字段按需出现/隐藏）。 */
+  /** 切换时保留组名和次数的未保存编辑，关闭面板仍可丢弃整份草稿。 */
+  private toggleLoopCondition(stepId: string): void {
+    if (this.editingLocked) return;
+    const base = this.editorDraft?.id === stepId ? this.editorDraft : this.findStep(stepId);
+    if (base?.control?.kind !== 'while') return;
+    const control = { ...base.control, ...this.readEditPatch(base).control };
+    if (control.condition) delete control.condition;
+    else control.condition = { kind: 'visible' };
+    this.clearSaveNotice();
+    this.editorDraft = { ...base, control };
+    this.renderEditArea(this.editorDraft);
+    const focus = control.condition ? '[data-edit-field="condition.kind"]' : '[data-action="add-loop-condition"]';
+    this.mount.querySelector<HTMLElement>(focus)?.focus();
+  }
+
+  /** 断言/条件类型变更：更新草稿并重渲染编辑区（让期望值字段按需出现/隐藏）。 */
   private onKindChange(stepId: string, which: 'assertion' | 'condition', kind: string): void {
     const original = this.findStep(stepId);
     if (!original) return;

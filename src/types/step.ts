@@ -100,9 +100,9 @@ export type Step = {
     kind: ControlKind;
     /** 组名（spec §2.5/D5）：UI 把每个节点当组操作，组名供人识别与 CFG 节点展示，非内部实现 id。 */
     name?: string;
-    /** if 分支的判断条件（复用 Assertion）。 */
+    /** 选择组的分支条件，或循环组每轮开始前的可选条件。 */
     condition?: Assertion;
-    /** while 循环的重复次数。 */
+    /** 循环次数上限，省略时为一次；没有条件时按该次数执行。 */
     loopCount?: number;
   };
   meta?: {
@@ -131,7 +131,7 @@ export function stepAssertion(step: Step): Assertion | undefined {
 
 /** 视觉证据应指向真正执行/判断的对象，不能被断言步上的冗余 action locator 覆盖。 */
 export function stepLocator(step: Step): Locator | undefined {
-  if (step.control?.kind === 'if') return step.control.condition?.locator;
+  if (step.control?.kind === 'if' || step.control?.kind === 'while') return step.control.condition?.locator;
   if (step.type === 'assert' || step.type === 'waitUntil') return stepAssertion(step)?.locator;
   return step.locator;
 }

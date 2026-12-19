@@ -28,7 +28,7 @@ export type StepProgress = (stepId: string, status: 'running' | 'pass' | 'fail')
  * @param onStep 可选进度回调；不传则行为与 R3 之前完全一致（向后兼容）。
  * @param fromStepId 可选「从此处运行」起点（spec §2.7）：按前序跳过该步之前的所有步骤，
  *   从该步（含其子树）起继续执行其后所有兄弟。未传时从头执行（向后兼容）。
- *   语义：前序遍历到该 id 才置 started=true；未 started 的节点整棵跳过、不上报进度。
+ *   起点之前跳过无关子树。起点所依赖的条件仍按实际求值结果报告。
  *   起点不存在或因条件分支未到达时明确失败，不能把空执行当作成功。
  */
 export async function runScript(
@@ -44,6 +44,7 @@ export async function runScript(
 type ExecutionState = {
   started: boolean;
   fromStepId?: string;
+  startPath?: Set<Step>;
   onFailure?: (subject: FailureSubject) => void;
   failureReported: boolean;
   ctx: AssertionContext | null;
@@ -75,6 +76,7 @@ export async function runScriptWithFailureSubject(
     // started：未指定 fromStepId 时一开始就执行；指定后等到前序命中该 id 才开始。
     const state: ExecutionState = {
       started: fromStepId === undefined, fromStepId, onFailure, failureReported: false, ctx: ctx ?? null, files,
+      startPath: fromStepId === undefined ? undefined : ancestorsOf(script.steps, fromStepId),
     };
     for (const step of script.steps) {
       await runNode(adapter, step, report, state);
@@ -108,17 +110,15 @@ function childrenOf(node: Step): Step[] {
 }
 
 async function runNode(adapter: CdpAdapter, node: Step, onStep: StepProgress, state: ExecutionState): Promise<void> {
-  // 「从此处运行」：命中起点 id（叶或组）即置 started；此后该节点及其后序节点正常执行。
-  // 关键：未 started 时不能整棵跳过控制节点 —— fromStepId 可能在组内，
-  //   故对 sequence/while 仍需下钻寻找起点，仅在叶子处 gate 执行。
-  if (!state.started && node.id === state.fromStepId) state.started = true;
+  if (!state.started) {
+    if (node.id === state.fromStepId) state.started = true;
+    else if (!state.startPath?.has(node)) return;
+  }
 
   const ctrl = node.control;
   // 叶子，或「原子顺序组」（spec §2.5：一步默认就是一个组，control.sequence 且无 children）：
   // 节点自身仍是可执行动作，不能当成空 sequence 跳过，否则录制步全部不跑。
   if (isLeafStep(node)) {
-    // 叶子：未到起点则跳过（不执行、不上报进度）。
-    if (!state.started) return;
     await onStep(node.id, 'running');
     try {
       await withStepTarget(adapter, node.target, !isPureTimer(node), async () => {
@@ -141,39 +141,17 @@ async function runNode(adapter: CdpAdapter, node: Step, onStep: StepProgress, st
       }
       break;
     case 'if': {
-      // 未 started 且起点不在本 if 子树时，整棵跳过 —— 避免无谓地求值条件（副作用/可能失败）。
-      if (!state.started && state.fromStepId && !containsId(node, state.fromStepId)) break;
-      // 求值条件前先标 running：snapshot/定位可能很慢，不能让「运行全部」看起来没反应。
-      if (state.started) await onStep(node.id, 'running');
-      let phase: FailureSubject['phase'] = 'target';
-      let locator: Locator | undefined;
-      try {
-        const result = await withStepTarget(adapter, node.target, true, async () => {
-          if (node.target !== undefined) await adapter.selectTarget(node.target);
-          phase = 'branch-condition';
-          locator = assertionFailureLocator(ctrl.condition);
-          const condition = ctrl.condition ? await runControlCondition(adapter, ctrl.condition, state.ctx) : { passed: true };
-          if (state.started) await onStep(node.id, 'pass');
-          return condition;
-        });
-        const branches = childrenOf(node);
-        // children[0]=then, children[1]=else
-        const chosen = result.passed ? branches[0] : branches[1];
-        if (chosen) await runNode(adapter, chosen, onStep, state);
-      } catch (err) {
-        recordFailure(state, node, phase, locator);
-        if (state.started) await onStep(node.id, 'fail');
-        throw withStepContext(err, node.id);
-      }
+      const passed = await evaluateCondition(adapter, node, onStep, state);
+      const chosen = childrenOf(node)[passed ? 0 : 1];
+      if (chosen) await runNode(adapter, chosen, onStep, state);
       break;
     }
     case 'while': {
       const count = ctrl.loopCount ?? 1;
-      // 复杂度说明：校验一次即可，不必每轮循环重复校验（O(count·n) → O(n + count·n) 的常量项优化）。
       const children = childrenOf(node);
-      // 已知限制（罕见组合）：fromStepId 落在循环体内时，仅在首轮定位起点；
-      //   一旦 started，后续每一轮整轮执行（含起点之前的步）。循环+fromStepId 不强求严格语义。
+      // 起点在循环体内时，首轮仍需判断条件，命中起点后每轮执行整个循环体。
       for (let i = 0; i < count; i++) {
+        if (ctrl.condition && !await evaluateCondition(adapter, node, onStep, state)) break;
         for (const child of children) {
           await runNode(adapter, child, onStep, state);
         }
@@ -183,13 +161,47 @@ async function runNode(adapter: CdpAdapter, node: Step, onStep: StepProgress, st
   }
 }
 
-/** 节点子树（含自身）是否包含某 id —— 仅供 fromStepId 在 if 子树内的判定，O(n) 一次遍历。 */
-function containsId(node: Step, id: string): boolean {
-  if (node.id === id) return true;
-  const ch = node.children;
-  if (!ch) return false;
-  for (const c of ch) if (containsId(c, id)) return true;
-  return false;
+/** 进度只代表本次判断。假值是正常判断结果，子步骤失败由子步骤单独报告。 */
+async function evaluateCondition(adapter: CdpAdapter, node: Step, onStep: StepProgress, state: ExecutionState): Promise<boolean> {
+  await onStep(node.id, 'running');
+  const condition = node.control?.condition;
+  let phase: FailureSubject['phase'] = 'target';
+  try {
+    return await withStepTarget(adapter, node.target, true, async () => {
+      if (node.target !== undefined) await adapter.selectTarget(node.target);
+      phase = 'branch-condition';
+      if (!condition) throw new Error('缺少判断条件');
+      const result = await runControlCondition(adapter, condition, state.ctx);
+      await onStep(node.id, 'pass');
+      return result.passed;
+    });
+  } catch (err) {
+    recordFailure(state, node, phase, phase === 'target' ? undefined : assertionFailureLocator(condition));
+    await onStep(node.id, 'fail');
+    throw withStepContext(err, node.id);
+  }
+}
+
+/** 一次深度优先查找保留祖先，避免每层都重新扫描整棵子树。 */
+function ancestorsOf(steps: Step[], id: string): Set<Step> {
+  const stack = [{ steps, next: 0 }];
+  const path = new Set<Step>();
+  while (stack.length) {
+    const frame = stack[stack.length - 1];
+    if (frame.next === frame.steps.length) {
+      stack.pop();
+      const parent = stack[stack.length - 1];
+      if (parent) path.delete(parent.steps[parent.next - 1]);
+      continue;
+    }
+    const step = frame.steps[frame.next++];
+    if (step.id === id) break;
+    if (step.children?.length) {
+      path.add(step);
+      stack.push({ steps: step.children, next: 0 });
+    }
+  }
+  return path;
 }
 
 /** Standalone assertions and action postconditions share the same judge and failure details. */

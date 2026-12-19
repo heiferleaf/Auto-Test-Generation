@@ -217,6 +217,8 @@ export function validateRunnableScript(v: unknown, fromStepId?: string): Script 
     if (s.control?.kind === 'if') {
       runnableAssertion(s.control.condition, `${path}.control.condition`, s.id);
       if ((s.children?.length ?? 0) > 2) fail(`${path}.children`, '选择组至多包含 True / Else 两枝', s.id);
+    } else if (s.control?.kind === 'while' && s.control.condition !== undefined) {
+      runnableAssertion(s.control.condition, `${path}.control.condition`, s.id);
     }
     if (isLeafStep(s)) {
       const p = s.params;
