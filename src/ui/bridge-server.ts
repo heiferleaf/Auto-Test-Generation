@@ -206,9 +206,11 @@ export function attachKernelBridge(
         if (method === 'startRecording') {
           const epoch = ++captureEpoch;
           // 注册实时回调：录制中每捕获一个交互即广播给所有客户端（边操作边长步骤）。
-          adapter.startRecording((ev) => { if (epoch === captureEpoch) pushEvent('recording', ev); });
+          const ready = adapter.startRecording((ev) => { if (epoch === captureEpoch) pushEvent('recording', ev); });
           recordingOwner = ws;
           session.state.mode = 'recording'; session.publish();
+          await ready;
+          if (epoch !== captureEpoch) throw new Error('录制准备期间会话已结束');
           send({ id: req.id, ok: true, result: undefined });
           return;
         }

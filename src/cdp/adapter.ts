@@ -38,6 +38,7 @@ import {
 import { WebviewCdpTarget, type CdpTarget } from './webview-session';
 import { hasLongExactCaption } from './long-caption';
 import { assertEmbeddedAccess } from './embedded-frames';
+import { RecordingFrames } from './recording-frames';
 import { elementOperationSource, hasExactClickSubject, hasRecordedButtonPosition, READ_PAGE_TEXT_SOURCE, readElementSource } from './dom-query';
 import { nativeClickPointReader, nativeClickSubjectSource } from './native-click';
 import { captureFrameViewport } from './frame-screenshot';
@@ -221,6 +222,7 @@ export class CdpError extends Error {
 }
 
 type RecordingCycle = {
+  frames: RecordingFrames;
   history: InteractionEvent[];
   flushReady?: () => void;
   merged: Map<string, number>;
@@ -528,6 +530,17 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
       return this.listTargets();
     }
     const prevId = this.current?.info.id;
+    // A recording drain may have published the first id while enumeration was in flight.
+    if (previous !== this.targets) {
+      const live = new Map(this.targets.flatMap(t => t.frame ? [[t.frame, t] as const] : []));
+      for (const entry of targets) {
+        const known = entry.frame && live.get(entry.frame);
+        if (known) {
+          entry.info.id = known.info.id;
+          entry.target = known.target;
+        }
+      }
+    }
     this.targets = targets;
     // 重新枚举会产生全新的 TargetEntry 对象；把 this.current 重新指向同 id 的新条目，
     // 避免其悬空在旧列表上（录制中途 refresh 若悬空，后续 fill/click 会作用于失效目标）。
@@ -673,12 +686,12 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
    * 同时开启浏览器级 Target 监听，录制中途动态新增的 webview 也会被自动注入。
    * @param onEvent 可选实时回调：录制中每捕获一个增量事件即调用（支撑"边操作边长步骤"）。
    */
-  startRecording(onEvent?: (e: InteractionEvent) => void): void {
+  startRecording(onEvent?: (e: InteractionEvent) => void): void | Promise<void> {
     this.requireBrowser();
     this.recordingLease = acquireActivity(this, 'recording');
     let interrupt!: () => void;
     const interrupted = new Promise<void>(resolve => { interrupt = resolve; });
-    const cycle: RecordingCycle = { history: [], merged: new Map(), interrupted, interrupt };
+    const cycle: RecordingCycle = { frames: new RecordingFrames(), history: [], merged: new Map(), interrupted, interrupt };
     this.recordingCycle = cycle;
     // 先清理可能残留的监听 ws（防止连续两次 startRecording 未 stop 时句柄泄漏）。
     this.stopTargetWatch();
@@ -691,10 +704,12 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
     // 会话开始：先排空所有 target 的残留缓冲（监听器常驻，跨会话可能已累积），
     // 再注入录制脚本。后续 refreshTargets 触发的重复注入只注入不排空，避免清掉已捕获事件。
     for (const t of this.targets) {
+      if (t.frame) continue;
       void t.target.evaluate(RECORD_DRAIN).catch(() => undefined);
     }
     this.injectRecorderIntoTargets();
     for (const t of this.targets) {
+      if (t.frame) continue;
       void t.target.evaluate(REC_ACTIVE_ON).catch(() => undefined);
     }
     // 再开启动态监听：中途新开的 webview 也能被录到。
@@ -708,12 +723,18 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
         void this.drainIncremental();
       }, 250) as unknown as number;
     }
+    return cycle.frames.settle().then(() => {
+      if (this.recordingCycle === cycle && this.recording) {
+        this.targets = cycle.frames.publish(this.targets, this.injectedTargets);
+      }
+    });
   }
 
   /** Invalidate local recording work synchronously; a closed CDP request need not settle first. */
   private interruptRecording(): void {
     // Preserve the already delivered part of a parallel read even when another window is offline.
     this.recordingListener = null;
+    void this.recordingCycle?.frames.stop();
     this.recordingCycle?.flushReady?.();
     this.recordingCycle?.interrupt();
     this.recordingCycle = undefined;
@@ -731,6 +752,7 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
     if (this.recordingDrain) return this.recordingDrain;
     const cycle = this.recordingCycle;
     if (!cycle || !this.recording || !this.recordingListener) return;
+    this.targets = cycle.frames.publish(this.targets, this.injectedTargets);
     const drain = this.drainRecordingTargets(cycle);
     this.recordingDrain = drain;
     try { await drain; }
@@ -756,16 +778,18 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
 
   /** A batch is ordered by capture time. Ties and legacy buffers use stable target and DOM order. */
   private async drainRecordingTargets(cycle: RecordingCycle, targets = this.targets): Promise<void> {
-    type Captured = InteractionEvent & { capturedAt?: number };
+    type Captured = InteractionEvent & { capturedAt?: number; __atgFrameToken?: string };
     const batches: Captured[][] = [];
     // A slow window may read after the next click in a faster one. Leave new events in
     // every window until the next shared cutoff, then take the entire tail on stop.
-    const source = targets.length > 1 ? timedRecordDrain(this.recording ? Date.now() : undefined) : RECORD_DRAIN;
+    const cutoff = cycle.frames.cutoff;
+    const source = targets.length > 1 || cutoff !== undefined
+      ? timedRecordDrain(this.recording ? cutoff ?? Date.now() : undefined) : RECORD_DRAIN;
     const flush = () => {
       if (cycle.flushReady !== flush) return;
       cycle.flushReady = undefined;
       const events = batches.flat();
-      if (batches.length > 1 && events.every(e => Number.isFinite(e.capturedAt))) {
+      if ((batches.length > 1 || events.some(e => e.target !== targets[0]?.info.id)) && events.every(e => Number.isFinite(e.capturedAt))) {
         events.sort((a, b) => a.capturedAt! - b.capturedAt!);
       }
       for (const { capturedAt: _time, ...ev } of events) {
@@ -782,7 +806,10 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
     await Promise.all(targets.map(async (t, index) => {
       const buf = await this.withDrainTimeout<Captured[]>(t.target, source);
       if (!Array.isArray(buf) || cycle.flushReady !== flush) return;
-      batches[index] = buf.filter(e => e && typeof e === 'object').map(e => ({ ...e, target: t.info.id }));
+      batches[index] = buf.filter(e => e && typeof e === 'object').map(({ __atgFrameToken, ...event }) => {
+        const target = typeof __atgFrameToken === 'string' ? cycle.frames.departedTarget(__atgFrameToken) : t.info.id;
+        return { ...event, target };
+      });
     }));
     flush();
   }
@@ -791,19 +818,21 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
   async stopRecording(): Promise<InteractionEvent[]> {
     const cycle = this.recordingCycle;
     const lease = this.recordingLease;
-    const targets = [...this.targets];
     const drain = this.recordingDrain;
     // Snapshot attribution before stopping discovery clears the live set.
     const injected = new Set(this.injectedTargets);
     this.recording = false;
+    const framesStopped = cycle?.frames.stop();
     this.stopTargetWatch();
     if (this.recordingTimer !== null) clearInterval(this.recordingTimer);
     this.recordingTimer = null;
     this.recordingListener = null;
     try {
       const collect = async () => {
-        await drain;
+        await Promise.all([drain, framesStopped]);
         if (this.recordingCycle !== cycle) return;
+        if (cycle) this.targets = cycle.frames.publish(this.targets, injected);
+        const targets = [...this.targets];
         await Promise.all(targets.map(t => this.withDrainTimeout(t.target, REC_ACTIVE_OFF)));
         if (this.recordingCycle !== cycle) return;
         // Deactivation flushes pending edits. Read stats after this flush so the final fill is counted.
@@ -962,7 +991,9 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
   private injectRecorderIntoTargets(): void {
     const cycle = this.recordingCycle;
     if (!cycle || !this.recording) return;
+    cycle.frames.watch(this.targets);
     for (const t of this.targets) {
+      if (t.frame) continue;
       if (this.injectedTargets.has(t.info.id)) continue;
       void t.target.evaluate(RECORD_INJECT)
         .then(() => {

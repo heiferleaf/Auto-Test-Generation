@@ -16,13 +16,13 @@
 | 场景 | 已核对的结果 | 仍待确认 |
 |---|---|---|
 | S1 / S2 默认界面 | [运行前后的窗口变化](../../test/live-default-scope.browser.test.ts)在 Chrome 159 核对 8 种情况。新窗尚在等待第一个响应时即拒绝无目标提交，主界面实收零次。受控 Electron 45.4.1 另测明确指向原窗口、临时窗口关闭后恢复、主页面与原生内嵌页交替操作。[无原生清单](../../test/independent-fallback-identity.test.ts)时另核对页面身份。 | 仅运行开始时固定归属。新会话和已失效对象仍需重新观察。 |
-| S1 同源子页面 | [公开工具回放](../../test/independent-same-origin-frame-live.test.ts)验证局部高亮、填写、延迟结果、点击及主界面恢复。跳转跨源后，刷新前后均拒绝旧稿。 | 只补列可确认同源的普通子页面。动态录制、导航中的操作及多客户端差异仍须分别核对。 |
+| S1 同源子页面 | [公开工具回放](../../test/independent-same-origin-frame-live.test.ts)验证局部高亮、填写、延迟结果、点击及主界面恢复。跳转跨源后，刷新前后均拒绝旧稿。 | 只补列可确认同源的普通子页面。受控 Electron 45.4.1 的原生内嵌页和空白同源子页可分别提交。导航中的操作及多客户端差异仍须分别核对。 |
 | S1 文件交接 | [受控 Chrome 和 Electron](../../test/select-file-live.test.ts) 使用独立样例，核对文件顺序、内容、移除、无效文件时零提交及提交后的失败。 | 目标应用的附件业务结果还需在应用内确认。对话生成文件、直接上传和分享分别记录。 |
 | S2 选择与循环 | [同名下拉框](../../test/independent-select-identity.test.ts)检查选中值与事件次数。[队列](../../test/conditional-loop-mcp.test.ts)逐轮判断，核对已处理数量和空队列重跑。 | 末次步骤状态不等同于每轮完整历史。 |
 | S2 元素断言 | [Chrome 页面与 Frame](../../test/independent-element-image-scope.test.ts) 和 [Electron 内嵌页](../../test/scoped-exact-click.electron.test.ts) 对比裁剪像素、拒绝冲突线索。 | [语义定位](../../test/independent-observation-states-live.test.ts) 可排除同名隐藏副本。多个独立可见项或未消歧的结构定位仍拒绝画框。 |
 | S2 同名操作 | [实际点击与工作台配图](../../test/independent-visible-click-live.test.ts)核对透明副本、启用等待、悬停换对象和禁用。多个可见同名按钮零按下、零写入。 | 预拍和派发各自定位。同一次派发锁定原对象，预拍与派发之间仍可能发生页面变化。 |
 | S3 工作台 | [真实工作台入口和本地 WebSocket](../../test/independent-step-evidence-scope.test.ts) 核对编辑、删除、首步失败和再次导出。[特殊步骤名](../../test/independent-shot-map-keys.test.ts)核对新客户端回读。 | 未验证超大图片稿或可选版本插件。使用感受待用户验收。 |
-| S4 人工录制 | [录制时序](../../test/recording-history-contract.test.ts)核对重复事件与停录历史。 | 手工录制文件选择后续补齐。 |
+| S4 人工录制 | [录制时序](../../test/recording-history-contract.test.ts)核对重复事件与停录历史。Chrome 159、Electron 45.4.1 各通过 [12 项动态子页用例](../../test/dynamic-same-origin-recording.browser.test.ts)，含提交后立即关闭、外层一并移除、同名结果页拒绝旧步骤、重载后继续录制、停录与新一轮输入。 | 手工录制文件选择后续补齐。正常停录释放监听。调试连接意外中断而应用仍存活时，观察到页面内原监听可能继续暂存事件。不可将断线当成完成停录。 |
 
 ### 公开 MCP 的整稿复验
 

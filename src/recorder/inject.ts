@@ -623,6 +623,7 @@ export const RECORD_INJECT = ATG_LOCATOR_HELPERS + `;(() => {
   const bindDocument = () => {
     if (documentRoot === document.documentElement) return;
     documentRoot = document.documentElement;
+    if (window.__atgLeaveRecording) window.addEventListener('pagehide', window.__atgLeaveRecording, { once: true });
     bindFillIntent();
     bindFillFocus();
     TYPES.forEach(type => document.addEventListener(type, onEv, true));
@@ -635,9 +636,7 @@ export const RECORD_INJECT = ATG_LOCATOR_HELPERS + `;(() => {
     // A queued mutation can outlive a renderer that is being closed.
     if (window.__recActive === false || typeof document === 'undefined') return;
     bindDocument();
-    document.querySelectorAll('iframe').forEach((f) => {
-      try { if (f.contentDocument) bindRoot(f.contentDocument, rescan); } catch (_) {}
-    });
+    // An iframe has its own Element constructor, focus and event buffer. Its recorder runs there.
     document.querySelectorAll('*').forEach((n) => {
       if (n.shadowRoot) bindRoot(n.shadowRoot, rescan);
     });
@@ -675,7 +674,8 @@ const recordDrain = (timed: boolean, cutoff?: number) => `(() => {
     const result = entry => ${timed ? '[{ ...entry, capturedAt: event.__atgCapturedAt }]' : '[entry]'};
     if (event.type === 'fill') {
       // Only an observed password edit may become a valueless public event.
-      if (event.passwordEdit === true) return result({ type: 'fill', locator: event.locator, params: {} });
+      if (event.passwordEdit === true) return result({ type: 'fill', locator: event.locator, params: {},
+        ...(event.__atgFrameToken ? { __atgFrameToken: event.__atgFrameToken } : {}) });
       if (typeof event.params?.value !== 'string') return [];
     }
     const role = (event.locator?.role || '').toLowerCase();
@@ -746,6 +746,22 @@ export const REC_ACTIVE_ON = `(() => {
   return true;
 })()`;
 export const REC_ACTIVE_OFF = `(() => {
+  // A frame can be listening before its Playwright handle has been published. Stop it in
+  // the same turn as its owner, even if a navigation races the final target snapshot.
+  if (window.__atgLeaveRecording) {
+    window.removeEventListener('pagehide', window.__atgLeaveRecording);
+    window.__atgLeaveRecording = undefined;
+  }
+  const owner = window.__atgRecordingOwner;
+  window.__atgRecordingOwner = undefined;
+  if (owner) {
+    for (let i = 0; i < window.frames.length; i++) {
+      try {
+        const child = window.frames[i];
+        if (child.__atgRecordingOwner === owner) child.__atgStopFrameRecording?.();
+      } catch (_) { /* A cross-origin child cannot belong to this recorder. */ }
+    }
+  }
   // Preserve the already-observed tail before disabling every source of subsequent input.
   try { if (window.__recActive !== false && typeof window.__atgFlushFill === 'function') window.__atgFlushFill(); } catch (_) {}
   window.__recActive = false;

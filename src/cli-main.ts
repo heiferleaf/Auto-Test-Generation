@@ -98,7 +98,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
       return 2;
     }
     await adapter.connect({ port: args.port, appPath: args.app });
-    adapter.startRecording();
+    await adapter.startRecording();
     if (args.auto) {
       await injectProbe(adapter);
       await adapter.fill({ css: '#rec-test' }, '你好');

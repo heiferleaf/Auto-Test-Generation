@@ -61,6 +61,17 @@ export async function assertEmbeddedAccess(frame: Frame): Promise<void> {
   }
 }
 
+/** Discovery and recording share the identity of a still accessible Frame. */
+export function embeddedFrameEntry(frame: Frame, title: string, prior?: TargetEntry): TargetEntry {
+  const existing = prior?.info.id.startsWith('frame-') ? prior : undefined;
+  const id = existing?.info.id ?? 'frame-' + randomUUID();
+  return {
+    info: { id, type: 'webview', title: title || frame.name() || 'iframe', isMain: false },
+    target: existing?.target ?? new PlaywrightFrameTarget(id, frame, () => assertEmbeddedAccess(frame)),
+    page: frame.page(), frame,
+  };
+}
+
 /** Supplement native discovery without manufacturing identities from frame order, name or URL. */
 export async function discoverEmbeddedFrames(
   pages: Page[], previous: TargetEntry[], nativeIds: ReadonlyMap<string, number>,
@@ -77,15 +88,8 @@ export async function discoverEmbeddedFrames(
   for (const [index, frame] of candidates.entries()) {
     const page = frame.page();
     if (titles[index] === null || frame.isDetached() || page.isClosed()) continue;
-    const priorEntry = prior.get(frame);
-    const existing = priorEntry?.info.id.startsWith('frame-') ? priorEntry : undefined;
-    const id = existing?.info.id ?? 'frame-' + randomUUID();
-    if (nativeIds.has(id)) continue;
-    const title = titles[index] || frame.name() || 'iframe';
-    entries.push({
-      info: { id, type: 'webview', title, isMain: false },
-      target: existing?.target ?? new PlaywrightFrameTarget(id, frame, () => assertEmbeddedAccess(frame)), page, frame,
-    });
+    const entry = embeddedFrameEntry(frame, titles[index]!, prior.get(frame));
+    if (!nativeIds.has(entry.info.id)) entries.push(entry);
   }
   return entries;
 }

@@ -285,6 +285,10 @@
 
 [Electron 订单](../../test/scoped-exact-click.electron.test.ts)在原生内嵌页出现、移除及主界面尚有同源子页时核实可操作目标、局部截图与提交次数。子页名称和文档标题可以不同，不能按同名标题认定业务身份。[发现边界](../../test/independent-frame-discovery.test.ts)覆盖慢响应、恢复、同名替换和临时句柄释放。
 
+## 开录后出现的同源子页
+
+[仓库订单录制](../../test/dynamic-same-origin-recording.browser.test.ts)开启 `GENERIC_OBSERVATION_LIVE=1`，同源访问另开 `SAME_ORIGIN_FRAME_LIVE=1`。用 `INDEPENDENT_CHROME_EXE` 指定 Chrome，或设置 `INDEPENDENT_ORDER_ELECTRON` 指向 Electron 可执行文件以改用隔离的隐藏窗口。开始录制，打开订单，立即点击子页按钮，再返回主界面归档。逐条比较真实回执、录制事件、步骤稿和导入回放结果。核对停录后不再读输入框，新一轮无旧值。分别在预先观察过子页和直接点击的场景保存。核对立即关闭、两层一起移除、跳转到同名按钮页面、主窗口重载后的实际提交、两份稿件中的原对象和顺序。反复打开后验证列表收回旧对象。换成同名子页或跨源文档后，用旧稿操作必须失败且各方无新回执。
+
 ## 独立窗口变化
 
 [默认目标复验](../../test/live-default-scope.browser.test.ts)使用独立 Chrome 和 stdio MCP。仅观察过 A 时另开 B，包括 B 的首次请求仍在等待响应的情况。多窗口省略目标应在按下前停止。核对两窗的真实按下、点击、业务记录和后继步骤。分别验证显式 A、B 和纯计时。先列出两个窗口再关闭 B，下一轮应恢复原 A。另在执行中途打开 B 和请求观察，确认进行中的动作仍归 A，同稿再次启动时按新现场拒绝。设置 `GENERIC_OBSERVATION_LIVE=1` 和 `INDEPENDENT_CHROME_EXE` 启用。
