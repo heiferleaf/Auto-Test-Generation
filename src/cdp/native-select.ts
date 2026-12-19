@@ -8,7 +8,7 @@ export function nativeSelectSource(locator: Locator, option: string, options?: S
   if (by !== 'value' && by !== 'label') throw new Error(`SELECT: 未知选择方式 ${by}`);
   if (typeof option !== 'string') throw new Error('SELECT: 选项必须是字符串');
   return elementOperationSource(locator, `
-    if (!el) throw new Error('SELECT: 未找到元素');
+    if (!el) throw new Error('SELECT: 未找到可见的下拉控件');
     if (el.tagName !== 'SELECT') throw new Error('SELECT: 仅支持原生 select，自定义下拉请使用其实际操作步骤');
     if (el.multiple) throw new Error('SELECT: 当前步骤不支持原生多选 multiple');
     if (el.matches(':disabled') || el.getAttribute('aria-disabled') === 'true') throw new Error('SELECT: 控件已禁用 disabled');
@@ -23,5 +23,5 @@ export function nativeSelectSource(locator: Locator, option: string, options?: S
     el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
     el.dispatchEvent(new Event('change', { bubbles: true }));
     return selected.value;
-  `);
+  `, { requireUnique: true, visibleSemanticOnly: true });
 }
