@@ -281,6 +281,10 @@
 - [空闲开销](../../test/independent-record-idle.test.ts)用页面自有监听和定时器作对照，跨两轮检查根节点扫描和点击次数。[工作台录制](../../test/independent-cfg-append-cost.test.ts)从操作入口核对平铺追加、已挂载节点复用、输入合并、选中、逐步配图和最终稿。统计的是 DOM 挂载量，不代表全部录制耗时。
 - 这些用例使用受控页面，部分路径经过真实本地 WS 和 stdio。不能据此推断其它渲染器的转发行为或所有软件的运行成本。
 
+## 独立窗口变化
+
+[默认目标复验](../../test/live-default-scope.browser.test.ts)使用独立 Chrome 和 stdio MCP。仅观察过 A 时另开 B，包括 B 的首次请求仍在等待响应的情况。多窗口省略目标应在按下前停止。核对两窗的真实按下、点击、业务记录和后继步骤。分别验证显式 A、B 和纯计时。先列出两个窗口再关闭 B，下一轮应恢复原 A。另在执行中途打开 B 和请求观察，确认进行中的动作仍归 A，同稿再次启动时按新现场拒绝。设置 `GENERIC_OBSERVATION_LIVE=1` 和 `INDEPENDENT_CHROME_EXE` 启用。
+
 ## 原生模态和操作对象
 
 对照 [UC-02](../requirements/requirements.md) 和 [设计 §5.47](../design/electron-coverage-and-replay.md)。在独立 Chromium 设置 `GENERIC_OBSERVATION_LIVE=1` 和 `INDEPENDENT_CHROME_EXE`，运行 `npm.cmd test -- test/modal-observation.browser.test.ts test/modal-operation.browser.test.ts test/select-file-live.test.ts --maxWorkers=1 --minWorkers=1`。附件组另有受控 Electron 开关。统计时将关闭开关的测试单列。

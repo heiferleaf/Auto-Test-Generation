@@ -60,8 +60,10 @@ export type TargetEntry = {
   frame?: Frame;
 };
 
-/** Read the attached Page's actual identity; display metadata cannot identify an operation target. */
-async function nativePageId(page: Page): Promise<string | undefined> {
+/** A late attach or read cannot publish an identity after its budget or keep a session alive. */
+async function probeIdentity(
+  attach: () => Promise<CDPSession>, read: (session: CDPSession) => Promise<string | undefined>, budgetMs: number,
+): Promise<string | undefined> {
   let session: CDPSession | undefined;
   let detaching: Promise<void> | undefined;
   let expired = false;
@@ -82,18 +84,16 @@ async function nativePageId(page: Page): Promise<string | undefined> {
     timer = setTimeout(() => {
       expired = true;
       void detachOnce();
-      console.warn('[targets] Page identity or cleanup exceeded 5000ms; target not bound');
+      console.warn(`[targets] Page identity or cleanup exceeded ${budgetMs}ms; target not bound`);
       resolve(undefined);
-    }, 5000);
+    }, budgetMs);
   });
   const probe = async (): Promise<string | undefined> => {
     try {
-      if (page.isClosed()) return undefined;
-      session = await page.context().newCDPSession(page);
+      session = await attach();
       if (expired) return undefined;
-      const result = await session.send('Target.getTargetInfo');
-      const id = result?.targetInfo?.targetId;
-      if (expired || page.isClosed() || typeof id !== 'string' || id.trim().length === 0) return undefined;
+      const id = await read(session);
+      if (expired || typeof id !== 'string' || id.trim().length === 0) return undefined;
       return id;
     } catch {
       // A disappearing/unreadable Page is unavailable, never a reason to borrow another Page.
@@ -107,6 +107,33 @@ async function nativePageId(page: Page): Promise<string | undefined> {
   } finally {
     if (timer !== undefined) clearTimeout(timer);
   }
+}
+
+/** Display metadata cannot identify an operation target. */
+async function nativePageId(page: Page, budgetMs = 5000): Promise<string | undefined> {
+  if (page.isClosed()) return undefined;
+  return probeIdentity(() => page.context().newCDPSession(page), async session => {
+    const result = await session.send('Target.getTargetInfo');
+    return page.isClosed() ? undefined : result?.targetInfo?.targetId;
+  }, budgetMs);
+}
+
+/** A window awaiting its first response is already a CDP page, but absent from context.pages(). */
+export async function uniqueRunPage(browser: Browser, targets: TargetEntry[]): Promise<TargetEntry | undefined> {
+  const pages = browser.contexts().flatMap(context => context.pages().filter(page => !page.isClosed()));
+  if (pages.length !== 1) return undefined;
+  const candidate = targets.find(entry => entry.info.type === 'page' && entry.page === pages[0]);
+  if (!candidate || !browser.newBrowserCDPSession) return undefined;
+  // Fallback IDs identify a local Page only. Confirm the matching native identity in parallel.
+  const budgetMs = 1000;
+  const pageId = fallbackIds.get(pages[0]) === candidate.info.id ? nativePageId(pages[0], budgetMs) : candidate.info.id;
+  const browserId = probeIdentity(() => browser.newBrowserCDPSession(), async session => {
+    const result = await session.send('Target.getTargets');
+    const windows = result.targetInfos.filter(info => info.type === 'page');
+    return windows.length === 1 ? windows[0].targetId : undefined;
+  }, budgetMs);
+  const [expected, sole] = await Promise.all([pageId, browserId]);
+  return sole && expected === sole && !pages[0].isClosed() ? candidate : undefined;
 }
 
 /** Probe once per Page and exclude conflicting identities instead of choosing a first match. */

@@ -23,6 +23,7 @@ import {
 import { buildCoverage, normalizeStats, type RecordingCoverage, type TargetCoverage } from '../recorder/coverage';
 import {
   enumerateTargets,
+  uniqueRunPage,
   type RawCdpTarget,
   findTarget,
   mainTarget,
@@ -266,12 +267,11 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
   private screenshotTail?: Promise<void>;
 
   constructor() {
-    registerRunTargets(this, () => {
+    registerRunTargets(this, async () => {
       const browser = this.browser;
       const generation = this.connectionGeneration;
       const entries = new Map(this.targets.map(entry => [entry.info.id, entry]));
-      const pages = this.targets.filter(entry => entry.info.type === 'page' && entry.page);
-      const defaultEntry = pages.length === 1 ? pages[0] : undefined;
+      const defaultEntry = browser ? await uniqueRunPage(browser, this.targets) : undefined;
       const liveEntry = (entry: TargetEntry): TargetEntry => {
         if (entry.page?.isClosed()) throw new CdpError('CDP_TARGET_CLOSED', `运行目标 ${entry.info.id} 已关闭`);
         return entry;

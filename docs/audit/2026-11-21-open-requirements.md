@@ -15,6 +15,7 @@
 
 | 场景 | 已核对的结果 | 仍待确认 |
 |---|---|---|
+| S1 / S2 默认界面 | [运行前后的窗口变化](../../test/live-default-scope.browser.test.ts)在 Chrome 159 核对 8 种情况。新窗尚在等待第一个响应时即拒绝无目标提交，主界面实收零次。受控 Electron 45.4.1 另测明确指向原窗口、临时窗口关闭后恢复、主页面与原生内嵌页交替操作。[无原生清单](../../test/independent-fallback-identity.test.ts)时另核对页面身份。 | 仅运行开始时固定归属。新会话和已失效对象仍需重新观察。 |
 | S1 同源子页面 | [公开工具回放](../../test/independent-same-origin-frame-live.test.ts)验证局部高亮、填写、延迟结果、点击及主界面恢复。跳转跨源后，刷新前后均拒绝旧稿。 | 只补列可确认同源的普通子页面。动态录制、导航中的操作及多客户端差异仍须分别核对。 |
 | S1 文件交接 | [受控 Chrome 和 Electron](../../test/select-file-live.test.ts) 使用独立样例，核对文件顺序、内容、移除、无效文件时零提交及提交后的失败。 | 目标应用的附件业务结果还需在应用内确认。对话生成文件、直接上传和分享分别记录。 |
 | S2 选择与循环 | [同名下拉框](../../test/independent-select-identity.test.ts)检查选中值与事件次数。[队列](../../test/conditional-loop-mcp.test.ts)逐轮判断，核对已处理数量和空队列重跑。 | 末次步骤状态不等同于每轮完整历史。 |

@@ -266,6 +266,13 @@ export class ContextFixture {
     };
     const browser = Object.assign(new EventEmitter(), {
       contexts: () => [context], isConnected: () => !this.closed,
+      newBrowserCDPSession: async () => ({
+        send: async (method: string) => {
+          if (method !== 'Target.getTargets') throw new Error(`Unexpected Browser CDP method ${method}`);
+          return { targetInfos: raw.map(({ id, type, title, url }) => ({ targetId: id, type, title, url })) };
+        },
+        detach: async () => {},
+      }),
       close: async () => { this.closed = true; browser.emit('disconnected'); },
     });
     vi.spyOn(chromium, 'connectOverCDP').mockResolvedValue(browser as unknown as Browser);

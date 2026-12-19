@@ -29,6 +29,13 @@ export function prepareTransportConnection(evaluate?: (expression: string) => Pr
   };
   const browser = Object.assign(new EventEmitter(), {
     contexts: () => [context], isConnected: () => connected,
+    newBrowserCDPSession: async () => ({
+      send: async (method: string) => {
+        if (method !== 'Target.getTargets') throw new Error(`Unexpected Browser CDP method ${method}`);
+        return { targetInfos: [{ targetId: 'main', type: 'page', title: await page.title(), url: page.url() }] };
+      },
+      detach: async () => undefined,
+    }),
     close: async () => { connected = false; browser.emit('disconnected'); },
   });
   // Each harness consumes one physical connection; nested CLI calls use the real same-port fast path.

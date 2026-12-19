@@ -15,6 +15,7 @@ function desk(label: string, submissions: string[]) {
   const frame = {};
   let closed = false;
   return {
+    native: { targetId: label, type: 'page', title: window.document.title, url: window.location.href },
     title: async () => window.document.title, url: () => window.location.href,
     isClosed: () => closed, mainFrame: () => frame, frames: () => [frame],
     evaluate: async (code: string) => {
@@ -28,9 +29,39 @@ function desk(label: string, submissions: string[]) {
   };
 }
 
-function fallbackAdapter(pages: () => ReturnType<typeof desk>[]) {
+type Desk = ReturnType<typeof desk>;
+type Change = '一致' | '唯一目标已换成 B' | '无法读取页面身份' | '缺少浏览器会话' | '浏览器会话创建失败' | '无法读取目标清单';
+
+function fallbackAdapter(pages: () => Desk[], state: { change?: Change } = {}) {
+  const context = {
+    pages: (): Desk[] => pages().map(page => Object.assign(page, { context: () => context })),
+    newCDPSession: async (page: Desk) => ({
+      send: async (method: string) => {
+        if (method !== 'Target.getTargetInfo' || !pages().includes(page)) throw new Error('Unexpected Page probe');
+        if (state.change === '无法读取页面身份') throw new Error('Page target unavailable');
+        return { targetInfo: page.native };
+      },
+      detach: async () => {},
+    }),
+  };
+  async function openBrowserSession() {
+    if (state.change === '浏览器会话创建失败') throw new Error('Browser session unavailable');
+    return {
+      send: async (method: string) => {
+        if (method !== 'Target.getTargets') throw new Error('Unexpected Browser probe');
+        if (state.change === '无法读取目标清单') throw new Error('Target list unavailable');
+        const targetInfos = pages().map(page => page.native);
+        if (state.change === '唯一目标已换成 B') return { targetInfos: [{ ...targetInfos[0], targetId: 'B' }] };
+        return { targetInfos };
+      },
+      detach: async () => {},
+    };
+  }
   const browser = Object.assign(new EventEmitter(), {
-    contexts: () => [{ pages }], isConnected: () => true, close: async () => {},
+    contexts: () => [context], isConnected: () => true, close: async () => {},
+  });
+  Object.defineProperty(browser, 'newBrowserCDPSession', {
+    get: () => state.change === '缺少浏览器会话' ? undefined : openBrowserSession,
   });
   vi.spyOn(chromium, 'connectOverCDP').mockResolvedValue(browser as unknown as Browser);
   vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(null, { status: 503 }));
@@ -38,6 +69,32 @@ function fallbackAdapter(pages: () => ReturnType<typeof desk>[]) {
 }
 
 describe('原生目标清单不可用时，显式页面标识始终对应原来的窗口', () => {
+  it.each<Change>(['一致', '唯一目标已换成 B', '无法读取页面身份', '缺少浏览器会话', '浏览器会话创建失败', '无法读取目标清单'])(
+    '页面仍是 A，运行时浏览器和页面的身份核对结果为%s', async change => {
+      const submissions: string[] = [];
+      const a = desk('A', submissions);
+      const state: { change?: Change } = {};
+      const adapter = fallbackAdapter(() => [a], state);
+      const script: Script = {
+        schema: SCRIPT_SCHEMA, app: { name: '订单' },
+        steps: [{ id: 'save', type: 'eval', source: 'agent',
+          params: { code: 'document.querySelector("#save").click()' } }],
+      };
+      try {
+        await adapter.connect({ port: 39447 });
+        expect(adapter.listTargets()).toEqual([expect.objectContaining({ type: 'page', isMain: true })]);
+        state.change = change;
+        const result = await adapter.playback(script);
+        const valid = change === '一致';
+        expect.soft(submissions).toEqual(valid ? ['A'] : []);
+        expect(result).toMatchObject(valid ? { ok: true } : { ok: false, failedStepId: 'save' });
+      } finally {
+        try { await adapter.disconnect(); }
+        finally { a.close(); }
+      }
+    },
+  );
+
   it('读取 B 的标题时 A 关闭，发布时只列出 B 并让无目标操作进入 B', async () => {
     const submissions: string[] = [];
     const a = desk('A', submissions), b = desk('B', submissions);
@@ -51,7 +108,11 @@ describe('原生目标清单不可用时，显式页面标识始终对应原来�
     try {
       await adapter.connect({ port: 39447 });
       expect(a.isClosed()).toBe(true);
-      expect.soft(adapter.listTargets()).toEqual([expect.objectContaining({ type: 'page', isMain: true })]);
+      const published = adapter.listTargets();
+      expect(published).toEqual([expect.objectContaining({ type: 'page', isMain: true })]);
+      adapter.selectTarget(published[0].id);
+      expect(await adapter.eval('document.querySelector("output").textContent')).toBe('B');
+      expect(submissions).toEqual([]);
       const result = await adapter.playback({
         schema: SCRIPT_SCHEMA, app: { name: '订单' },
         steps: [{ id: 'save', type: 'eval', source: 'agent',

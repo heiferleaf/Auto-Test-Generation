@@ -9,11 +9,12 @@ type RunTargets = {
 };
 type RootRun = { owner: object; targets?: RunTargets; active: boolean };
 type Operation = { root: RootRun; target?: object };
-const providers = new WeakMap<object, () => RunTargets>();
+type CaptureTargets = () => Promise<RunTargets>;
+const providers = new WeakMap<object, CaptureTargets>();
 const operations = new AsyncLocalStorage<Operation>();
 
 /** Register once; capture the connection and target index only when a run actually starts. */
-export function registerRunTargets(owner: object, capture: () => RunTargets): void {
+export function registerRunTargets(owner: object, capture: CaptureTargets): void {
   providers.set(owner, capture);
 }
 
@@ -28,7 +29,8 @@ export async function withRootRun<T>(owner: object, run: () => Promise<T>): Prom
   const release = acquireActivity(owner, 'running');
   let root: RootRun | undefined;
   try {
-    root = { owner, targets: providers.get(owner)?.(), active: true };
+    const capture = providers.get(owner);
+    root = { owner, targets: capture ? await capture() : undefined, active: true };
     return await operations.run({ root }, run);
   } finally {
     if (root) root.active = false;
