@@ -27,9 +27,11 @@ F0 / B4.1 增量：`session/activity.ts` 使用以 adapter 实例为键的 WeakM
 
 F0 / B4.2–B4.3：用户确认的会话协议见设计 §5.2。`KernelSession` 依赖 `KernelAdapter` 能力抽象，工作台服务是唯一 CDP 控制入口；MCP 的 `WorkbenchAdapter` 通过持久 RPC 调这个入口，不再构造第二个 Playwright adapter。浏览器 `WsKernel` 与 Node 代理共用 `RpcClient`，请求具有期限、断线清理和 not-sent/unknown 结果区分，绝不自动重发。会话状态与带 runId 的进度负责刷新恢复/跨客户端同步，Script 格式不变。
 
-工作台自动采集的步骤配图与失败现场经服务端本地的 `captureClickScene` 或 `captureRunScene` 获取。这两个入口采用运行配图的像素读取时限。公开截图和脚本的截图断言使用 `screenshot`，即使正在回放，也保留显式截图的时限。
+工作台对未执行的稿件按步骤编号排队补图，拍摄时重读当前步骤。运行和导出都由工作台读取当前有效图片，按步骤编号组装同一份脚本。步骤结构按引用保留，截图序列化开销与有效图片总字节数成正比。当前桥接服务使用 ws 默认的单条入站消息上限 100 MiB，包含脚本、Base64 图片和调用参数。超过这一边界的大稿尚未验证。显式目标或唯一页面来自连接会话，观察游标只供普通实时观察使用。断言的区域归属由 `types/step.ts` 统一，执行器和工作台复用。纯定时的计划项可被旧客户端发送，服务端跳过采图。
 
-F0 / §5.5 已确认的兼容扩展：`CdpAdapter.select(locator, option, { by?: 'value' | 'label' })` 的第三参数可选，旧两参数调用仍按实际 value；执行器仅在没有 params.value 时使用 optionText 精确标签。page/webview 共用 `native-select.ts`，一次定位、唯一选项检查、设置 selectedIndex、一次 input/change，重复 value 不会让 label 选择错项。录制原生 select 存实际 value；空值与空白 fill 原样保留。`dom-query.ts` 的 CSS 多匹配先用已有语义字段消歧，仍有多个则拒绝，避免跨开放 ShadowRoot 同 id 误操作；唯一 CSS 维持旧优先级。遍历工作与 DOM/候选规模相关，CSS 查询成本由浏览器选择器实现决定；当前未据此声称完整可访问名称或任意选择器性能保证。
+工作台自动采集的步骤配图与失败现场经服务端本地的 `captureClickScene` 或 `captureRunScene` 获取。这两个入口采用运行配图的像素读取时限。公开截图和脚本的截图断言使用 `screenshot`，即使正在回放，也保留显式截图的时限。元素裁剪只允许单一匹配。普通定位在 Page 和 Frame 取 Playwright Locator 交集，原生内嵌页在渲染进程取 CSS、XPath 和语义候选的交集。两条路径都先处理录制按钮、精确文字和长标题，再裁剪对应对象。
+
+F0 / §5.5 已确认的兼容扩展：`CdpAdapter.select(locator, option, { by?: 'value' | 'label' })` 的第三参数可选，旧两参数调用仍按实际 value；执行器仅在没有 params.value 时使用 optionText 精确标签。page/webview 共用 `native-select.ts`，唯一控件检查、唯一选项检查、设置 selectedIndex、一次 input/change，重复 value 不会让 label 选择错项。录制原生 select 存实际 value；空值与空白 fill 原样保留。`dom-query.ts` 的 CSS 多匹配先用已有语义字段消歧，仍有多个则拒绝，避免跨开放 ShadowRoot 同 id 误操作；唯一 CSS 维持旧优先级。遍历工作与 DOM/候选规模相关，CSS 查询成本由浏览器选择器实现决定；当前未据此声称完整可访问名称或任意选择器性能保证。
 
 `RunResult` 增加可选 error:string，CLI、KernelSession、MCP 和 UI 传递同一动作失败原因。`formatExecutionError` 最多读取 5 层 cause、检测循环并将输出限制为 8000 字符；不输出堆栈，不重新执行失败动作。暂存字符串的内存仍受输入错误消息长度影响，输出长度限制不等于无界输入的峰值内存已验收。UI 刷新后从服务端终态恢复原因，connect/listTargets 完成不能清除已恢复的失败提示。
 

@@ -6,10 +6,20 @@
 
 | 场景 | 可复现入口 | 仍需核实 |
 |---|---|---|
-| S1 功能分析、成稿、维护 | [操作指南](../../.agents/skills/electron-cdp-test/SKILL.md)、[版本化样品室](../../test/fixtures/versioned-sample-room/README.md)、[维护稿](../../examples/workbuddy.script.json) | 同一能力的直接界面操作和委托内置助手分别取证。复核跨会话目标与中途新建、替换的内嵌页面。附件选择尚无标准步骤。 |
+| S1 功能分析、成稿、维护 | [操作指南](../../.agents/skills/electron-cdp-test/SKILL.md)、[版本化样品室](../../test/fixtures/versioned-sample-room/README.md)、[维护稿](../../examples/workbuddy.script.json) | 同一能力的直接界面操作和委托内置助手分别取证。复核跨会话目标与中途新建、替换的内嵌页面。[文件选择](../../test/select-file-live.test.ts)已覆盖原生文件输入控件。仅系统选择窗口、目录和手工录制仍未覆盖，具体软件的上传结果需单独确认。 |
 | S2 稳定功能回归 | [执行记录](../../test/mcp-execution-progress-receipt.test.ts)、[执行契约](../../test/replay-contract.test.ts) | 进度表只记录每步最后状态。重复写入要核对软件回执和实际次数，丢失响应时先观察结果。 |
 | S3 展示和编辑 | [应用入口交互](../../test/ui-core-e2e.test.ts)、[步骤摘要](../../test/workbench-step-summaries.test.ts) | 选中步骤核对真实截图、对象位置、失败现场。手动修改、插入和调整后重跑与导出，用户体验待验收。 |
 | S4 人工录制 | [录制回放](../../test/independent-record-replay.test.ts)、[实际客户端准备](../../test/fixtures/workbuddy-expected.md) | 核对录制的对象、动作、业务效果以及停止、导出和重放的一致性。 |
+
+## 当前版本的复核入口
+
+| 场景 | 已核对的结果 | 仍待确认 |
+|---|---|---|
+| S1 文件交接 | [受控 Chrome 和 Electron](../../test/select-file-live.test.ts) 使用独立样例，核对文件顺序、内容、移除、无效文件时零提交及提交后的失败。 | 目标应用的附件业务结果还需在应用内确认。对话生成文件、直接上传和分享分别记录。 |
+| S2 选择与循环 | [同名下拉框](../../test/independent-select-identity.test.ts)检查选中值与事件次数。[队列](../../test/conditional-loop-mcp.test.ts)逐轮判断，核对已处理数量和空队列重跑。 | 末次步骤状态不等同于每轮完整历史。 |
+| S2 元素断言 | [Chrome 页面与 Frame](../../test/independent-element-image-scope.test.ts) 和 [Electron 内嵌页](../../test/scoped-exact-click.electron.test.ts) 对比裁剪像素、拒绝冲突线索。 | 同名隐藏副本仍可能导致普通步骤的整页配图缺框，需与元素裁剪区分。 |
+| S3 工作台 | [真实工作台入口和本地 WebSocket](../../test/independent-step-evidence-scope.test.ts) 核对编辑、删除、首步失败和再次导出。[特殊步骤名](../../test/independent-shot-map-keys.test.ts)核对新客户端回读。 | 未验证超大图片稿或可选版本插件。使用感受待用户验收。 |
+| S4 人工录制 | [录制时序](../../test/recording-history-contract.test.ts)核对重复事件与停录历史。 | 手工录制文件选择后续补齐。 |
 
 ## 原始审计和追加问题
 
