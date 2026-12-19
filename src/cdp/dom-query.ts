@@ -229,6 +229,9 @@ const VISIBILITY_SOURCE = String.raw`
 const READ_HELPERS = String.raw`
   ${EDIT_CONTEXT_VISUAL_OWNER_SOURCE}
   ${ELEMENT_NAME_SOURCE}
+  // Native matching includes inherited fieldset state and the first legend exception.
+  const enabledOf = (el) => !Element.prototype.matches.call(el, ':disabled')
+    && el.getAttribute('aria-disabled')?.toLowerCase() !== 'true';
   ${VISIBILITY_SOURCE}
 `;
 
@@ -494,7 +497,7 @@ export function readElementSource(locator: Locator): string {
     return {
       role: roleOf(el), name: nameOf(el), text: textOf(el), tag: el.tagName.toLowerCase(),
       testId: el.getAttribute('data-testid') || undefined,
-      enabled: !el.disabled && el.getAttribute('aria-disabled') !== 'true', visible: visual.visible,
+      enabled: enabledOf(el), visible: visual.visible,
       rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height }
     };
   `, { scopedExactText: true, preferVisibleSemantic: true });
@@ -552,7 +555,7 @@ export const SNAPSHOT_COLLECT = `(() => {
         role: roleOf(el), name: nameOf(el, labelsByControl) || undefined,
         text: textPreview((el.innerText || el.textContent || '').trim()),
         tag: el.tagName.toLowerCase(), testId: el.getAttribute('data-testid') || undefined,
-        enabled: !el.disabled, visible: !!owner || snapshotVisible(el, rect),
+        enabled: enabledOf(el), visible: !!owner || snapshotVisible(el, rect),
         rect: { x: box.left, y: box.top, width: box.width, height: box.height },
       });
     }
