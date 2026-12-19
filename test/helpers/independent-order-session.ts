@@ -31,9 +31,9 @@ export function outlinedOrders(base64: string): string[] {
 }
 
 /** Each live suite owns a fresh profile, MCP client and workbench on ephemeral local ports. */
-export function useOrderSession() {
+export function useOrderSession(electron?: { executablePath: string; fixture: string }) {
   const client = new Client({ name: 'order-session', version: '1' });
-  const executablePath = process.env.INDEPENDENT_ORDER_ELECTRON;
+  const executablePath = electron?.executablePath ?? process.env.INDEPENDENT_ORDER_ELECTRON;
   let profile: string;
   let identity: BigIntStats;
   let browser: BrowserContext | ElectronApplication;
@@ -53,7 +53,7 @@ export function useOrderSession() {
     profile = await mkdtemp(join(tmpdir(), 'order-session-'));
     identity = await lstat(profile, { bigint: true });
     if (executablePath) {
-      const fixture = fileURLToPath(new URL('./independent-order-main.cjs', import.meta.url));
+      const fixture = electron?.fixture ?? fileURLToPath(new URL('./independent-order-main.cjs', import.meta.url));
       browser = await _electron.launch({ executablePath, args: [
         fixture, '--user-data-dir=' + profile, '--force-device-scale-factor=1',
       ] });
@@ -118,5 +118,5 @@ export function useOrderSession() {
     }
   }, 30_000);
 
-  return { call, get page() { return page; }, get workbenchUrl() { return workbenchUrl; } };
+  return { call, client, get page() { return page; }, get workbenchUrl() { return workbenchUrl; } };
 }

@@ -1,4 +1,5 @@
 import type { CdpAdapter, ConnectOptions, TargetInfo, ScreenshotOptions, SelectOptions, CdpConnectionState, VisualCapable, VisualRect } from '../cdp/adapter';
+import type { TextRequest, TextObservation } from '../cdp/text-observation';
 import type { Script, Locator } from '../types/step';
 import type { InteractionEvent } from '../recorder/recorder';
 import { RpcTransportError, type RpcClient } from '../transport/rpc-client';
@@ -68,6 +69,18 @@ export class WorkbenchAdapter implements CdpAdapter, VisualCapable {
     catch (error) {
       if (error instanceof Error && error.message === '未知方法: snapshotTarget') {
         throw new Error('当前工作台未支持指定界面的快照，请用更新后的版本重新启动工作台');
+      }
+      throw error;
+    }
+  }
+  async readText(request: TextRequest): Promise<TextObservation> {
+    try { return await this.call('readText', request); }
+    catch (error) {
+      if (error instanceof RpcTransportError) {
+        throw new Error(`正文读取中断（${error.code}），请检查工作台连接`, { cause: error });
+      }
+      if (error instanceof Error && error.message === '未知方法: readText') {
+        throw new Error('当前工作台未支持读取正文，请用更新后的版本重新启动工作台');
       }
       throw error;
     }

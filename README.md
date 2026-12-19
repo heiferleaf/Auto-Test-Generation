@@ -14,7 +14,7 @@
 - **真机驱动**：通过 CDP 连上带调试端口的桌面软件（CodeBuddy / WorkBuddy / VS Code 等），操作真实界面，不是模拟。
 - **双模式互通**：用户手动录制 ⇄ Agent 生成脚本，产物同构，可互相改写。
 - **统一脚本模型**支持顺序、选择、循环、等待和断言。导入时校验结构，执行前再检查完整稿件，包括未选择的分支。
-- **MCP 工具集**：21 个 stdio MCP Tool，Agent 直接用自然语言指挥平台录、探、写、跑。
+- **MCP 工具集**：22 个 stdio MCP Tool，Agent 直接用自然语言指挥平台录、探、写、跑。
 - **可视化工作台**展示脚本结构、步骤状态、可用的对象高亮和失败现场。配图缺失时保留提示。
 - **Agent 自证可用 SOP**：生成的脚本必须真实回放跑通才算交付，而非「写完即交付」。
 
@@ -49,7 +49,7 @@ node scripts/launch-target.mjs --name codebuddy --port 9222
 ```
 ┌─ Skill + MCP ────────── 对外能力层（Agent 只用这一层）
 │    .agents/skills/electron-cdp-test/      给 Agent 的行为准则
-│    src/mcp/                              21 个 stdio MCP Tool
+│    src/mcp/                              22 个 stdio MCP Tool
 ├─ 内核（Kernel）──────── 领域层
 │    src/cdp/       CDP 连接、多层 target 枚举、元素定位
 │    src/executor/  步骤执行、断言
@@ -73,7 +73,7 @@ node scripts/launch-target.mjs --name codebuddy --port 9222
 
 ---
 
-## 🧰 MCP 工具（21 个）
+## 🧰 MCP 工具（22 个）
 
 | 组 | 工具 | 用途 |
 |---|---|---|
@@ -85,6 +85,7 @@ node scripts/launch-target.mjs --name codebuddy --port 9222
 | | `app.disconnect` | 断开 |
 | | `app.list_targets` | 列出本次能绑定的页面和内嵌界面。写脚本前先调，核对清单和软件可见区域，未列出的界面要记录缺口。 |
 | **探查** | `page.snapshot` | 某层的可交互节点快照 |
+| | `page.read_text` | 读取指定界面或唯一结果区的渲染正文，核对列表、弹窗、未知回执。排除编辑草稿，超过 4000 个码点标明截断。 |
 | | `page.click` / `page.fill` | 单步探针（确认 locator 用） |
 | | `page.wait` / `page.waitUntil` | 等待；`waitUntil` 支持 `textContains` 等断言 |
 | | `page.screenshot` | 用 `targetId` 指定界面，用 `highlight` 传定位对象，例如 `{"highlight":{"role":"button","name":"保存"}}` |

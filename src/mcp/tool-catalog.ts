@@ -1,6 +1,7 @@
 // MCP Tool 注册表：名称与 design.md §6 / architecture §3-C 对齐。
 // 描述写行为（模型怎么调），不写需求编号。
 
+import { TEXT_CLUES, TEXT_LIMIT } from '../cdp/text-observation';
 import { STEP_TYPE_LIST } from '../script/io';
 
 export type JsonSchema = {
@@ -104,6 +105,26 @@ export const TOOL_DEFS: ToolDef[] = [
     inputSchema: obj({
       targetId: { type: ['string', 'null'], description: 'list_targets 的 id；省略/null=当前页' },
     }),
+  },
+  {
+    name: 'page.read_text',
+    description:
+      `只读指定界面或唯一可见结果区的正文，查找快照未列出的说明、记录和提交回执。返回 {text,truncated}，最多 ${TEXT_LIMIT} 个 Unicode 码点，截断时用 locator 缩小范围。排除隐藏内容和编辑草稿。对比操作前后的本次记录，结果不明时不要重发。`,
+    inputSchema: {
+      type: 'object', required: ['targetId'], additionalProperties: false,
+      properties: {
+        targetId: { type: 'string', pattern: '\\S', description: 'app.list_targets 返回的当前界面 id' },
+        locator: {
+          type: 'object', additionalProperties: false,
+          description: '省略时读取该界面正文。多个条件须共同指向一个可见区域。',
+          properties: {
+            ...Object.fromEntries(TEXT_CLUES.map(key => [key, { type: 'string', pattern: '\\S' }])),
+            textExact: { type: 'boolean', description: '对 name 和 text 使用完整匹配' },
+          },
+          anyOf: TEXT_CLUES.map(key => ({ required: [key] })),
+        },
+      },
+    },
   },
   {
     name: 'page.click',

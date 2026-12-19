@@ -40,7 +40,8 @@ import { WebviewCdpTarget, type CdpTarget } from './webview-session';
 import { hasLongExactCaption } from './long-caption';
 import { assertEmbeddedAccess } from './embedded-frames';
 import { RecordingFrames } from './recording-frames';
-import { elementOperationSource, hasExactClickSubject, hasRecordedButtonPosition, READ_PAGE_TEXT_SOURCE, readElementSource } from './dom-query';
+import { elementOperationSource, hasExactClickSubject, hasRecordedButtonPosition, READ_PAGE_TEXT_SOURCE, readElementSource, textObservationSource } from './dom-query';
+import type { TextRequest, TextObservation } from './text-observation';
 import { nativeClickPointReader, nativeClickSubjectSource } from './native-click';
 import { captureFrameViewport } from './frame-screenshot';
 import { nativeSelectSource } from './native-select';
@@ -177,6 +178,8 @@ export interface CdpAdapter {
   snapshot(): Promise<SerializedNode[]>;
   /** Remote adapters select and capture on the process that owns the renderer. */
   snapshotTarget?(id: string): Promise<SerializedNode[]>;
+  /** Read a single explicit renderer without changing the cursor used by other clients. */
+  readText?(request: TextRequest): Promise<TextObservation>;
   query(loc: Locator): Promise<unknown>;
   /**
    * 整页可读文本（含非交互元素，如无 role 的 div/p/span 里的状态提示）。
@@ -665,6 +668,13 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
 
   async snapshot(): Promise<SerializedNode[]> {
     return this.currentTarget().snapshot();
+  }
+
+  async readText({ targetId, locator }: TextRequest): Promise<TextObservation> {
+    const { target } = this.operationEntry(targetId);
+    const result = await target.evaluate<TextObservation | { readError: string }>(textObservationSource(locator));
+    if (result && 'readError' in result) throw new CdpError('CDP_READ_TEXT', result.readError);
+    return result;
   }
 
   /** 整页/子树可读文本。转发给当前 CdpTarget，取不到返回 null（不抛）。 */

@@ -1,13 +1,38 @@
 // This read-only source runs inside the selected renderer, including attached webviews.
 export const RENDERED_TEXT_SOURCE = String.raw`
-  function renderedTextOf(scope) {
+  // A text locator may compare nested candidates. Reuse projection and ancestor
+  // checks only for this synchronous lookup, without retaining strings or DOM nodes across reads.
+  function observationReader() {
+    const pass = { included: new Set(), inspected: new Map(), projected: new Map(), styles: new Map() };
+    return el => renderedTextOf(el, true, pass);
+  }
+  function nativeObservationText(el) {
+    const get = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'innerText')?.get;
+    return get && el instanceof HTMLElement ? get.call(el) : el.textContent || '';
+  }
+  function renderedTextOf(scope, omitEditors = false, pass) {
+    const styleOf = el => {
+      if (!pass) return getComputedStyle(el);
+      if (!pass.styles.has(el)) pass.styles.set(el, getComputedStyle(el));
+      return pass.styles.get(el);
+    };
+    // Read native editor state without invoking a custom element's editContext getter.
+    const editContext = omitEditors && Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'editContext')?.get;
+    const editable = omitEditors && Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'isContentEditable')?.get;
+    const excludedFromObservation = el => el.hasAttribute('hidden') || el.getAttribute('aria-hidden')?.toLowerCase() === 'true' ||
+      el.hasAttribute('inert') || ['input', 'textarea', 'select', 'option'].includes(el.localName) ||
+      (el instanceof HTMLElement && (editable?.call(el) || editContext?.call(el)));
     const excludesText = (el, style) => el.localName === 'style' || el.localName === 'script' ||
-      style.display === 'none' || style.opacity === '0' || style.contentVisibility === 'hidden';
+      style.display === 'none' || style.opacity === '0' || style.contentVisibility === 'hidden' ||
+      (omitEditors && excludedFromObservation(el));
 
     // A locator can resolve an element outside the rendered tree. Check the chain through
     // its actual slot and host before asking innerText, which returns raw text on hidden nodes.
+    const chain = pass && [];
     for (let el = scope; el;) {
-      if (excludesText(el, getComputedStyle(el))) return '';
+      if (pass?.included.has(el)) break;
+      chain?.push(el);
+      if (excludesText(el, styleOf(el))) return '';
       if (el.assignedSlot) {
         el = el.assignedSlot;
       } else {
@@ -17,11 +42,21 @@ export const RENDERED_TEXT_SOURCE = String.raw`
       }
     }
 
+    if (pass) for (const node of chain) pass.included.add(node);
+
     // Keep native innerText for ordinary subtrees, preserving browser whitespace, line breaks
     // and text transforms. Only ancestors of an exception need their text assembled in order.
-    const projected = new Map();
+    const projected = pass?.projected || new Map();
     function inspect(el) {
-      const style = getComputedStyle(el);
+      if (!pass) return inspectChildren(el);
+      const known = pass.inspected.get(el);
+      if (known !== undefined) return known;
+      const changed = inspectChildren(el);
+      pass.inspected.set(el, changed);
+      return changed;
+    }
+    function inspectChildren(el) {
+      const style = styleOf(el);
       if (excludesText(el, style)) {
         projected.set(el, null);
         return style.display !== 'none'; // native innerText already drops display:none descendants
@@ -80,8 +115,9 @@ export const RENDERED_TEXT_SOURCE = String.raw`
     function collect(el, table, row) {
       let children = projected.get(el);
       if (children === null) return;
-      const style = getComputedStyle(el);
-      if (style.display !== 'contents' && el.checkVisibility && !el.checkVisibility()) return;
+      const style = styleOf(el);
+      const check = omitEditors ? Element.prototype.checkVisibility : el.checkVisibility;
+      if (style.display !== 'contents' && check && !check.call(el)) return;
       if (el.localName === 'br') { if (style.visibility === 'visible') write('\n'); return; }
       // Separate real row/column positions, including empty cells. Row state follows projected
       // children through slots; a nested table starts its own counters.
@@ -102,7 +138,7 @@ export const RENDERED_TEXT_SOURCE = String.raw`
         ['block', 'list-item', 'flex', 'grid', 'table', 'flow-root'].includes(style.display) ? 1 : 0;
       pendingBreak = Math.max(pendingBreak, breaks);
       if (children === undefined) {
-        write(el.innerText);
+        write(omitEditors ? nativeObservationText(el) : el.innerText);
       } else {
         for (const child of children) {
           if (child.nodeType === Node.ELEMENT_NODE) collect(child, table, row);

@@ -404,6 +404,7 @@ MCP 可为一次整稿执行请求 `includeProgress`。工作台桥把选项交�
 
 - `app.connect` / `app.disconnect` / `app.list_targets`
 - `page.snapshot`（可选 `targetId`，默认当前目标）
+- `page.read_text` 将必填 `targetId` 和可选 `locator` 合成一次 `readText` 请求。工作台直接绑定本次读取的渲染目标，不改共享选择。复用定位与渲染文本提取，仅在观察时排除编辑子树，在渲染端按码点限长。旧工作台缺少能力时明确报错。定位失败按值返回错误说明，防止内嵌页保留异常对象。一次同步查询内复用祖先检查和子树投影。普通正文按节点和输出长度遍历，多个包含关系的候选仍需分别拼接文字，开销与候选子树大小和文本长度之和相关。输出上限仅约束跨进程传输。
 - `page.screenshot`
 - `script.import` / `script.export` / `script.open`
 - `actions.execute_steps`（内核 `runCli`）

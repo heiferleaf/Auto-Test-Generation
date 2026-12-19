@@ -2,6 +2,7 @@ import { MODAL_SCOPE_SOURCE } from './modal-scope';
 import { hasLongExactCaption, LONG_CAPTION_SUBJECT_SOURCE } from './long-caption';
 import type { Locator } from '../types/step';
 import { EDIT_CONTEXT_VISUAL_OWNER_SOURCE } from './edit-context-visual-owner';
+import { TEXT_LIMIT } from './text-observation';
 import { RENDERED_TEXT_SOURCE } from './rendered-text';
 import { CLICK_HANDLER_SOURCE, CLICK_SUBJECT_SOURCE, DISCLOSURE_SUMMARY_SOURCE } from './click-handler';
 
@@ -113,8 +114,7 @@ export function cssCandidatesSource(collectRoots: boolean): string {
 }
 
 // Recording and observation run in separate renderer calls and must agree on a button's own name.
-export const ELEMENT_NAME_SOURCE = String.raw`
-  const textOf = (el) => typeof el.innerText === 'string' ? el.innerText : (el.textContent || '');
+const NAME_HELPERS = String.raw`
   const hasInputButtonCaption = el => el.localName === 'input' && /^(button|submit|reset)$/.test(el.type);
   const roleOf = (el) => {
     const explicit = el.getAttribute('role');
@@ -196,23 +196,38 @@ export const ELEMENT_NAME_SOURCE = String.raw`
   };
 `;
 
+export const ELEMENT_NAME_SOURCE = String.raw`
+  const textOf = (el) => typeof el.innerText === 'string' ? el.innerText : (el.textContent || '');
+  ${NAME_HELPERS}
+`;
+
 // Only a synchronous scan may share ancestor styles. A later focus, hover or scroll needs fresh state.
 const VISIBILITY_SOURCE = String.raw`
-  const visibleWithStyles = (el, cache) => {
+  const visibleWithStyles = (el, cache, requireRenderedContent = false) => {
     const box = el.getBoundingClientRect();
     if (box.width <= 0 || box.height <= 0) return false;
+    // Visibility may be restored below a hidden parent. Only cache ancestor-invariant
+    // restrictions. Native visibility also accounts for folded details and their slots.
+    if (requireRenderedContent) {
+      const visibility = getComputedStyle(el).visibility;
+      if (visibility === 'hidden' || visibility === 'collapse' || Element.prototype.checkVisibility?.call(el) === false) return false;
+    }
     const visited = cache && [];
     let visible = true;
     for (let node = el; node; node = node.assignedSlot || node.parentElement || node.getRootNode().host) {
       const known = cache?.get(node);
       if (known !== undefined) { visible = known; break; }
       visited?.push(node);
-      if (node.hidden || node.hasAttribute('inert') || node.getAttribute('aria-hidden') === 'true') {
+      const hidden = requireRenderedContent ? node.hasAttribute('hidden') : node.hidden;
+      const ariaHidden = node.getAttribute('aria-hidden');
+      if (hidden || node.hasAttribute('inert') || (requireRenderedContent ? ariaHidden?.toLowerCase() : ariaHidden) === 'true') {
         visible = false;
         break;
       }
       const style = getComputedStyle(node);
-      if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse' || style.opacity === '0') {
+      if (style.display === 'none' || style.opacity === '0' || (requireRenderedContent
+          ? style.contentVisibility === 'hidden'
+          : style.visibility === 'hidden' || style.visibility === 'collapse')) {
         visible = false;
         break;
       }
@@ -221,9 +236,9 @@ const VISIBILITY_SOURCE = String.raw`
     return visible;
   };
   const visibleOf = el => visibleWithStyles(el);
-  const visibilityForPass = () => {
+  const visibilityForPass = (requireRenderedContent = false) => {
     const cache = new Map();
-    return el => visibleWithStyles(el, cache);
+    return el => visibleWithStyles(el, cache, requireRenderedContent);
   };
 `;
 
@@ -348,10 +363,11 @@ export function imageElementSource(locator: Locator, operation: string): string 
   });
 }
 
-function identityMatcherSource(exact: boolean): string {
+function identityMatcherSource(exact: boolean, observation = false): string {
   return `
     let useFormName = false;
     const matchText = (actual, wanted) => loc.textExact ? actual === wanted : actual.includes(wanted);
+    ${observation ? 'const visibleRegion = visibilityForPass(true), readRegion = observationReader();' : ''}
     const matchesIdentity = node => {
       if (loc.testId !== undefined && node.getAttribute('data-testid') !== loc.testId) return false;
       if (loc.role !== undefined && roleOf(node) !== loc.role) return false;
@@ -360,7 +376,8 @@ function identityMatcherSource(exact: boolean): string {
         if (useFormName && name) return false;
         if (!matchText(useFormName ? node.getAttribute('name') || '' : name, loc.name)) return false;
       }
-      if (loc.text !== undefined && !matchText(${exact ? 'renderedTextOf' : 'textOf'}(node), loc.text)) return false;
+      ${observation ? 'if (!visibleRegion(node)) return false;' : ''}
+      if (loc.text !== undefined && !matchText(${observation ? 'readRegion(node)' : exact ? 'renderedTextOf(node)' : 'textOf(node)'}, loc.text)) return false;
       return true;
     };
   `;
@@ -447,6 +464,8 @@ export function componentClickSource(locator: Locator): string {
 export function elementOperationSource(locator: Locator, operation: string, options?: {
   /** Enforce every semantic constraint even on a single structural match, without recorded-button fallback. */
   strictIdentity?: boolean;
+  /** Match the same visible, non-draft text that a scoped read can return. */
+  observeText?: boolean;
   /** Filter semantic actions to the current modal. Explicitly blocked destinations may never be redirected. */
   modalScope?: boolean;
   /** For element crops, combine XPath with the other clues before checking uniqueness. */
@@ -462,13 +481,13 @@ export function elementOperationSource(locator: Locator, operation: string, opti
     const requireUnique = ${options?.requireUnique === true};
     ${collectRootsSource()}
     ${DISCLOSURE_SUMMARY_SOURCE}
-    ${READ_HELPERS}
+    ${options?.observeText ? `const textOf = nativeObservationText; ${NAME_HELPERS} ${VISIBILITY_SOURCE}` : READ_HELPERS}
     ${exact || options?.readRenderedText ? RENDERED_TEXT_SOURCE : ''}
     if (!['role','name','text','testId','css','xpath'].some(key => loc[key] !== undefined && loc[key] !== '')) {
       throw new Error('LOCATOR_EMPTY: 需要元素定位');
     }
     let el = null;
-    ${identityMatcherSource(!!exact)}
+    ${identityMatcherSource(!!exact, options?.observeText)}
     const cssCandidates = ${cssCandidatesSource(false)};
     const matchingCssCandidates = ${!options?.strictIdentity && hasRecordedButtonPosition(locator) ? recordedButtonCandidatesSource(locator, options?.visibleButton === true) : `() => {
       const candidates = cssCandidates(loc.css);
@@ -493,7 +512,13 @@ export function elementOperationSource(locator: Locator, operation: string, opti
     if (loc.xpath) {
       const xpath = loc.xpath.startsWith('xpath=') ? loc.xpath.slice(6) : loc.xpath;
       if (requireUnique) {
-        const matches = document.evaluate(xpath, document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
+        let matches;
+        try { matches = document.evaluate(xpath, document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null); }
+        catch (error) {
+          // Some renderers return a DOMException with only "Error" for a malformed expression.
+          if (${!!options?.observeText}) throw new Error('读取正文时 XPath 定位表达式无效');
+          throw error;
+        }
         let nodes = Array.from({ length: matches.snapshotLength }, (_, i) => matches.snapshotItem(i));
         ${options?.intersectXPath ? `
           const scoped = loc.css ? new Set(cssCandidates(loc.css)) : null;
@@ -521,7 +546,8 @@ export function elementOperationSource(locator: Locator, operation: string, opti
             if (!hidden) hidden = candidate;
             continue;
           }
-          if (!modal.allows(candidate)) {
+          // A modal limits interaction. Reading printed results still requires unique identity across the page.
+          if (${options?.observeText ? 'false' : '!modal.allows(candidate)'}) {
             if (!background) background = candidate;
             continue;
           }
@@ -561,6 +587,44 @@ export function elementOperationSource(locator: Locator, operation: string, opti
       return { rect: owner.getBoundingClientRect(), visible: true };
     };
     ${operation}
+  })()`;
+}
+
+/** Resolve and read in one renderer turn. Bound the response here so large pages do
+ * not travel over CDP, WebSocket or stdio, and never split a surrogate pair. */
+export function textObservationSource(locator?: Locator): string {
+  const observe = `
+    if (!el) throw new Error('读取正文时未找到符合定位的可见区域');
+    const text = ${locator ? 'readRegion(el)' : 'renderedTextOf(el, true)'};
+    let count = 0, end = 0;
+    for (const point of text) {
+      if (count++ === ${TEXT_LIMIT}) return { text: text.slice(0, end), truncated: true };
+      end += point.length;
+    }
+    return { text, truncated: false };
+  `;
+  const read = locator ? elementOperationSource(locator, observe, {
+    requireUnique: true, strictIdentity: true, intersectXPath: true, readRenderedText: true, observeText: true,
+  }) : `(() => {
+    ${RENDERED_TEXT_SOURCE}
+    const el = document.body || document.documentElement;
+    ${observe}
+  })()`;
+  // Even returnByValue leaves remote exception handles on failed webview evaluations.
+  // Keep expected lookup errors inside this turn and send just their explanation.
+  return `(() => {
+    try {
+      // An iframe can still have laid-out text while its containing element is hidden.
+      for (let view = window; view.frameElement; view = view.parent) {
+        const frame = view.frameElement;
+        const check = view.parent.Element.prototype.checkVisibility;
+        if (check && !check.call(frame, { checkOpacity: true, checkVisibilityCSS: true })) {
+          throw new Error('读取正文的子页面当前不可见');
+        }
+      }
+      return ${read};
+    }
+    catch (error) { return { readError: String(error?.message || error || '正文读取失败') }; }
   })()`;
 }
 

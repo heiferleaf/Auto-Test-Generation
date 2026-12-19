@@ -4,6 +4,14 @@
 > 项目约定见 [项目约定](../../AGENTS.md)。日常使用 `npm test` 启动默认回归，真机用例按环境开关启用，
 > 真机测试靠 `CODEBUDDY_LIVE=1` / `WORKBUDDY_LIVE=1` 环境变量开启，命令仍是 `npm test -- <文件>`。
 
+## 读取未知回执
+
+- 默认运行 `test/read-text-contract.test.ts`，验证工具声明、两个 stdio 客户端共享工作台、并发读取、错误对象及读取失败。这里模拟页面布局，不能验证渲染效果。
+- `test/read-text-interruption.test.ts` 用独立工作台断开连接并注入无效响应，检查读取失败、无自动重发与重新读取。`test/read-text-resources.test.ts` 模拟内嵌页求值，检查连续定位失败后无异常句柄积累。
+- 设置 `READ_TEXT_LIVE=1` 和 `INDEPENDENT_CHROME_EXE` 后运行 `test/read-text-live.browser.test.ts`。主界面与同源子页各自提交一次，用独立观察到的随机回执、事件和另一界面不变证明读到了本次结果。另测编辑及隐藏内容、组合定位、字符截断、焦点、滚动与对象失效。
+- 复用上述浏览器用例核对 Electron 时，另将 `INDEPENDENT_ORDER_ELECTRON` 指向受控 Electron 可执行文件。用例覆盖宿主透明后恢复、模态窗口前后同名结果、折叠详情和自定义组件属性的读取副作用。
+- 设置 `ATG_RENDERED_TEXT_ELECTRON` 为受控 Electron 可执行路径后运行 `test/read-text-guest.electron.test.ts`。同时检查主界面和客页的默认选择、草稿与事件，避免两个同名结果区读串。真实产品中的上传、分享和其它业务需单独验收。
+
 ## 运行矩阵
 
 ### 整合回归
