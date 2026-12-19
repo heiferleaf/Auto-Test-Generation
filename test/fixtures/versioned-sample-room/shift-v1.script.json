@@ -1,0 +1,172 @@
+{
+  "schema": "electron-auto-test/step/v2",
+  "app": {
+    "name": "云汀样品室",
+    "version": "1.0"
+  },
+  "note": "在值班员的空班次运行整稿。每项写入只派发一次，核对班次记录后再继续。遇到异常先查本班次记录，切勿从提交按钮续跑。隔离测试中刷新可恢复空班次。",
+  "steps": [
+    {
+      "id": "register-incoming",
+      "type": "wait",
+      "source": "agent",
+      "control": {
+        "kind": "sequence",
+        "name": "登记 A-17 来件"
+      },
+      "meta": {
+        "note": "以班次记录中的来件编号核对入账。"
+      },
+      "children": [
+        {
+          "id": "require-app-version",
+          "type": "assert",
+          "source": "agent",
+          "expect": {
+            "kind": "titleIs",
+            "value": "云汀样品室 · 1.0"
+          },
+          "meta": {
+            "note": "打开与本稿版本相符的样品室，再开始当班操作。"
+          }
+        },
+        {
+          "id": "require-empty-shift",
+          "type": "assert",
+          "source": "agent",
+          "expect": {
+            "kind": "visible",
+            "locator": {
+              "text": "本班次暂无记录",
+              "textExact": true
+            }
+          },
+          "meta": {
+            "note": "看到已有班次记录即停止整稿。先核对记录，需完整复测时另开授权的空班次。"
+          }
+        },
+        {
+          "id": "fill-incoming-id",
+          "type": "fill",
+          "source": "agent",
+          "locator": {
+            "role": "textbox",
+            "name": "来件编号"
+          },
+          "params": {
+            "value": "A-17"
+          }
+        },
+        {
+          "id": "submit-incoming",
+          "type": "click",
+          "source": "agent",
+          "locator": {
+            "role": "button",
+            "name": "登记来件"
+          }
+        },
+        {
+          "id": "verify-incoming-once",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "timeoutMs": 3000,
+            "assertion": {
+              "kind": "expr",
+              "value": "document.body.innerText.split(/\\r?\\n/).filter(line => line.trim() === \"已登记来件 A-17\").length === 1"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "finish-inventory",
+      "type": "wait",
+      "source": "agent",
+      "control": {
+        "kind": "sequence",
+        "name": "完成 A 架盘点"
+      },
+      "meta": {
+        "note": "确认本班次尚无该盘点记录，再登记完成。"
+      },
+      "children": [
+        {
+          "id": "require-inventory-pending",
+          "type": "assert",
+          "source": "agent",
+          "expect": {
+            "kind": "expr",
+            "value": "document.body.innerText.split(/\\r?\\n/).filter(line => line.trim() === \"已完成 A 架盘点\").length === 0"
+          }
+        },
+        {
+          "id": "complete-inventory",
+          "type": "click",
+          "source": "agent",
+          "locator": {
+            "role": "button",
+            "name": "完成 A 架盘点"
+          }
+        },
+        {
+          "id": "verify-inventory-once",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "timeoutMs": 3000,
+            "assertion": {
+              "kind": "expr",
+              "value": "document.body.innerText.split(/\\r?\\n/).filter(line => line.trim() === \"已完成 A 架盘点\").length === 1"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "reissue-slip",
+      "type": "wait",
+      "source": "agent",
+      "control": {
+        "kind": "sequence",
+        "name": "补发交接联"
+      },
+      "meta": {
+        "note": "确认本班次尚未补发，再按记录核对补发次数。"
+      },
+      "children": [
+        {
+          "id": "require-slip-pending",
+          "type": "assert",
+          "source": "agent",
+          "expect": {
+            "kind": "expr",
+            "value": "document.body.innerText.split(/\\r?\\n/).filter(line => line.trim() === \"已补发交接联\").length === 0"
+          }
+        },
+        {
+          "id": "issue-slip",
+          "type": "click",
+          "source": "agent",
+          "locator": {
+            "role": "button",
+            "name": "补发交接联"
+          }
+        },
+        {
+          "id": "verify-slip-once",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "timeoutMs": 3000,
+            "assertion": {
+              "kind": "expr",
+              "value": "document.body.innerText.split(/\\r?\\n/).filter(line => line.trim() === \"已补发交接联\").length === 1"
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

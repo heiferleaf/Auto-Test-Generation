@@ -1,8 +1,8 @@
 # 跨版本脚本样例：云汀样品室
 
-这个小型 Electron 应用有两个可独立启动的版本。以值班员身份分析功能，写稿时只观察界面。`shift.script.json` 是完整班次的功能脚本。`temperature-regression.script.json` 是 2.0 版的独立冷藏班次回归。两份稿件各自从空班次开始。
+这个小型 Electron 应用有两个可独立启动的版本。以值班员身份分析功能，写稿时只观察界面。每版各有一份完整班次稿，另有 [2.0 冷藏回归](./temperature-regression.script.json)。三份稿件各自从空班次开始。
 
-当前 `shift.script.json` 对应 2.0。用 `git show c4ccc27:test/fixtures/versioned-sample-room/shift.script.json` 可读取同一文件的 1.0 稿，将其 JSON 传给下述 MCP 工具即可在旧版回放。对两版都从头运行完整稿，错版或已有记录的班次会在首次提交前停止。从中间叶步骤直接执行会跳过它之前的前置检查。
+本目录同时提供 [1.0 完整稿](./shift-v1.script.json) 和 [2.0 完整稿](./shift.script.json)，下载仓库快照也可直接导入。两份脚本都使用同一套 v2 脚本格式，文件名中的版本指目标软件版本。对两版都从头运行完整稿，错版或已有记录的班次会在首次提交前停止。从中间叶步骤直接执行会跳过它之前的前置检查。
 
 ## 启动和执行
 
