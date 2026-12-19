@@ -4,7 +4,6 @@
 
 [![npm test](https://img.shields.io/badge/tests-vitest-blue)](https://github.com/heiferleaf/Auto-Test-Generation)
 [![typecheck](https://img.shields.io/badge/typecheck-tsc-green)](https://github.com/heiferleaf/Auto-Test-Generation)
-[![license](https://img.shields.io/badge/license-see%20LICENSE-gray)](LICENSE)
 
 **唯一产物是 Script JSON** —— 无论用户录制还是 Agent 生成，最终都是同一份 JSON，两种模式可以随时互换、互相改写。
 
@@ -168,10 +167,10 @@ npm test              # 默认回归
 npm run typecheck     # 类型检查
 ```
 
-- 实现任务建议在 git worktree 中隔离开发，合并回 `master` 后再删 worktree。
+- 多人或多代理并行时按文件边界分工。存在写入冲突或需要独立构建时，使用 Git worktree 隔离。
 - **测试先行**。根据真实用户路径复现问题，再修改实现。除默认回归和类型检查，还要核对[门控测试与运行证据](docs/test/test-cases.md)。
 - 运行时常量（`STEP_TYPES` / `CONTROL_KINDS` / `ASSERTION_KINDS`，见 [`src/types/step.ts`](src/types/step.ts)）是唯一真相源，任何地方列合法值都要从它生成，禁止手写数组。
-- 跨 WS / JSON / CDP 边界必须用 `x = x ?? {}` 兜底（`undefined` 经 JSON 会变成 `null`）。
+- 跨 WS、JSON 或 CDP 边界时按契约分别处理缺省参数、显式 `null` 和无效值。JSON 序列化会把数组中的 `undefined` 转成 `null`。
 
 ### 项目布局
 
@@ -182,10 +181,10 @@ src/types/step.ts              STEP_TYPES / CONTROL_KINDS / ASSERTION_KINDS 唯�
 docs/requirements/             需求（含「以后的插件」唯一登记处）
 docs/architecture/             架构详文
 docs/design/                   设计规格（含 visual-mask-ui-spec）
+docs/plan/                     实施顺序与验收方法
+docs/test/                     测试方法、运行开关与预期结果
+docs/audit/                    已验证范围和已知缺口
+test/fixtures/                 可复用的样例、测试数据和图片
 ```
 
----
-
-## 📄 License
-
-详见 [LICENSE](LICENSE)。（如需指定协议，欢迎提 PR 补充。）
+测试结束后清理本轮生成的临时配置、截图和运行日志。保留可复用的脚本、步骤配图、设计图与测试夹具。已验证行为和限制记录在[回归范围](docs/audit/2026-11-21-open-requirements.md)中。
