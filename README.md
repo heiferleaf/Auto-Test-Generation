@@ -84,7 +84,7 @@ node scripts/launch-target.mjs --name codebuddy --port 9222
 | | `workbench.stop` | 停掉本会话起的工作台 |
 | **连接** | `app.connect` | CDP 连上带调试端口的进程；`appPath` 可直接给可执行文件路径 |
 | | `app.disconnect` | 断开 |
-| | `app.list_targets` | 列出所有层，**写脚本前先调** |
+| | `app.list_targets` | 列出本次能绑定的页面和内嵌界面。写脚本前先调，核对清单和软件可见区域，未列出的界面要记录缺口。 |
 | **探查** | `page.snapshot` | 某层的可交互节点快照 |
 | | `page.click` / `page.fill` | 单步探针（确认 locator 用） |
 | | `page.wait` / `page.waitUntil` | 等待；`waitUntil` 支持 `textContains` 等断言 |
@@ -110,6 +110,8 @@ node scripts/launch-target.mjs --name codebuddy --port 9222
 1. 用 `script.import` 校验结构，调用 `script.open` 在工作台查看步骤、分支和配图。可从 [Skill 中的最小示例](.agents/skills/electron-cdp-test/SKILL.md) 开始。合法步骤和条件以[当前模型](src/types/step.ts)为准。
 2. 用 `actions.execute_steps` 执行同稿，核对实际走过的步骤、目标对象及软件内的业务结果。出现失败要先判断动作是否已生效。上传、分享、提交等动作回执不明时，先查软件内记录，避免重复执行。
 3. 将 `script.export` 返回的 `json` 写入文件。按路径重新导入，核对分组、步骤 ID、等待条件和预期结果。更新版本时从原稿推导功能清单，根据新界面调整受影响的序列。
+
+可用[样品室的两个版本](test/fixtures/versioned-sample-room/README.md)练习增量维护。对照两份完整稿，查看如何保留来件登记、调整盘点流程、停用补发并增加冷藏登记。两版都在首笔写入前检查软件版本和空班次。
 
 ### 文件选择
 
