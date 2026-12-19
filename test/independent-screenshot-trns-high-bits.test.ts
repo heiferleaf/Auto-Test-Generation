@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -36,8 +36,6 @@ describe('independent PNG tRNS unused high key bits, actual Node/tsx public entr
     `;
     const executed = await promisify(execFile)(process.execPath, ['--import', loaderUrl, '--input-type=module', '--eval', source, moduleUrl, fixtures, JSON.stringify([item.explicit, item.transparent])], { cwd, timeout: 10_000, encoding: 'utf8' });
     const records = JSON.parse(executed.stdout.trim());
-    mkdirSync(join(ownRoot, 'test/reports'), { recursive: true });
-    writeFileSync(join(ownRoot, `test/reports/independent-a24-trns-high-bits-${item.label}.json`), JSON.stringify({ candidateRoot, records }, null, 2));
     expect(records).toHaveLength(2);
     for (const record of records) {
       expect.soft(record.result).toEqual({ passed: true }); expect.soft(record.error).toBeUndefined();

@@ -1,3 +1,4 @@
+import { temporaryReports } from './temporary-reports';
 import { EventEmitter } from 'node:events';
 import { createRequire } from 'node:module';
 import { mkdirSync, writeFileSync } from 'node:fs';
@@ -12,7 +13,9 @@ import type { KernelSession } from '../../src/session/kernel-session';
 const { JSDOM } = createRequire(import.meta.url)('jsdom') as { JSDOM: new (html: string, options: unknown) => any };
 export const contextTestRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 export const contextSourceRoot = resolve(process.env.SOURCE_ROOT ?? contextTestRoot);
-export const contextReportRoot = join(contextTestRoot, 'test/reports/default-operation-context-tests-20261106', process.env.DEFAULT_CONTEXT_RUN ?? 'observed');
+export const contextReportRoot = process.env.DEFAULT_CONTEXT_RUN
+  ? join(contextTestRoot, 'test/reports/default-operation-context-tests-20261106', process.env.DEFAULT_CONTEXT_RUN)
+  : temporaryReports();
 export const sourceModule = (path: string) => join(contextSourceRoot, path).replaceAll('\\', '/');
 
 export function evidence(name: string, value: unknown): void {

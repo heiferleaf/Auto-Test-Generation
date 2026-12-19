@@ -1,8 +1,7 @@
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { mkdirSync, writeFileSync } from 'node:fs';
 import WebSocket from 'ws';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { attachKernelBridge } from '../src/ui/bridge-server';
 import { RpcClient, type RpcSocket } from '../src/transport/rpc-client';
 import type { KernelAdapter } from '../src/session/kernel-adapter';
@@ -11,8 +10,7 @@ import type { CdpConnectionState } from '../src/cdp/adapter';
 import { acquireActivity } from '../src/session/activity';
 
 const cleanup: Array<() => Promise<void> | void> = [];
-const cases: unknown[] = [];
-afterEach(async () => { for (const close of cleanup.reverse()) await close(); cleanup.length = 0; mkdirSync('test/reports/runtime-boundary', { recursive: true }); writeFileSync('test/reports/runtime-boundary/owner-results.json', JSON.stringify(cases, null, 2), 'utf8'); });
+afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); });
 
 async function harness() {
   let connection: CdpConnectionState = { connected: false }; const listeners = new Set<(state: CdpConnectionState) => void>();
@@ -53,29 +51,33 @@ async function harness() {
 describe('independent real WS owner generation safety', () => {
   it('does not let an old owner close completion mark a new recording idle or stop its history', async () => {
     const h = await harness(); const old = h.client(), fresh = h.client(), observer = h.client();
+    const pushed: unknown[] = [];
+    observer.on('recording', event => { pushed.push(event); });
     await old.call('connect', [{ port: 9244 }]); await old.call('startRecording'); h.loseCdp();
-    const precondition = await observer.call<SessionSnapshot>('session.state'); cases.push({ name: 'record-owner-precondition', state: precondition });
+    const precondition = await observer.call<SessionSnapshot>('session.state');
     expect(precondition).toMatchObject({ connected: false, mode: 'idle', targets: [] });
     old.close(); await new Promise(resolve => setTimeout(resolve, 50));
     await fresh.call('connect', [{ port: 9255 }]); await fresh.call('startRecording'); const generation = h.activeRecord();
-    const pushed: unknown[] = []; observer.on('recording', event => pushed.push(event));
     for (const resolve of h.pendingOldStops) resolve(); await new Promise(resolve => setTimeout(resolve, 50));
     const afterOldClose = await observer.call<SessionSnapshot>('session.state'); h.emitFresh();
-    await new Promise(resolve => setTimeout(resolve, 20));
-    cases.push({ name: 'record-owner-old-close', state: afterOldClose, stops: [...h.stops], activeGeneration: h.activeRecord(), expectedGeneration: generation, pushed });
+    await vi.waitFor(() => expect(pushed).toHaveLength(1));
+    expect(pushed[0]).toMatchObject({ type: 'fill', target: 'target-9255', locator: { testId: 'fresh' }, params: { value: 'fresh-only' } });
     expect(afterOldClose).toMatchObject({ connected: true, connectedPort: 9255, mode: 'recording' });
     expect(h.activeRecord()).toBe(generation); expect(h.stops).not.toContain(generation);
     const history = await fresh.call<any[]>('stopRecording'); expect(history).toHaveLength(1); expect(history[0]).toMatchObject({ target: 'target-9255', params: { value: 'fresh-only' } });
+    // Wait for the observer's own socket to process any pushes queued by stopRecording.
+    await observer.call('session.state');
+    expect(pushed).toHaveLength(1);
   });
 
   it('does not let a retired picking owner close cancel the new client picking mode', async () => {
     const h = await harness(); const old = h.client(), fresh = h.client(), observer = h.client();
     await old.call('connect', [{ port: 9244 }]); await old.call('startPick'); h.loseCdp();
-    const precondition = await observer.call<SessionSnapshot>('session.state'); cases.push({ name: 'pick-owner-precondition', state: precondition });
+    const precondition = await observer.call<SessionSnapshot>('session.state');
     expect(precondition).toMatchObject({ connected: false, mode: 'idle', targets: [] });
     await fresh.call('connect', [{ port: 9255 }]); await fresh.call('startPick'); const generation = h.activePick();
     old.close(); await new Promise(resolve => setTimeout(resolve, 50));
-    const state = await observer.call('session.state'); cases.push({ name: 'pick-owner-old-close', state, cancelPicks: [...h.cancelPicks], activeGeneration: h.activePick(), expectedGeneration: generation });
+    const state = await observer.call('session.state');
     expect(state).toMatchObject({ connected: true, connectedPort: 9255, mode: 'picking' }); expect(h.activePick()).toBe(generation); expect(h.cancelPicks).not.toContain(generation);
     await fresh.call('cancelPick');
   });

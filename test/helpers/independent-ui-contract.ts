@@ -1,6 +1,7 @@
+import { temporaryReports } from './temporary-reports';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
-import { mkdirSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
@@ -14,7 +15,7 @@ import type { TargetInfo } from '../../src/cdp/targets';
 
 export const testRoot = fileURLToPath(new URL('../../', import.meta.url));
 export const candidateRoot = resolve(process.env.INDEPENDENT_UI_ROOT ?? testRoot);
-export const contractReports = join(testRoot, 'test/reports/independent-ui-contract');
+export const contractReports = temporaryReports();
 export const identity = '独立内嵌支付窗口 · 录制范围';
 const targets = [
   { id: 'main', type: 'page', title: '独立主业务窗口 · 受控测试', url: 'app://owned/main' },
@@ -26,7 +27,6 @@ let bundle: Promise<string> | undefined;
 function candidateBundle() {
   return bundle ??= (async () => {
     const compiled = await build({ entryPoints: [join(candidateRoot, 'src/ui/app.ts')], bundle: true, format: 'iife', platform: 'browser', target: 'es2020', write: false });
-    mkdirSync(contractReports, { recursive: true });
     return compiled.outputFiles[0].text;
   })();
 }
