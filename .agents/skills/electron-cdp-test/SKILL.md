@@ -29,12 +29,13 @@ description: >-
 
 ## 写出脚本并执行
 
-1. 使用已有的授权连接。已登记的应用还可用 `launch-target` 启动并取得实际端口；应用名来自项目启动目录 `scripts/targets.json`。其它 Electron 应用使用其已启用、已授权的调试端口。用 `workbench.start` 启动或复用工作台服务，`app.connect` 连接该端口。`app.list_targets` 后对相关界面执行 `page.snapshot`，需要时用 `page.screenshot` 对照可见界面。记录受测软件、版本、测试数据和要恢复的状态。
+1. 使用已有的授权连接。已登记的应用还可用 `launch-target` 启动并取得实际端口；应用名来自项目启动目录 `scripts/targets.json`。其它 Electron 应用使用其已启用、已授权的调试端口。用 `workbench.start` 启动或复用工作台服务。浏览器使用返回的工作台 URL。调用 `app.connect` 时传入受测软件的调试端口。`app.list_targets` 后对相关界面执行 `page.snapshot`，需要时用 `page.screenshot` 对照可见界面。记录受测软件、版本、测试数据和要恢复的状态。
 2. 在单一可确认主界面上，普通 Script 步骤可省略 `target`。进入内嵌页时由 Agent 根据实际观察绑定本步。观察工具的当前页与业务步骤的默认界面语义不同。新会话须重新识别显式绑定，页面消失或有歧义时先查证。用户只需操作软件。
 3. 根据已观察对象选择可复查的定位，优先角色、名称、文本或稳定标识。若可见控件在快照中缺失或名称不能回放，检查其它相关界面、截图及同界面的公开 DOM。核实唯一对象及其可见业务结果后，可将稳定的 CSS 或 XPath 写进步骤，并记录快照缺口。仍无法定位时，保留该功能和阻断原因。应用私有命令、伪造事件和猜测另一个输入框不能充当真实操作。
    快照的 `text` 是简短预览。两个条目的预览相同时，先在项目 MCP 截图或同一界面的其它可读标签中查找实际差异。读到完整标题后，可用已观察的标签范围加精确可见文字定位，再核对打开的是哪条记录。`textContains` 能检验一个已知字符串。虚拟列表每次只挂载部分条目，应沿软件提供的翻页、展开或筛选入口继续观察，记录仍未查看的区段。
 4. 用现有 Script JSON 表达前置、动作、成功条件和恢复方式。新稿用 `schema: "electron-auto-test/step/v2"`，写入 `app.name` 和 `steps`。Agent 编写的每步有稳定的 `id`、`type` 和 `source: "agent"`。业务组使用 `control: {kind: "sequence", name: ...}` 与 `children`，用 `meta.note` 记录意图。真实等待用 `waitUntil` 的 `params.assertion`，元素用 `exists` 或 `visible`，文本用 `textContains`，指定元素内文本须提供 locator。固定延时用 `wait`。按业务前提编写条件分支和有边界的循环。轮询只读取状态。
    如果点击后才加载菜单项、详情或表单，在 `waitUntil` 中等待下一步需要的对象可见，再用相同区域和定位操作该对象。只检查容器已经打开，有时会早于其内容就绪。
+   直接添加附件或导入文件时，先在目标界面确认唯一的 `input[type=file]`，也可定位隐藏的原生输入框。用 `{"id":"attach","type":"selectFile","source":"agent","locator":{"css":"input[type=file]"},"params":{"files":["documents/sample.txt"]}}` 完成交接。脚本只保存相对引用。运行工作台服务或 CLI 时用 `ATG_TEST_FILE_ROOT` 指向专用测试目录，备齐所有分支的样例。多文件按顺序列出，先确认控件支持多选。选择可能立即上传，事先核对授权和目的地。检查软件中附件的名字、内容或导入结果，若另有提交按钮再按流程操作并核对结果。回执不明先查状态，避免重复提交。只有系统对话框、目录选择器或无法确认输入框归属时，记录该路径受阻。
 5. 保存 Script 文件，调用 `script.open` 在工作台载入，然后用 `actions.execute_steps` 执行同一稿。已有文件可先用 `script.import` 校验。新增组时也从前一组的恢复状态接着运行一次，核对两组之间的过渡。检查返回的业务结果、实际走过的步骤及软件终态；一次输入回显或一张截图不足以证明后续任务完成。单步探针只用来澄清不确定的定位或行为。
 6. 创建、提交等操作一次派发。若调用在操作发出后超时或断线，先重连并用 `page.snapshot` 查找原任务的回执或记录。运行尚未结束时，`assert.run` 可能返回 `SESSION_BUSY`，可在结束后再核对。根据可观察的结果和实际次数决定恢复位置，结果未知时不要重新提交。只有前置条件仍成立才从中间运行。交付脚本及与组或步骤 ID 对应的结果，区分已观察、已写稿、已执行和未覆盖，并说明缺少的数据、权限或操作能力。外部采集工具的网络结果由其自身记录；没有发出请求的本地操作仍可有用户可见结果。
 
@@ -63,6 +64,30 @@ description: >-
       "id": "check-ticket-body", "type": "assert", "source": "agent",
       "expect": { "kind": "textContains", "locator": { "testId": "ticket-body" }, "value": "样本 A17 的验收内容" }
     }]
+  }]
+}
+```
+
+下面的只读示例核对同一工单的两种状态。选择组先读取“已归档”标记。标记存在时检查归档记录，缺失时连续两次检查列表内的待处理状态。使用时按实际工作流替换定位和期望，条件读取异常时应停止。本例未设置循环条件，按 `loopCount` 固定执行，失败时中止。等待软件就绪时优先用 `waitUntil`。
+
+```json
+{
+  "schema": "electron-auto-test/step/v2",
+  "app": { "name": "工单示例" },
+  "steps": [{
+    "id": "state", "type": "assert", "source": "agent",
+    "control": { "kind": "if", "name": "核对工单状态",
+      "condition": { "kind": "exists", "locator": { "testId": "archived" } } },
+    "children": [
+      { "id": "receipt", "type": "assert", "source": "agent",
+        "expect": { "kind": "textContains", "locator": { "testId": "archive-log" }, "value": "A17" } },
+      { "id": "pending", "type": "repeat", "source": "agent",
+        "control": { "kind": "while", "name": "复核待处理列表", "loopCount": 2 },
+        "children": [{
+          "id": "check-pending", "type": "assert", "source": "agent",
+          "expect": { "kind": "textContains", "locator": { "testId": "pending-list" }, "value": "A17" }
+        }] }
+    ]
   }]
 }
 ```
