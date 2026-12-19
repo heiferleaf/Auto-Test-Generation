@@ -7,9 +7,10 @@ import type { Locator } from '../types/step';
 import { isNonActionableName, isNonActionableRole } from '../recorder/inject';
 import { acquireClickSubject, CARD_CLICK_POINT_SOURCE, CLICK_HANDLER_SOURCE, DISCLOSURE_OWNER, ELEMENT_CLICK_POINT_SOURCE, hoverOwnedPoint, UnconfirmedClickError, type ClickPoint } from './click-handler';
 import { VISIBLE_ROLE_CLICK_SOURCE, componentClickSource, elementOperationSource, exactClickOperationSource, hasExactClickSubject, hasRecordedButtonPosition } from './dom-query';
+import { discoverEmbeddedFrames } from './embedded-frames';
 import { fillPinnedDraft } from './draft-fill';
 import { topLevelHitPoint } from './frame-hit-point';
-import { PlaywrightPageTarget, PlaywrightFrameTarget, WebviewCdpTarget, type CdpTarget } from './webview-session';
+import { PlaywrightPageTarget, WebviewCdpTarget, type CdpTarget } from './webview-session';
 
 /** CDP 目标类型：page / webview 为 M1 关注对象，保留字符串以兼容其它 CDP 类型。 */
 export type TargetType = 'page' | 'webview' | (string & {});
@@ -47,9 +48,9 @@ export function classifyTargetType(raw: RawCdpTarget): TargetType {
 export type TargetEntry = {
   info: TargetInfo;
   target: CdpTarget;
-  /** 兼容字段：page 类型时为对应 Page，webview 时为 undefined（走 native CDP）。 */
+  /** 普通页面或子 Frame 的宿主；独立 CDP 目标不持有 Page。 */
   page?: Page;
-  /** 兼容字段：webview 的 frame（仅 Playwright 回退路径 B 使用）。 */
+  /** 子页面的实际句柄，用于限定输入、点击和截图。 */
   frame?: Frame;
 };
 
@@ -150,6 +151,11 @@ export async function enumerateTargets(
     // Native webviews need no Playwright Page identity and must not wait on unrelated Pages.
     const pages = hasRawPage && browser ? browser.contexts().flatMap((c) => c.pages()) : [];
     const pagesById = await indexNativePages(pages);
+    const hosts = rawTargets.flatMap(raw => {
+      const page = pagesById.get(raw.id);
+      return page && rawIdCounts.get(raw.id) === 1 && classifyTargetType(raw) === 'page' ? [page] : [];
+    });
+    const frames = await discoverEmbeddedFrames(hosts, previous, rawIdCounts);
     const previousById = new Map(previous.map(entry => [entry.info.id, entry.target]));
     const opened: WebviewCdpTarget[] = [];
     // Guests may be listed first. Only a page we could actually bind can take the main marker.
@@ -202,7 +208,7 @@ export async function enumerateTargets(
         });
       }
     }
-    return entries;
+    return entries.concat(frames);
   }
 
   // 路径 B：回退到 Playwright Browser 枚举（page + 子 frame）。
@@ -222,22 +228,12 @@ export async function enumerateTargets(
         target: new PlaywrightPageTarget(id, page),
         page,
       });
-
-      // 子 frame 视为 webview（Electron <webview> / 嵌套内容）。
-      for (const frame of page.frames()) {
-        if (frame === page.mainFrame()) continue;
-        const wvId = `webview-${entries.length}`;
-        entries.push({
-          info: { id: wvId, type: 'webview', title: frame.name() || frame.url() },
-          target: new PlaywrightFrameTarget(wvId, frame),
-          page,
-          frame,
-        });
-      }
     }
   }
 
-  return entries;
+  // Missing native discovery must never turn a retired frame ID into a new recipient.
+  const hosts = entries.flatMap(entry => entry.page ? [entry.page] : []);
+  return entries.concat(await discoverEmbeddedFrames(hosts, previous, new Map()));
 }
 
 /** 按 id 查找目标；找不到返回 undefined，由调用方决定报错。 */

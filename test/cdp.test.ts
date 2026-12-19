@@ -2,17 +2,30 @@ import { EventEmitter } from 'node:events';
 import { chromium, type Browser } from 'playwright';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { PlaywrightCdpAdapter } from '../src/cdp/adapter';
+import { independentDom } from './helpers/independent-dom';
 
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 describe('CDP adapter through the public connection and selection interface', () => {
   it('enumerates a page and child frame, then evaluates only in the selected target', async () => {
+    const { window } = independentDom('<title>Main</title><iframe name="Settings"></iframe>');
+    const iframe: HTMLIFrameElement = window.document.querySelector('iframe');
+    iframe.contentDocument!.title = 'Settings';
     const mainFrame = {};
-    const child = { name: () => 'Settings', evaluate: vi.fn(async () => 'settings document') };
+    const frames = [mainFrame];
     const page = {
-      mainFrame: () => mainFrame, frames: () => [mainFrame, child],
-      title: async () => 'Main', evaluate: vi.fn(async () => 'main document'),
+      isClosed: () => false, mainFrame: () => mainFrame, frames: () => frames,
+      title: async () => window.document.title, evaluate: vi.fn(async (source: string) => window.eval(source)),
     };
+    const child = {
+      name: () => iframe.name, page: () => page, isDetached: () => !iframe.isConnected,
+      // Run the access check against the embedded document. Only user evaluations count below.
+      locator: (selector: string) => ({
+        evaluate: async (read: (element: Element) => unknown) => read(iframe.contentDocument!.querySelector(selector)!),
+      }),
+      evaluate: vi.fn(async (source: string) => iframe.contentDocument!.defaultView!.eval(source)),
+    };
+    frames.push(child);
     const browser = Object.assign(new EventEmitter(), {
       isConnected: () => true, contexts: () => [{ pages: () => [page] }], close: vi.fn(async () => {}),
     });
@@ -24,12 +37,18 @@ describe('CDP adapter through the public connection and selection interface', ()
       await adapter.connect({ port: 9432 });
       const targets = adapter.listTargets();
       expect(targets.map(target => [target.type, target.title])).toEqual([['page', 'Main'], ['webview', 'Settings']]);
+      // Keep the discovery labels distinct from the document contents read at execution time.
+      window.document.title = 'main document';
+      iframe.contentDocument!.title = 'settings document';
       expect(await adapter.eval('document.title')).toBe('main document');
+      expect(child.evaluate).not.toHaveBeenCalled();
       adapter.selectTarget(targets[1].id);
       expect(await adapter.eval('document.title')).toBe('settings document');
       expect(page.evaluate).toHaveBeenCalledTimes(1);
       expect(child.evaluate).toHaveBeenCalledTimes(1);
-    } finally { await adapter.disconnect(); }
+    } finally {
+      try { await adapter.disconnect(); } finally { window.close(); }
+    }
   });
 });
 

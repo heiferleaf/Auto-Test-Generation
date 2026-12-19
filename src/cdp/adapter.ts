@@ -34,6 +34,7 @@ import {
 } from './targets.js';
 import { WebviewCdpTarget, type CdpTarget } from './webview-session';
 import { hasLongExactCaption } from './long-caption';
+import { assertEmbeddedAccess } from './embedded-frames';
 import { hasExactClickSubject, hasRecordedButtonPosition, READ_PAGE_TEXT_SOURCE, readElementSource } from './dom-query';
 import { nativeClickPointReader, nativeClickSubjectSource } from './native-click';
 import { captureFrameViewport } from './frame-screenshot';
@@ -556,6 +557,7 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
     const entry = this.operationEntry();
     // 主窗口：Playwright 真实指针。许多 Electron 壳只认鼠标，DOM e.click() 会「调用成功、界面不动」。
     if (entry.page) {
+      if (entry.frame) await assertEmbeddedAccess(entry.frame);
       await clickOnPage(entry.frame || entry.page, loc);
       return;
     }
@@ -572,6 +574,7 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
   async fill(loc: Locator, value: string): Promise<void> {
     const entry = this.operationEntry();
     if (entry.page) {
+      if (entry.frame) await assertEmbeddedAccess(entry.frame);
       await fillOnPage(entry.frame || entry.page, loc, value);
       return;
     }
@@ -589,6 +592,7 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
 
   async selectFile(locator: Locator, files: readonly string[]): Promise<void> {
     const entry = this.operationEntry();
+    if (entry.frame) await assertEmbeddedAccess(entry.frame);
     if (entry.page) return selectFileOnPage(entry.frame ?? entry.page, locator, files);
     if (entry.target instanceof WebviewCdpTarget) return entry.target.selectFile(locator, files);
     throw new CdpError('SELECT_FILE', '该界面不支持直接选择文件');
@@ -1071,6 +1075,7 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
     const requireHighlight = purpose === 'click';
     if (!o.target) this.requireBrowser();
     const entry = this.operationEntry(o.target);
+    if (entry.frame) await assertEmbeddedAccess(entry.frame);
     const page = entry.page;
     const guest = entry.target instanceof WebviewCdpTarget ? entry.target : undefined;
     if (highlightLayerMismatch(entry)) {

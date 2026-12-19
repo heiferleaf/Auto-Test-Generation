@@ -660,7 +660,7 @@ export class PlaywrightFrameTarget implements CdpTarget {
   readonly type: TargetType = 'webview';
   private frame: Frame;
 
-  constructor(id: string, frame: Frame) {
+  constructor(id: string, frame: Frame, private readonly confirmAccess?: () => Promise<void>) {
     this.id = id;
     this.frame = frame;
   }
@@ -670,6 +670,7 @@ export class PlaywrightFrameTarget implements CdpTarget {
   }
 
   async evaluate<T = unknown>(expr: string, _ctxId?: number): Promise<T> {
+    if (this.confirmAccess) await this.confirmAccess();
     return this.frame.evaluate(asPlaywrightExpression(expr)) as Promise<T>;
   }
 
@@ -682,6 +683,7 @@ export class PlaywrightFrameTarget implements CdpTarget {
   }
 
   async fill(locatorExpr: string, value: string): Promise<void> {
+    if (this.confirmAccess) await this.confirmAccess();
     await this.frame.evaluate(
       ({ locatorExpr, value }) => {
         const e = document.querySelector(locatorExpr) as HTMLInputElement | null;
