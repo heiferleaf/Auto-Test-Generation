@@ -21,24 +21,48 @@ function orderWindow() {
     }),
   };
   const browser = { contexts: () => [context] } as unknown as Browser;
+  const handles: { frame: Frame; dispose: () => Promise<void> }[] = [];
   function addFrame(read = async () => '订单明细') {
     const frame = {
       page: () => page, isDetached: () => !children.includes(frame),
       name: () => '订单明细', url: () => 'https://orders.test/item',
+      frameElement: async () => {
+        const dispose = vi.fn(async () => {});
+        handles.push({ frame, dispose });
+        return { evaluate: read, dispose };
+      },
       locator: () => ({ evaluate: read }),
     } as unknown as Frame;
     children.push(frame);
     return frame;
   }
-  return { browser, page, children, addFrame };
+  return { browser, page, children, addFrame, handles };
 }
 
 afterEach(() => { vi.useRealTimers(); });
 
 describe('同源子页面发现不阻塞其它页面，也不复用旧目标', () => {
+  it('每次刷新只读取一次每个子页，成功和异常均释放宿主元素句柄', async () => {
+    const { browser, addFrame, handles } = orderWindow();
+    const available = vi.fn(async () => '订单明细');
+    const inaccessible = vi.fn(async () => { throw new Error('Frame detached during evaluation'); });
+    const ready = addFrame(available);
+    const absent = addFrame(inaccessible);
+    const entries = await enumerateTargets(browser, raw);
+    expect(entries.some(entry => entry.frame === ready)).toBe(true);
+    expect(entries.some(entry => entry.frame === absent)).toBe(false);
+    expect(available).toHaveBeenCalledTimes(1);
+    expect(inaccessible).toHaveBeenCalledTimes(1);
+    for (const frame of [ready, absent]) {
+      const owned = handles.filter(handle => handle.frame === frame);
+      expect(owned).toHaveLength(1);
+      expect(owned[0].dispose).toHaveBeenCalledTimes(1);
+    }
+  });
+
   it('一秒后可取得主页面和正常的同级子页面，重复刷新不堆积探测或接纳迟到结果', async () => {
     vi.useFakeTimers();
-    const { browser, page, addFrame } = orderWindow();
+    const { browser, page, addFrame, handles } = orderWindow();
     let release!: (title: string) => void;
     const delayed = new Promise<string>(resolve => { release = resolve; });
     const read = vi.fn(() => delayed);
@@ -63,6 +87,7 @@ describe('同源子页面发现不阻塞其它页面，也不复用旧目标', (
     release('迟到的标题');
     await Promise.all(pending);
     await vi.advanceTimersByTimeAsync(0);
+    for (const handle of handles) expect(handle.dispose).toHaveBeenCalledTimes(1);
     for (const entries of published) {
       expect(findTarget(entries, raw[0].id)?.page).toBe(page);
       expect(entries.some(entry => entry.frame === ready)).toBe(true);

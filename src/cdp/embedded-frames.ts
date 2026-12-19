@@ -6,34 +6,46 @@ import { PlaywrightFrameTarget } from './webview-session';
 /** The browser exposes frameElement only across an accessible parent boundary.
  * A URL comparison would incorrectly accept sandboxed frames or reject srcdoc.
  */
-async function readEmbeddedTitle(frame: Frame): Promise<string | null> {
+async function readEmbeddedTitle(frame: Frame, signal: AbortSignal): Promise<string | null> {
   try {
-    return await frame.locator(':root').evaluate(root => {
-      let current: Window | null = root.ownerDocument.defaultView;
-      if (!current || current === current.top) return null;
+    // A native guest may leave an empty Frame even after removal. Its host knows immediately
+    // whether there is a readable document, without waiting for a guest renderer to respond.
+    const owner = await frame.frameElement();
+    const release = () => { void owner.dispose().catch(() => undefined); };
+    if (signal.aborted) { release(); return null; }
+    signal.addEventListener('abort', release, { once: true });
+    return await owner.evaluate(element => {
+      const doc = (element as HTMLIFrameElement).contentDocument;
+      let current: Window | null = doc?.defaultView ?? null;
+      if (!doc || !current || current === current.top) return null;
       while (current !== current.top) {
         const parentView: Window | null = current.frameElement?.ownerDocument.defaultView ?? null;
         if (!parentView || parentView !== current.parent) return null;
         current = parentView;
       }
-      return root.ownerDocument.title;
-    }, undefined, { timeout: 1000 });
+      return doc.title;
+    });
   } catch {
     // Navigation, detachment or an inaccessible document must not hide other targets.
     return null;
   }
 }
 
-// A locator timeout does not cover a renderer that stops replying during evaluation.
+// Release even when the remote evaluation never returns. Late handles are released on arrival.
 // Keep at most one outstanding read per Frame. Its expired result cannot repopulate a later list.
 const probing = new WeakMap<Frame, Promise<string | null>>();
 function embeddedTitle(frame: Frame): Promise<string | null> {
   const pending = probing.get(frame);
   if (pending) return pending;
   const result = new Promise<string | null>(resolve => {
-    const deadline = setTimeout(() => resolve(null), 1000);
-    void readEmbeddedTitle(frame).then(title => {
+    const controller = new AbortController();
+    const deadline = setTimeout(() => {
+      controller.abort();
+      resolve(null);
+    }, 1000);
+    void readEmbeddedTitle(frame, controller.signal).then(title => {
       clearTimeout(deadline);
+      controller.abort();
       probing.delete(frame);
       resolve(title);
     });

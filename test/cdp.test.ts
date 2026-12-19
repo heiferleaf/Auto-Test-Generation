@@ -19,6 +19,10 @@ describe('CDP adapter through the public connection and selection interface', ()
     };
     const child = {
       name: () => iframe.name, page: () => page, isDetached: () => !iframe.isConnected,
+      frameElement: async () => ({
+        evaluate: async (read: (element: HTMLIFrameElement) => unknown) => window.eval('(' + read.toString() + ')')(iframe),
+        dispose: async () => {},
+      }),
       // Run the access check against the embedded document. Only user evaluations count below.
       locator: (selector: string) => ({
         evaluate: async (read: (element: Element) => unknown) => read(iframe.contentDocument!.querySelector(selector)!),

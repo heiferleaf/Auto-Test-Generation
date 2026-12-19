@@ -281,6 +281,10 @@
 - [空闲开销](../../test/independent-record-idle.test.ts)用页面自有监听和定时器作对照，跨两轮检查根节点扫描和点击次数。[工作台录制](../../test/independent-cfg-append-cost.test.ts)从操作入口核对平铺追加、已挂载节点复用、输入合并、选中、逐步配图和最终稿。统计的是 DOM 挂载量，不代表全部录制耗时。
 - 这些用例使用受控页面，部分路径经过真实本地 WS 和 stdio。不能据此推断其它渲染器的转发行为或所有软件的运行成本。
 
+## 原生内嵌界面与子页发现
+
+[Electron 订单](../../test/scoped-exact-click.electron.test.ts)在原生内嵌页出现、移除及主界面尚有同源子页时核实可操作目标、局部截图与提交次数。子页名称和文档标题可以不同，不能按同名标题认定业务身份。[发现边界](../../test/independent-frame-discovery.test.ts)覆盖慢响应、恢复、同名替换和临时句柄释放。
+
 ## 独立窗口变化
 
 [默认目标复验](../../test/live-default-scope.browser.test.ts)使用独立 Chrome 和 stdio MCP。仅观察过 A 时另开 B，包括 B 的首次请求仍在等待响应的情况。多窗口省略目标应在按下前停止。核对两窗的真实按下、点击、业务记录和后继步骤。分别验证显式 A、B 和纯计时。先列出两个窗口再关闭 B，下一轮应恢复原 A。另在执行中途打开 B 和请求观察，确认进行中的动作仍归 A，同稿再次启动时按新现场拒绝。设置 `GENERIC_OBSERVATION_LIVE=1` 和 `INDEPENDENT_CHROME_EXE` 启用。

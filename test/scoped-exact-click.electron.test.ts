@@ -148,6 +148,65 @@ describe.runIf(!!executablePath)('scoped exact clicks through public MCP in Elec
     expect(result.ok).toBe(false);
   });
 
+  it('lists a new native guest alongside an accessible blank iframe without a one-second stall', async () => {
+    await inspect('page', "reset('normal')");
+    await inspect('webview', "reset('normal')");
+    try {
+      await page.evaluate(async () => {
+        const blank = document.createElement('iframe');
+        blank.id = 'draft-ledger';
+        document.querySelector('webview')!.before(blank);
+        const button = blank.contentDocument!.createElement('button');
+        button.textContent = 'Save draft';
+        button.dataset.clicks = '0';
+        button.addEventListener('click', event => {
+          if (event.isTrusted) button.dataset.clicks = String(Number(button.dataset.clicks) + 1);
+        });
+        blank.contentDocument!.body.append(button);
+        const guest = document.createElement('webview') as Guest;
+        guest.id = 'delivery-ledger';
+        guest.style.cssText = 'position:fixed;right:20px;top:20px;width:350px;height:180px';
+        const ready = new Promise<void>(resolve => guest.addEventListener('dom-ready', () => resolve(), { once: true }));
+        guest.setAttribute('src', 'ledger.html?delivery');
+        document.body.append(guest);
+        await ready;
+        await guest.executeJavaScript("document.querySelector('#first').textContent = 'Send delivery'");
+      });
+      const native = await (await fetch('http://127.0.0.1:' + port + '/json/list')).json() as Array<Target & { url: string }>;
+      const delivery = native.filter(t => t.type === 'webview' && t.url.endsWith('?delivery'));
+      expect(delivery).toHaveLength(1);
+      const started = performance.now();
+      const list = await call<Target[]>('app.list_targets', {});
+      expect.soft(performance.now() - started, 'one refresh with both documents ready').toBeLessThan(1000);
+      const children = list.filter(t => t.type === 'webview');
+      expect(children).toHaveLength(3);
+      expect(children.map(t => t.id)).toEqual(expect.arrayContaining([targets.webview, delivery[0].id]));
+      const draft = children.filter(t => t.id !== targets.webview && t.id !== delivery[0].id);
+      expect(draft).toHaveLength(1);
+      const steps: Step[] = [];
+      for (const [target, name] of [[draft[0].id, 'Save draft'], [delivery[0].id, 'Send delivery']]) {
+        const nodes = await call<SerializedNode[]>('page.snapshot', { targetId: target });
+        const locator = { role: 'button', name };
+        expect(nodes).toContainEqual(expect.objectContaining({ ...locator, visible: true }));
+        steps.push({ id: 'ledger-' + steps.length, type: 'click', source: 'agent', target, locator });
+      }
+      const script = { schema: SCRIPT_SCHEMA, app: { name: 'Scoped ledger' }, steps };
+      expect(await call('script.open', { script })).toMatchObject({ opened: true });
+      const result = await call('actions.execute_steps', { script });
+      expect.soft(await page.frameLocator('#draft-ledger').locator('button').getAttribute('data-clicks')).toBe('1');
+      const sent = await page.locator('#delivery-ledger').evaluate(el => (el as Guest).executeJavaScript('window.counts'));
+      expect.soft(sent).toEqual({ ...none, first: 1 });
+      expect.soft(await inspect('webview', 'window.counts')).toEqual(none);
+      expect.soft(await inspect('page', 'window.counts')).toEqual(none);
+      expect(result).toMatchObject({ ok: true });
+    } finally {
+      await page.evaluate(() => {
+        document.getElementById('delivery-ledger')?.remove();
+        document.getElementById('draft-ledger')?.remove();
+      });
+    }
+  }, 30_000);
+
   it.each(['confirm-receipt', ' approve '])('resumes at %j after a retired guest without reposting the payment', async receiptId => {
     await inspect('page', "reset('normal')");
     await inspect('webview', "reset('normal')");
@@ -1396,7 +1455,8 @@ describe.runIf(!!executablePath)('scoped exact clicks through public MCP in Elec
         frame.style.cssText = 'width: 760px; height: 250px';
         document.querySelector('webview')!.before(frame);
       });
-      await page.frameLocator('iframe[name="fallback-ledger"]').locator('section').waitFor();
+      const child = page.frameLocator('iframe[name="fallback-ledger"]');
+      await child.locator('#first').evaluate(button => { button.textContent = 'Review child ledger'; });
       // Advertise the owned browser's real socket without its optional /json target list.
       // This makes public app.connect enumerate Playwright Frames, including our named child.
       const version = await (await fetch('http://127.0.0.1:' + port + '/json/version')).text();
@@ -1411,7 +1471,12 @@ describe.runIf(!!executablePath)('scoped exact clicks through public MCP in Elec
       const fallbackPort = (fallbackEndpoint.address() as AddressInfo).port;
       await call('app.connect', { port: fallbackPort });
       const list = await call<Target[]>('app.list_targets', {});
-      const frames = list.filter(entry => entry.type === 'webview' && entry.title === 'fallback-ledger');
+      // The iframe and native guest share a document title. Only the iframe offers this action.
+      const frames: Target[] = [];
+      for (const entry of list.filter(t => t.type === 'webview')) {
+        const nodes = await call<SerializedNode[]>('page.snapshot', { targetId: entry.id });
+        if (nodes.some(n => n.visible && n.role === 'button' && n.name === 'Review child ledger')) frames.push(entry);
+      }
       expect(frames, JSON.stringify(list)).toHaveLength(1);
       targets.frame = frames[0].id;
     });
