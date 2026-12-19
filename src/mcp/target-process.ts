@@ -5,7 +5,7 @@ import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { promisify } from 'node:util';
-import { browserCommand, chooseFreePort, ownedBrowserEndpoint, spawnTargetProcess, waitForTargetReady } from '../cdp/launch-process';
+import { sendBrowserCommand, chooseFreePort, ownedBrowserEndpoint, spawnTargetProcess, waitForTargetReady } from '../cdp/launch-process';
 export { browserCommand, chooseFreePort, pidsListeningOnPort, waitForTargetReady } from '../cdp/launch-process';
 import type { TargetSpec } from './launch-target';
 
@@ -90,7 +90,10 @@ export const windowsTargetRuntime: TargetRuntime = {
     if (!child.pid || child.exitCode !== null || child.signalCode !== null) return false;
     // Graceful close is addressed only after CDP confirms this exact spawned browser PID.
     try {
-      if (await windowsTargetRuntime.ownsPort(child.pid, port)) await browserCommand(port, 'Browser.close').catch(() => {});
+      const endpoint = await ownedBrowserEndpoint(child.pid, port);
+      if (endpoint && child.exitCode === null && child.signalCode === null) {
+        await sendBrowserCommand(endpoint, 'Browser.close');
+      }
     } catch { /* A failed launch may not have a debugger yet; the pinned process handle still belongs to us. */ }
     const exited = () => child.exitCode !== null || child.signalCode !== null;
     const untilExit = async (timeoutMs: number) => {

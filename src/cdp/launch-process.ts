@@ -102,7 +102,7 @@ export async function browserCommand(port: number, method: string): Promise<unkn
 }
 
 /** One bounded read/close CDP command; no input action is retried. */
-function sendBrowserCommand(endpoint: string, method: string): Promise<unknown> {
+export function sendBrowserCommand(endpoint: string, method: string): Promise<unknown> {
   return new Promise((resolve, reject) => {
     const socket = new WebSocket(endpoint, { handshakeTimeout: 1500 });
     let settled = false;

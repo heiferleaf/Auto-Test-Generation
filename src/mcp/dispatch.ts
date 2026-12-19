@@ -136,6 +136,15 @@ function asAssertion(args: Record<string, unknown>): Assertion {
   return condition;
 }
 
+/** An invalid explicit port must never become an instruction to use the last connected process. */
+function optionalPort(value: unknown): number | undefined {
+  if (omitted(value)) return undefined;
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 1 || value > 65535) {
+    throw new Error('port 必须是 1–65535 之间的整数');
+  }
+  return value;
+}
+
 let seq = 0;
 function probeId(prefix: string): string {
   seq += 1;
@@ -149,17 +158,17 @@ export async function dispatchTool(name: string, rawArgs: unknown, deps: McpDeps
       case 'launch-target': {
         const data = await deps.launchTarget({
           name: asOptionalString(args.name),
-          port: asOptionalNumber(args.port),
+          port: optionalPort(args.port),
         });
         return ok(data);
       }
       case 'target.stop': {
-        return ok(await deps.stopTarget({ port: asOptionalNumber(args.port) }));
+        return ok(await deps.stopTarget({ port: optionalPort(args.port) }));
       }
       case 'workbench.start': {
         return ok(await deps.startWorkbench({
-          port: asOptionalNumber(args.port),
-          cdpPort: asOptionalNumber(args.cdpPort),
+          port: optionalPort(args.port),
+          cdpPort: optionalPort(args.cdpPort),
         }));
       }
       case 'workbench.stop': {
@@ -167,7 +176,7 @@ export async function dispatchTool(name: string, rawArgs: unknown, deps: McpDeps
       }
       case 'app.connect': {
         await deps.adapter.connect({
-          port: asOptionalNumber(args.port),
+          port: optionalPort(args.port),
           appPath: asOptionalString(args.appPath),
         });
         const connection = deps.adapter.getConnectionState?.();
