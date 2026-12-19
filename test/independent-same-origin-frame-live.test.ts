@@ -169,6 +169,47 @@ describe.runIf(process.env.SAME_ORIGIN_FRAME_LIVE === '1')('公开 MCP 访问同
     expect(await evidence()).toEqual([untouched, submitted, untouched]);
   }, 60_000);
 
+  it.each(['同名替换', '跨源导航'])('显式子页计时在%s后拒绝旧标识并停止后续提交', async change => {
+    const { page } = session;
+    const target = await discover();
+    const original = page.frame({ name: 'orders' })!;
+    const timer: Step = { id: 'pause', type: 'wait', source: 'agent', params: { durationMs: 300 } };
+    const script: Script = {
+      schema: SCRIPT_SCHEMA, app: { name: 'orders' },
+      steps: [{ ...timer, target }, { id: 'submit', type: 'click', source: 'agent', locator }],
+    };
+    expect(await call('script.open', { script })).toMatchObject({ opened: true });
+    const run = () => call('actions.execute_steps', { script, includeProgress: true });
+    const started = performance.now();
+    expect(await run()).toMatchObject({ ok: true, progress: { pause: 'pass', submit: 'pass' } });
+    expect(performance.now() - started).toBeGreaterThanOrEqual(290);
+    const once = [['', 'pointerdown::true:\nclick::true:\n'], untouched, untouched];
+    expect(await evidence()).toEqual(once);
+
+    // The observer changes the frame without any intervening MCP discovery or script preparation.
+    if (change === '同名替换') {
+      await page.locator('iframe[name=orders]').evaluate(el => el.replaceWith(el.cloneNode(true)));
+      await page.frameLocator('iframe[name=orders]').locator('input').waitFor();
+      expect(original.isDetached()).toBe(true);
+      expect(page.frame({ name: 'orders' })!.url()).toBe(local);
+    } else {
+      await original.goto(foreign);
+      expect(page.frame({ name: 'orders' })).toBe(original);
+      expect(await page.locator('iframe[name=orders]').evaluate(el => (el as HTMLIFrameElement).contentDocument === null)).toBe(true);
+    }
+    await expectNoFrameEndpoint();
+    expect(await evidence()).toEqual(once);
+    const stale = await run();
+    const afterStale = await evidence();
+    expect.soft(afterStale).toEqual(once);
+    expect.soft(stale).toMatchObject({ ok: false, failedStepId: 'pause', progress: { pause: 'fail' } });
+    expect.soft(stale).not.toHaveProperty('progress.submit');
+    const unboundStart = performance.now();
+    expect(await execute([timer])).toMatchObject({ ok: true, progress: { pause: 'pass' } });
+    expect(performance.now() - unboundStart).toBeGreaterThanOrEqual(290);
+    expect(await evidence()).toEqual(afterStale);
+  }, 60_000);
+
   async function navigateToForeignOrder() {
     const { page } = session;
     const id = await discover();

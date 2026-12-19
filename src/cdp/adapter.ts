@@ -284,6 +284,10 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
             throw new CdpError('CDP_RUN_CONNECTION_CHANGED', '运行期间连接已改变，不能继续操作旧界面');
           }
         },
+        validateTimerTarget: async (id) => {
+          const frame = entries.get(id)?.frame;
+          if (frame) await assertEmbeddedAccess(frame);
+        },
         defaultTarget: () => {
           if (!defaultEntry) throw new CdpError('CDP_DEFAULT_TARGET_UNAVAILABLE', '无法确认唯一默认软件界面，请由Agent绑定此步骤的实际界面');
           return liveEntry(defaultEntry);

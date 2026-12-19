@@ -6,6 +6,7 @@ type RunTargets = {
   defaultTarget(): object;
   resolveTarget(id: string): object;
   validate(): void;
+  validateTimerTarget(id: string): Promise<void>;
 };
 type RootRun = { owner: object; targets?: RunTargets; active: boolean };
 type Operation = { root: RootRun; target?: object };
@@ -55,6 +56,11 @@ export async function withStepTarget<T>(
   if (!operation || !targets) return run();
   if (needsRenderer || id !== undefined) targets.validate();
   const target = id !== undefined ? targets.resolveTarget(id) : needsRenderer ? targets.defaultTarget() : undefined;
+  // A pure timer performs no renderer access that could otherwise reject a retired frame.
+  if (!needsRenderer && id !== undefined) {
+    await targets.validateTimerTarget(id);
+    targets.validate();
+  }
   return operations.run({ root: operation.root, target }, run);
 }
 
