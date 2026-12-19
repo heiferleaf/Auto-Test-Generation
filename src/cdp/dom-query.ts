@@ -363,6 +363,20 @@ function identityMatcherSource(exact: boolean): string {
   `;
 }
 
+/** Playwright's role query already resolves the accessible name. Transparent nodes still need exclusion. */
+export const VISIBLE_ROLE_CLICK_SOURCE = `nodes => {
+  ${VISIBILITY_SOURCE}
+  const visible = visibilityForPass();
+  let subject = null;
+  for (const node of nodes) {
+    if (!visible(node)) continue;
+    if (subject) throw new Error('LOCATOR_AMBIGUOUS: 角色和名称匹配多个可见控件');
+    subject = node;
+  }
+  if (!subject) throw new Error('CLICK: 未找到角色和名称匹配的可见控件');
+  return subject;
+}`;
+
 /** Keep Playwright's actual matches, including selectors that cross a shadow host. */
 export function componentClickSource(locator: Locator): string {
   return `nodes => {

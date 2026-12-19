@@ -63,7 +63,7 @@ function ownedClickPointSource(requireCardHandler: boolean): string {
   ${requireCardHandler ? "if (!hasClickHandler(el)) throw new Error('CLICK: 卡片点击处理已失效');" : ''}
   if (!el.isConnected || Element.prototype.matches.call(el, ':disabled')) throw new Error('CLICK: 目标已脱离或已禁用');
   for (let node = el; node; node = composedParent(node)) {
-    if (node.hasAttribute('inert') || node.getAttribute('aria-disabled') === 'true') throw new Error('CLICK: 目标已禁用');
+    if (node.hasAttribute('inert') || node.getAttribute('aria-disabled')?.toLowerCase() === 'true') throw new Error('CLICK: 目标已禁用');
   }
   const rect = el.getBoundingClientRect();
   const style = getComputedStyle(el);

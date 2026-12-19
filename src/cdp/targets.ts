@@ -6,7 +6,7 @@ import type { WebSocket as WsType } from 'ws';
 import type { Locator } from '../types/step';
 import { isNonActionableName, isNonActionableRole } from '../recorder/inject';
 import { acquireClickSubject, CARD_CLICK_POINT_SOURCE, CLICK_HANDLER_SOURCE, DISCLOSURE_OWNER, ELEMENT_CLICK_POINT_SOURCE, hoverOwnedPoint, UnconfirmedClickError, type ClickPoint } from './click-handler';
-import { componentClickSource, elementOperationSource, exactClickOperationSource, hasExactClickSubject, hasRecordedButtonPosition } from './dom-query';
+import { VISIBLE_ROLE_CLICK_SOURCE, componentClickSource, elementOperationSource, exactClickOperationSource, hasExactClickSubject, hasRecordedButtonPosition } from './dom-query';
 import { fillPinnedDraft } from './draft-fill';
 import { topLevelHitPoint } from './frame-hit-point';
 import { PlaywrightPageTarget, PlaywrightFrameTarget, WebviewCdpTarget, type CdpTarget } from './webview-session';
@@ -324,29 +324,46 @@ export async function clickOnPage(page: Page | Frame, loc: Locator): Promise<voi
     const inspect = `pinned => {
       const current = ${subjectSource};
       if (current !== pinned) throw new Error('CLICK: 精确定位对象已变化');
-      if (Element.prototype.matches.call(pinned, ':disabled,[aria-disabled="true"]')) throw new Error('CLICK: 目标已禁用');
       return (${hadHandler ? CARD_CLICK_POINT_SOURCE : ELEMENT_CLICK_POINT_SOURCE})(pinned);
     }`;
     await pressOwnedPoint(page, chosen, inspect, verifySelection);
-  }, true);
+  }, 'dispatch');
 }
 
 type ClickRecipient = Pick<PwLocator, 'evaluate' | 'evaluateHandle' | 'click' | 'hover' | 'scrollIntoViewIfNeeded' | 'screenshot'>;
 
+type ScopedClick = { scope: PwLocator; match: string; kind: 'named' | 'component' };
+
+/** Pin the match inside the scan. An index could refer to a different row by the next renderer call. */
+async function pinScopedClick(page: Page | Frame, { scope, match }: ScopedClick) {
+  const holder = await page.evaluateHandle(() => ({} as { subject: Element }));
+  try {
+    await scope.evaluateAll((nodes, args) => {
+      const node = (0, eval)(args.match)(nodes);
+      args.holder.subject = (0, eval)(args.owner)(node) || node;
+    }, { match, owner: DISCLOSURE_OWNER, holder });
+    return await holder.evaluateHandle(value => value.subject);
+  } finally { await holder.dispose().catch(() => {}); }
+}
+
 /** Keep the selected object until the operation ends, even if neighboring rows are reordered. */
-export async function withClickOnPage<T>(page: Page | Frame, loc: Locator, use: (el: ClickRecipient, subjectSource?: string, verifySelection?: () => Promise<void>) => Promise<T>, waitForAppearance = false): Promise<T> {
+export async function withClickOnPage<T>(page: Page | Frame, loc: Locator, use: (el: ClickRecipient, subjectSource?: string, verifySelection?: () => Promise<void>) => Promise<T>, purpose: 'dispatch' | 'preview' | 'inspect' = 'inspect'): Promise<T> {
   const selected = hasExactClickSubject(loc) ? undefined : await resolveClickOnPage(page, loc);
   if (selected && 'scope' in selected) {
-    const { scope, index, match } = selected;
-    const subject = await scope.nth(index).evaluateHandle((node, owner) => (0, eval)(owner)(node) || node, DISCLOSURE_OWNER);
+    const { scope, match } = selected;
+    const subject = await pinScopedClick(page, selected);
     const verify = async () => {
       const same = await scope.evaluateAll((nodes, args) => {
         const node = (0, eval)(args.match)(nodes);
         return ((0, eval)(args.owner)(node) || node) === args.subject;
       }, { match, owner: DISCLOSURE_OWNER, subject });
-      if (!same) throw new Error('CLICK: 组件内的操作对象已变化');
+      if (!same) throw new Error('CLICK: 定位所指的操作对象已变化');
     };
     try {
+      // Only a real click waits. The pre-click picture must still show the disabled state.
+      if (purpose === 'dispatch' && selected.kind === 'named') {
+        await subject.waitForElementState('enabled', { timeout: 4000 });
+      }
       await verify();
       return await use(subject, 'pinned', verify);
     } finally { await subject.dispose().catch(() => {}); }
@@ -368,7 +385,7 @@ export async function withClickOnPage<T>(page: Page | Frame, loc: Locator, use: 
     const subject = handle.asElement();
     if (!subject) await handle.dispose();
     return subject;
-  }, waitForAppearance && hasRecordedButtonPosition(loc));
+  }, purpose !== 'inspect' && hasRecordedButtonPosition(loc));
   try { return await use(element, source); }
   finally { await element.dispose().catch(() => {}); }
 }
@@ -396,7 +413,7 @@ async function clickAtPointer(mouse: Mouse): Promise<void> {
 }
 
 /** Preserve the established fallback order for scripts without a scoped exact text requirement. */
-async function resolveClickOnPage(page: Page | Frame, loc: Locator): Promise<{ locator: PwLocator; disclosure: boolean } | { scope: PwLocator; index: number; match: string }> {
+async function resolveClickOnPage(page: Page | Frame, loc: Locator): Promise<{ locator: PwLocator; disclosure: boolean } | ScopedClick> {
   const l = loc ?? {};
   const text = isNonActionableName(l.text ?? l.name) ? undefined : (l.text ?? l.name);
   const roleOk = !!l.role && !isNonActionableRole(l.role) && (l.role || '').toLowerCase() !== 'generic';
@@ -434,15 +451,17 @@ async function resolveClickOnPage(page: Page | Frame, loc: Locator): Promise<{ l
     try { n = await cand.count(); }
     catch (err) { lastErr = err; continue; }
     if (n === 0) continue;
+    // Once role and name have matched, a text fallback could activate a different control.
+    // Retain this query so the picture and both sides of hover check the same candidate set.
+    if (roleOk && text && !l.css && !l.xpath && !l.testId && cand === candidates[0]) {
+      return { scope: cand, kind: 'named', match: VISIBLE_ROLE_CLICK_SOURCE };
+    }
     // A selector can be unique inside each component and still match unrelated actions.
     // Never fall through to a page-wide label when the supplied scope is ambiguous.
     if (l.css && !l.xpath && cand === candidates[0] && n > 1) {
-      const match = componentClickSource(l);
-      const index = await cand.evaluateAll((nodes, source) => {
-        if (!nodes.some(node => node.getRootNode() !== nodes[0].getRootNode())) return -1;
-        return nodes.indexOf((0, eval)(source)(nodes));
-      }, match);
-      if (index >= 0) return { scope: cand, index, match };
+      const crossesRoots = await cand.evaluateAll(nodes =>
+        nodes.some(node => node.getRootNode() !== nodes[0].getRootNode()));
+      if (crossesRoots) return { scope: cand, kind: 'component', match: componentClickSource(l) };
     }
     try {
       for (let i = 0; i < n; i++) {

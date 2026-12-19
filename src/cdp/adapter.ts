@@ -1087,7 +1087,7 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
             if (page) {
               return withClickOnPage(entry.frame ?? page, loc, el => el.evaluate(
                 (element, source) => (0, eval)(source)(element), CLICK_HIGHLIGHT_PAINT,
-              ), requireHighlight);
+              ), requireHighlight ? 'preview' : 'inspect');
             }
             return entry.target.evaluate<boolean>(nativeClickSubjectSource(loc, `return (${CLICK_HIGHLIGHT_PAINT})(el);`));
           } : undefined);
