@@ -1,6 +1,7 @@
 // CDP 适配层：基于 Playwright connectOverCDP 控制 Electron 应用。
 // 设计依据：docs/design/design.md §5；错误需带明确错误码，不静默崩溃（§8-5）。
 
+import { MODAL_SCOPE_SOURCE } from './modal-scope';
 import { actionReceipt } from './action-outcome';
 import type { ChildProcess } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
@@ -36,7 +37,7 @@ import {
 import { WebviewCdpTarget, type CdpTarget } from './webview-session';
 import { hasLongExactCaption } from './long-caption';
 import { assertEmbeddedAccess } from './embedded-frames';
-import { hasExactClickSubject, hasRecordedButtonPosition, READ_PAGE_TEXT_SOURCE, readElementSource } from './dom-query';
+import { elementOperationSource, hasExactClickSubject, hasRecordedButtonPosition, READ_PAGE_TEXT_SOURCE, readElementSource } from './dom-query';
 import { nativeClickPointReader, nativeClickSubjectSource } from './native-click';
 import { captureFrameViewport } from './frame-screenshot';
 import { nativeSelectSource } from './native-select';
@@ -604,10 +605,14 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
   }
 
   async hover(loc: Locator): Promise<void> {
-    const sel = locatorToSelector(loc);
-    await this.evaluateAction(
-      `(() => { const e = ${this.queryExpr(sel)}; if(!e) throw new Error('HOVER: 未找到元素'); e.dispatchEvent(new MouseEvent('mouseover',{bubbles:true})); e.dispatchEvent(new MouseEvent('mouseenter',{bubbles:true})); })()`,
-    );
+    await this.evaluateAction(elementOperationSource(loc, `
+      if (!el) throw new Error('HOVER: 未找到元素');
+      el.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+      // A tooltip or a confirmation dialog may appear synchronously during mouseover.
+      (${MODAL_SCOPE_SOURCE})(document).require(el);
+      if (!el.isConnected) throw new Error('HOVER: 悬停对象已变化');
+      el.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
+    `, { modalScope: true, requireUnique: true, visibleSemanticOnly: true, intersectXPath: true }));
   }
 
   async wait(opts: { text?: string; durationMs?: number }): Promise<void> {

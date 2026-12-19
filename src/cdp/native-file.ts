@@ -22,7 +22,7 @@ export function prepareFileSelection(locator: Locator, files: readonly string[])
     }
     if (${paths.length > 1} && !el.multiple) throw new Error('SELECT_FILE: 文件输入控件不支持多选 multiple');
     return el;
-  `, { requireUnique: true, strictIdentity: true });
+  `, { modalScope: true, requireUnique: true, strictIdentity: true });
   return { expression, paths };
 }
 

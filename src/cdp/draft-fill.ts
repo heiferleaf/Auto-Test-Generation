@@ -2,32 +2,16 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { ElementHandle } from 'playwright';
 import type { Locator } from '../types/step';
 import { elementOperationSource } from './dom-query';
+import { MODAL_SCOPE_SOURCE } from './modal-scope';
 import { DRAFT_READBACK } from './draft-readback';
 
 type DraftStatus = 'applied' | 'declined' | 'pending';
 type DraftEdit = { status(): DraftStatus; release(): void };
 
-/** Leave selection and beforeinput to the browser so an editor can apply the edit to its own model. */
-export async function fillPinnedDraft(editor: ElementHandle<HTMLElement | SVGElement>, identity: Locator, value: string): Promise<void> {
-  const prepare = `pinned => ${elementOperationSource(identity, `
-    if (!el || el !== pinned || !el.isContentEditable || el.parentElement?.isContentEditable || el.editContext) {
-      throw new Error('FILL: 已观察的编辑对象已变化');
-    }
-    for (let node = el; node; node = node.parentElement || node.getRootNode().host) {
-      if (node.matches('[aria-readonly="true" i],[aria-disabled="true" i],:disabled,[inert]')) {
-        throw new Error('FILL: 目标不可编辑或为只读');
-      }
-    }
-    const value = ${JSON.stringify(value)};
-    const win = el.ownerDocument.defaultView;
-    const focused = () => el.isConnected && el.getRootNode().activeElement === el;
-    el.focus();
-    if (!focused()) throw new Error('FILL: 焦点或编辑对象已变化');
-    ${DRAFT_READBACK}
-    const hadValue = matches();
-
-    // A trusted browser edit follows focus. Cancel this edit if the application moves it away
-    // during preparation or inside beforeinput, before Chromium can update a neighbouring field.
+// The same browser input path serves rich drafts and native fields. Guard only this pending edit.
+const TRUSTED_EDIT_GUARD = String.raw`
+    // A parent page may block a subframe without changing focus inside the child.
+    const allowsEdit = () => scope(el.ownerDocument).allows(el);
     const listeners = new AbortController();
     let lostFocus = false, misdirected = false, receivedInput = false, beforeInput;
     const guard = event => {
@@ -35,7 +19,7 @@ export async function fillPinnedDraft(editor: ElementHandle<HTMLElement | SVGEle
       if (event.type === 'beforeinput') {
         if (value === '' ? !event.inputType.startsWith('delete') : event.data !== value) return;
       } else if (value !== '' || event.key !== 'Delete') return;
-      if (lostFocus || !focused() || !event.composedPath().includes(el)) {
+      if (lostFocus || !focused() || !allowsEdit() || !event.composedPath().includes(el)) {
         // An editor may advance focus after accepting the edit. Suppress the trailing Delete
         // release on the next field without reclassifying the completed edit as misdirected.
         if (event.type !== 'keyup' || !beforeInput) misdirected = true;
@@ -51,11 +35,67 @@ export async function fillPinnedDraft(editor: ElementHandle<HTMLElement | SVGEle
     win.addEventListener('blur', event => {
       if (event.composedPath().includes(el)) {
         lostFocus = true;
-        if (beforeInput?.eventPhase) beforeInput.preventDefault();
+        if (beforeInput?.eventPhase) {
+          beforeInput.preventDefault();
+          misdirected = true;
+        }
       }
     }, options);
     // A disconnected driver cannot release the renderer handle. Limit the lifetime of the input guard.
     const timer = win.setTimeout(() => listeners.abort(), 5000);
+  `;
+
+/** Pin the resolved control through focus and beforeinput. A focus handler can open a dialog. */
+export async function fillPinnedField(editor: ElementHandle<HTMLElement>, value: string): Promise<void> {
+  const prepare = `el => {
+    const value = ${JSON.stringify(value)};
+    const win = el.ownerDocument.defaultView;
+    const scope = (${MODAL_SCOPE_SOURCE});
+    const focused = () => el.isConnected && el.getRootNode().activeElement === el;
+    scope(el.ownerDocument).require(el);
+    if (el.matches(':disabled') || el.readOnly) throw new Error('FILL: 目标不可编辑或为只读');
+    el.focus();
+    scope(el.ownerDocument).require(el);
+    if (!focused()) throw new Error('FILL: 焦点或编辑对象已变化');
+    ${TRUSTED_EDIT_GUARD}
+    return () => {
+      win.clearTimeout(timer);
+      listeners.abort();
+      if (misdirected || (lostFocus && !receivedInput)) {
+        scope(el.ownerDocument).require(el);
+        throw new Error('FILL: 焦点或编辑对象已变化，未重试');
+      }
+    };
+  }`;
+  const finish = await editor.evaluateHandle((node, source) => (0, eval)(source)(node) as () => void, prepare);
+  try {
+    try { await editor.fill(value, { timeout: 1500 }); }
+    finally { await finish.evaluate(release => release()); }
+  } finally { await finish.dispose().catch(() => undefined); }
+}
+
+/** Leave selection and beforeinput to the browser so an editor can apply the edit to its own model. */
+export async function fillPinnedDraft(editor: ElementHandle<HTMLElement | SVGElement>, identity: Locator, value: string): Promise<void> {
+  const prepare = `pinned => ${elementOperationSource(identity, `
+    if (!el || el !== pinned || !el.isContentEditable || el.parentElement?.isContentEditable || el.editContext) {
+      throw new Error('FILL: 已观察的编辑对象已变化');
+    }
+    for (let node = el; node; node = node.parentElement || node.getRootNode().host) {
+      if (node.matches('[aria-readonly="true" i],[aria-disabled="true" i],:disabled,[inert]')) {
+        throw new Error('FILL: 目标不可编辑或为只读');
+      }
+    }
+    const value = ${JSON.stringify(value)};
+    const win = el.ownerDocument.defaultView;
+    const focused = () => el.isConnected && el.getRootNode().activeElement === el;
+    const scope = (${MODAL_SCOPE_SOURCE});
+    el.focus();
+    scope(el.ownerDocument).require(el);
+    if (!focused()) throw new Error('FILL: 焦点或编辑对象已变化');
+    ${DRAFT_READBACK}
+    const hadValue = matches();
+
+    ${TRUSTED_EDIT_GUARD}
     return {
       release: () => { win.clearTimeout(timer); listeners.abort(); },
       status: () => {
@@ -67,7 +107,7 @@ export async function fillPinnedDraft(editor: ElementHandle<HTMLElement | SVGEle
         return declined ? 'declined' : 'pending';
       },
     };
-  `, { requireUnique: true, visibleSemanticOnly: true, includeEditContextOwner: true })}`;
+  `, { modalScope: true, requireUnique: true, visibleSemanticOnly: true, includeEditContextOwner: true })}`;
   const observation = await editor.evaluateHandle((node, source) => (0, eval)(source)(node) as DraftEdit, prepare);
   try {
     try {

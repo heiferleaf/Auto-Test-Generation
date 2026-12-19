@@ -2,6 +2,7 @@
 // 设计依据：docs/design/design.md §5（target 选择、Locator 优先级）。
 
 import { randomUUID } from 'node:crypto';
+import { MODAL_BLOCKED, MODAL_SCOPE_SOURCE } from './modal-scope';
 import type { Browser, CDPSession, Frame, Locator as PwLocator, Mouse, Page } from 'playwright';
 import type { WebSocket as WsType } from 'ws';
 import type { Locator } from '../types/step';
@@ -9,7 +10,7 @@ import { isNonActionableName, isNonActionableRole } from '../recorder/inject';
 import { acquireClickSubject, CARD_CLICK_POINT_SOURCE, CLICK_HANDLER_SOURCE, DISCLOSURE_OWNER, ELEMENT_CLICK_POINT_SOURCE, hoverOwnedPoint, UnconfirmedClickError, type ClickPoint } from './click-handler';
 import { VISIBLE_ROLE_CLICK_SOURCE, componentClickSource, elementOperationSource, exactClickOperationSource, hasExactClickSubject, hasRecordedButtonPosition } from './dom-query';
 import { discoverEmbeddedFrames } from './embedded-frames';
-import { fillPinnedDraft } from './draft-fill';
+import { fillPinnedDraft, fillPinnedField } from './draft-fill';
 import { topLevelHitPoint } from './frame-hit-point';
 import { PlaywrightPageTarget, WebviewCdpTarget, type CdpTarget } from './webview-session';
 
@@ -394,7 +395,8 @@ export async function withClickOnPage<T>(page: Page | Frame, loc: Locator, use: 
     try { return await use(summary, `(${DISCLOSURE_OWNER})(pinned)`); }
     finally { await summary.dispose().catch(() => {}); }
   }
-  const source = exactClickOperationSource(loc, 'return el;');
+  // Explicit crops may read a visible background. A click preview must identify the actual recipient.
+  const source = exactClickOperationSource(loc, 'return el;', purpose !== 'inspect');
   const element = await acquireClickSubject(async () => {
     const handle = await page.evaluateHandle<HTMLElement | SVGElement | null>(source);
     const subject = handle.asElement();
@@ -403,12 +405,6 @@ export async function withClickOnPage<T>(page: Page | Frame, loc: Locator, use: 
   }, purpose !== 'inspect' && hasRecordedButtonPosition(loc));
   try { return await use(element, source); }
   finally { await element.dispose().catch(() => {}); }
-}
-
-/** Only wrap calls that can press or release the pointer. Read-only checks keep their original errors. */
-async function confirmClickInput(command: Promise<void>): Promise<void> {
-  try { await command; }
-  catch (cause) { throw new UnconfirmedClickError(cause); }
 }
 
 /** Send one ordered press/release pair. A late press acknowledgement must not schedule another input. */
@@ -473,20 +469,24 @@ async function resolveClickOnPage(page: Page | Frame, loc: Locator): Promise<{ l
     }
     // A selector can be unique inside each component and still match unrelated actions.
     // Never fall through to a page-wide label when the supplied scope is ambiguous.
-    if (l.css && !l.xpath && cand === candidates[0] && n > 1) {
-      const crossesRoots = await cand.evaluateAll(nodes =>
-        nodes.some(node => node.getRootNode() !== nodes[0].getRootNode()));
-      if (crossesRoots) return { scope: cand, kind: 'component', match: componentClickSource(l) };
+    if (n > 1) {
+      const scoped = await cand.evaluateAll((nodes, { css, scope }) =>
+        (0, eval)(scope)(document).active || (css && nodes.some(node => node.getRootNode() !== nodes[0].getRootNode())),
+        { css: !!l.css && !l.xpath && cand === candidates[0], scope: MODAL_SCOPE_SOURCE });
+      if (scoped) return { scope: cand, kind: 'component', match: componentClickSource(l) };
     }
+    let blockedByModal = false;
     try {
       for (let i = 0; i < n; i++) {
         const el = cand.nth(i);
-        const subject = await el.evaluate((node, disclosureOwner) => {
+        const subject = await el.evaluate((node, { disclosureOwner, scope }) => {
+          if (!(0, eval)(scope)(node.ownerDocument).allows(node)) return 'modal';
           if (node.getAttribute('aria-hidden') === 'true' || node.hasAttribute('inert')) return 'blocked';
           // Native controls keep their own action. A text descendant may reach a disclosure through a projected ancestor.
           if (/^(BUTTON|INPUT|SELECT|TEXTAREA)$/.test(node.tagName)) return 'element';
           return (0, eval)(disclosureOwner)(node) ? 'disclosure' : 'element';
-        }, DISCLOSURE_OWNER).catch(() => 'element');
+        }, { disclosureOwner: DISCLOSURE_OWNER, scope: MODAL_SCOPE_SOURCE });
+        if (subject === 'modal') { blockedByModal = true; continue; }
         if (subject === 'blocked') continue;
         const vis = await el.isVisible().catch(() => false);
         if (!vis) continue;
@@ -497,6 +497,7 @@ async function resolveClickOnPage(page: Page | Frame, loc: Locator): Promise<{ l
       lastErr = err;
     }
     if (chosen) break;
+    if (blockedByModal) throw new Error('CLICK: ' + MODAL_BLOCKED);
   }
   if (!chosen) throw lastErr instanceof Error ? lastErr : new Error('CLICK: 未找到元素');
   return chosen;
@@ -521,15 +522,12 @@ async function pressOwnedPoint(page: Page | Frame, el: ClickRecipient, source: s
 
 /** Delegated rows and cards can contain other actions, even when the row itself has a button role. */
 async function clickLocatedSubject(page: Page | Frame, el: ClickRecipient): Promise<void> {
-  const route = await el.evaluate((node, nativeHandlerSource) => {
-    if (/^(INPUT|SELECT|TEXTAREA)$/.test(node.tagName)) return 'native';
+  const route = await el.evaluate((node, { nativeHandlerSource, scope }) => {
+    (0, eval)(scope)(node.ownerDocument).require(node);
+    if (/^(INPUT|SELECT|TEXTAREA)$/.test(node.tagName)) return 'surface';
     if ((0, eval)(nativeHandlerSource)(node)) return 'card';
     return 'surface';
-  }, `el => { ${CLICK_HANDLER_SOURCE} return hasClickHandler(el); }`);
-  if (route === 'native') {
-    await confirmClickInput(el.click({ timeout: 4000 }));
-    return;
-  }
+  }, { nativeHandlerSource: `el => { ${CLICK_HANDLER_SOURCE} return hasClickHandler(el); }`, scope: MODAL_SCOPE_SOURCE });
   const pinned = await el.evaluateHandle(node => node);
   try {
     await pinned.waitForElementState('enabled', { timeout: 4000 });
@@ -566,7 +564,7 @@ export async function fillOnPage(page: Page | Frame, loc: Locator, value: string
   // The renderer bag pins actual subjects during resolution without putting state on the application.
   const retained: import('playwright').JSHandle[] = [];
   try {
-    const references = await page.evaluateHandle(() => ({ targets: [] as FillReference[] }));
+    const references = await page.evaluateHandle(() => ({ targets: [] as FillReference[], fields: [] as HTMLElement[] }));
     retained.push(references);
     if (namedEditor) {
       // A rich textbox can be named in the snapshot by its own rendered prompt or current draft.
@@ -577,7 +575,7 @@ export async function fillOnPage(page: Page | Frame, loc: Locator, value: string
           (el instanceof HTMLLabelElement && (el.control instanceof HTMLInputElement || el.control instanceof HTMLTextAreaElement))) return null;
         if (!el.isContentEditable || el.parentElement?.isContentEditable) throw new Error('FILL: 文本框自身不是独立的可编辑区域');
         return el;
-      `, { requireUnique: true, visibleSemanticOnly: true, includeEditContextOwner: true });
+      `, { modalScope: true, requireUnique: true, visibleSemanticOnly: true, includeEditContextOwner: true });
       const handle = await page.evaluateHandle<HTMLElement | null>(source);
       retained.push(handle);
       const editor = handle.asElement();
@@ -606,16 +604,20 @@ export async function fillOnPage(page: Page | Frame, loc: Locator, value: string
         continue;
       }
       let targets = resolution.targets;
+      // A blocked structural target must not fall through to a similarly named field in the dialog.
+      if (!targets.length && resolution.blockedByModal) throw new Error('FILL: ' + MODAL_BLOCKED);
       if (targets.length === 0 && candidateIndex < structuralCount && resolution.refusedZeroEditContext) {
         // A known local input was refused; its text must never be redirected to a same-name Chat field.
         throw new Error('FILL: 已定位的 EditContext 编辑区域不可操作，拒绝改填其它目标');
       }
       if (targets.length === 0) continue;
-      if (targets.length > 1) {
-        // A unique structural locator remains compatible. Duplicated ids across shadow roots need identity.
+      // A duplicated key may now have only one unblocked peer. Keep the other clues before choosing it.
+      if (targets.length > 1 || (resolution.blockedByModal && identities.some(identity => identity !== candidate))) {
         let narrowed = candidate;
-        for (const identity of identities) narrowed = narrowed.and(identity);
-        targets = (await resolveFillTargets(narrowed, references)).targets;
+        for (const identity of identities) if (identity !== candidate) narrowed = narrowed.and(identity);
+        const scoped = await resolveFillTargets(narrowed, references);
+        targets = scoped.targets;
+        if (!targets.length && (scoped.blockedByModal || resolution.blockedByModal)) throw new Error('FILL: ' + MODAL_BLOCKED);
         if (targets.length !== 1) throw new Error('FILL: locator 无法确定唯一编辑目标，请补充名称或定位信息');
       }
       chosen = targets[0];
@@ -625,7 +627,9 @@ export async function fillOnPage(page: Page | Frame, loc: Locator, value: string
 
     // Commit to one located target before dispatch. A rejected action can already have changed the app.
     if (chosen.kind === 'native') {
-      await chosen.element.fill(value, { timeout: 1500 });
+      const field = await references.evaluateHandle((state, index) => state.fields[index], chosen.referenceIndex!);
+      retained.push(field);
+      await fillPinnedField(field, value);
       return;
     }
     if (chosen.referenceIndex === undefined) throw new Error('FILL: 未保留原 EditContext 编辑目标');
@@ -669,9 +673,9 @@ export async function fillOnPage(page: Page | Frame, loc: Locator, value: string
 
 type EditContextBuffer = { text: string; updateSelection(start: number, end: number): void };
 type FillReference = { host: Element; context: EditContextBuffer; owner: Element | null; document: Document };
-type FillReferences = { targets: FillReference[] };
+type FillReferences = { targets: FillReference[]; fields: HTMLElement[] };
 type FillTarget = { element: PwLocator; kind: 'native' | 'edit-context'; renderedOwner?: true; referenceIndex?: number };
-type FillResolution = { targets: FillTarget[]; refusedZeroEditContext: boolean };
+type FillResolution = { targets: FillTarget[]; refusedZeroEditContext: boolean; blockedByModal: boolean };
 
 /** Preserve an identified EditContext's read failure across the candidate-fallback boundary. */
 class EditContextReadError extends Error {
@@ -729,8 +733,11 @@ function checkFillEditContext(subject: Element | FillReference, options: {
 
 /** Resolve and deduplicate editing hosts in one read; several matching child spans can share one editor. */
 async function resolveFillTargets(candidate: PwLocator, references: import('playwright').JSHandle<FillReferences>): Promise<FillResolution> {
-  const resolved = await candidate.evaluateAll((nodes, state) => {
+  const resolved = await candidate.evaluateAll((nodes, { state, scope }) => {
     state.targets = [];
+    state.fields = [];
+    const modal = (0, eval)(scope)(document);
+    let blockedByModal = false;
     // Unnamed callbacks stay self-contained when tsx serializes this function for the renderer.
     // A named local arrow would reference esbuild's Node-side __name helper in browser code.
     const matches = nodes.map((node, index) => {
@@ -743,10 +750,10 @@ async function resolveFillTargets(candidate: PwLocator, references: import('play
           return { host: current, context, index, depth, kind: 'edit-context' as const, blocked, zeroWidth: current.getBoundingClientRect().width === 0 };
         }
         const tag = current.tagName;
-        if (tag === 'INPUT' || tag === 'TEXTAREA') return blocked ? null : { host: current, index, depth, kind: 'native' as const, blocked: false, zeroWidth: false };
+        if (tag === 'INPUT' || tag === 'TEXTAREA') return { host: current, index, depth, kind: 'native' as const, blocked, zeroWidth: false };
         // Playwright fills an associated input when the locator names its label.
         const control = tag === 'LABEL' ? (current as HTMLLabelElement).control : null;
-        if (control?.tagName === 'INPUT' || control?.tagName === 'TEXTAREA') return blocked ? null : { host: control, index, depth, kind: 'native' as const, blocked: false, zeroWidth: false };
+        if (control?.tagName === 'INPUT' || control?.tagName === 'TEXTAREA') return { host: control, index, depth, kind: 'native' as const, blocked, zeroWidth: false };
         if (current.isContentEditable) {
           while (current.parentElement?.isContentEditable) {
             current = current.parentElement;
@@ -756,7 +763,7 @@ async function resolveFillTargets(candidate: PwLocator, references: import('play
               return { host: current, context: parentContext, index, depth, kind: 'edit-context' as const, blocked, zeroWidth: current.getBoundingClientRect().width === 0 };
             }
           }
-          return blocked ? null : { host: current, index, depth, kind: 'native' as const, blocked: false, zeroWidth: false };
+          return { host: current, index, depth, kind: 'native' as const, blocked, zeroWidth: false };
         }
         current = current.parentElement;
         depth++;
@@ -768,6 +775,10 @@ async function resolveFillTargets(candidate: PwLocator, references: import('play
     const unique: Array<{ index: number; depth: number; kind: 'native' | 'edit-context'; zeroWidth: boolean; referenceIndex?: number }> = [];
     for (const target of matches) {
       if (!target) continue;
+      if (!modal.allows(target.host) || !modal.allows(nodes[target.index])) {
+        blockedByModal = true;
+        continue;
+      }
       if (target.blocked) {
         if (target.kind === 'edit-context' && target.zeroWidth) refusedZeroEditContext = true;
         continue;
@@ -780,11 +791,14 @@ async function resolveFillTargets(candidate: PwLocator, references: import('play
         while (owner && (owner.getAttribute('role') || '').toLowerCase() !== 'code') owner = owner.parentElement;
         referenceIndex = state.targets.length;
         state.targets.push({ host: target.host, context: target.context as EditContextBuffer, owner, document: target.host.ownerDocument });
+      } else {
+        referenceIndex = state.fields.length;
+        state.fields.push(target.host as HTMLElement);
       }
       unique.push({ index: target.index, depth: target.depth, kind: target.kind, zeroWidth: target.zeroWidth, referenceIndex });
     }
-    return { unique, refusedZeroEditContext };
-  }, references);
+    return { unique, refusedZeroEditContext, blockedByModal };
+  }, { state: references, scope: MODAL_SCOPE_SOURCE });
   const targets: FillTarget[] = [];
   let refusedZeroEditContext = resolved.refusedZeroEditContext;
   for (const match of resolved.unique) {
@@ -802,7 +816,7 @@ async function resolveFillTargets(candidate: PwLocator, references: import('play
       throw error;
     }
   }
-  return { targets, refusedZeroEditContext };
+  return { targets, refusedZeroEditContext, blockedByModal: resolved.blockedByModal };
 }
 
 /**

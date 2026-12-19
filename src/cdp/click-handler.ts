@@ -1,4 +1,5 @@
 import { UnconfirmedActionError } from './action-outcome';
+import { MODAL_SCOPE_SOURCE } from './modal-scope';
 
 /** ARIA interaction roles recognized by both recording and pointer hit testing. */
 export const ACTION_ROLES_SOURCE = `
@@ -59,6 +60,10 @@ export const DISCLOSURE_OWNER = `el => {
 /** Find a point owned by the subject, even when its center belongs to a nested action. */
 function ownedClickPointSource(requireCardHandler: boolean): string {
   return `el => {
+  const scope = (${MODAL_SCOPE_SOURCE})(el.ownerDocument);
+  scope.require(el);
+  // The browser forwards a label click to its associated control, even outside the dialog.
+  if (scope.active) scope.require(el.closest('label')?.control);
   ${CLICK_SUBJECT_SOURCE}
   ${requireCardHandler ? "if (!hasClickHandler(el)) throw new Error('CLICK: 卡片点击处理已失效');" : ''}
   if (!el.isConnected || Element.prototype.matches.call(el, ':disabled')) throw new Error('CLICK: 目标已脱离或已禁用');

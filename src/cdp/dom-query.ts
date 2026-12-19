@@ -1,3 +1,4 @@
+import { MODAL_SCOPE_SOURCE } from './modal-scope';
 import { hasLongExactCaption, LONG_CAPTION_SUBJECT_SOURCE } from './long-caption';
 import type { Locator } from '../types/step';
 import { EDIT_CONTEXT_VISUAL_OWNER_SOURCE } from './edit-context-visual-owner';
@@ -229,8 +230,9 @@ const VISIBILITY_SOURCE = String.raw`
 const READ_HELPERS = String.raw`
   ${EDIT_CONTEXT_VISUAL_OWNER_SOURCE}
   ${ELEMENT_NAME_SOURCE}
+  const modal = (${MODAL_SCOPE_SOURCE})(document);
   // Native matching includes inherited fieldset state and the first legend exception.
-  const enabledOf = (el) => !Element.prototype.matches.call(el, ':disabled')
+  const enabledOf = (el) => modal.allows(el) && !Element.prototype.matches.call(el, ':disabled')
     && el.getAttribute('aria-disabled')?.toLowerCase() !== 'true';
   ${VISIBILITY_SOURCE}
 `;
@@ -324,13 +326,14 @@ export function hasExactClickSubject(locator: Locator): boolean {
 }
 
 /** Resolve once per inspection, using the same action subject for pointer hits and their picture. */
-export function exactClickOperationSource(locator: Locator, operation: string): string {
-  if (!hasLongExactCaption(locator)) return elementOperationSource(locator, operation, { scopedExactText: true, visibleButton: true });
+export function exactClickOperationSource(locator: Locator, operation: string, modalScope = true): string {
+  if (!hasLongExactCaption(locator)) return elementOperationSource(locator, operation, { modalScope, scopedExactText: true, visibleButton: true });
   return `(() => {
     const loc = ${JSON.stringify(locator)};
     ${DISCLOSURE_SUMMARY_SOURCE}
     ${READ_HELPERS}
     ${RENDERED_TEXT_SOURCE}
+    const limitToModal = ${modalScope};
     ${LONG_CAPTION_SUBJECT_SOURCE}
     const el = subject;
     ${operation}
@@ -339,7 +342,7 @@ export function exactClickOperationSource(locator: Locator, operation: string): 
 
 /** Keep recorded-button recovery and exact captions, but require every other crop clue to agree. */
 export function imageElementSource(locator: Locator, operation: string): string {
-  if (hasExactClickSubject(locator)) return exactClickOperationSource(locator, operation);
+  if (hasExactClickSubject(locator)) return exactClickOperationSource(locator, operation, false);
   return elementOperationSource(locator, operation, {
     requireUnique: true, strictIdentity: true, visibleSemanticOnly: true, intersectXPath: true,
   });
@@ -367,12 +370,15 @@ function identityMatcherSource(exact: boolean): string {
 export const VISIBLE_ROLE_CLICK_SOURCE = `nodes => {
   ${VISIBILITY_SOURCE}
   const visible = visibilityForPass();
-  let subject = null;
+  const modal = (${MODAL_SCOPE_SOURCE})(document);
+  let subject = null, background = null;
   for (const node of nodes) {
     if (!visible(node)) continue;
+    if (!modal.allows(node)) { background = node; continue; }
     if (subject) throw new Error('LOCATOR_AMBIGUOUS: 角色和名称匹配多个可见控件');
     subject = node;
   }
+  if (!subject) modal.require(background);
   if (!subject) throw new Error('CLICK: 未找到角色和名称匹配的可见控件');
   return subject;
 }`;
@@ -384,7 +390,10 @@ export function componentClickSource(locator: Locator): string {
     ${DISCLOSURE_SUMMARY_SOURCE}
     ${ELEMENT_NAME_SOURCE}
     ${identityMatcherSource(false)}
-    const matches = nodes.filter(matchesIdentity);
+    const modal = (${MODAL_SCOPE_SOURCE})(document);
+    const candidates = nodes.filter(matchesIdentity);
+    const matches = candidates.filter(modal.allows);
+    if (!matches.length) modal.require(candidates[0]);
     if (matches.length > 1) throw new Error('LOCATOR_AMBIGUOUS: CSS 匹配多个元素');
     const el = matches[0];
     if (!el || el.getAttribute('aria-hidden') === 'true' || el.hasAttribute('inert')) throw new Error('CLICK: 未找到可操作的元素');
@@ -396,6 +405,8 @@ export function componentClickSource(locator: Locator): string {
 export function elementOperationSource(locator: Locator, operation: string, options?: {
   /** Enforce every semantic constraint even on a single structural match, without recorded-button fallback. */
   strictIdentity?: boolean;
+  /** Filter semantic actions to the current modal. Explicitly blocked destinations may never be redirected. */
+  modalScope?: boolean;
   /** For element crops, combine XPath with the other clues before checking uniqueness. */
   intersectXPath?: boolean;
   requireUnique?: boolean; scopedExactText?: boolean; readRenderedText?: boolean; visibleButton?: boolean; visibleSemanticOnly?: boolean;
@@ -422,40 +433,44 @@ export function elementOperationSource(locator: Locator, operation: string, opti
       ${options?.nativeCssClick ? `
         // Keep the original cross-component requirement through hover, even if a neighbour disappears.
         if (candidates.some(node => node.getRootNode() !== candidates[0].getRootNode())) requireIdentity = true;
-        if (requireIdentity) return candidates.filter(matchesIdentity);
+        if (requireIdentity || (modal.active && candidates.length > 1)) return candidates.filter(matchesIdentity);
         return candidates[0]?.getRootNode() === document ? candidates.slice(0, 1) : candidates;
       ` : ''}
       // Older CSS paths can stand alone; a scoped exact label must still identify even a single candidate.
       return ${exact ? 'candidates.filter(node => visibleOf(node) && matchesIdentity(node))'
         : 'candidates.length > 1 ? candidates.filter(matchesIdentity) : candidates'};
     }`};
+    // Resolve identity before scope. A unique background locator cannot be substituted with a foreground peer.
+    const inScope = candidates => {
+      ${options?.modalScope ? `
+        const allowed = candidates.filter(modal.allows);
+        if (!allowed.length) modal.require(candidates[0]);
+        return allowed;
+      ` : 'return candidates;'}
+    };
     if (loc.xpath) {
       const xpath = loc.xpath.startsWith('xpath=') ? loc.xpath.slice(6) : loc.xpath;
       if (requireUnique) {
         const matches = document.evaluate(xpath, document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
+        let nodes = Array.from({ length: matches.snapshotLength }, (_, i) => matches.snapshotItem(i));
         ${options?.intersectXPath ? `
           const scoped = loc.css ? new Set(cssCandidates(loc.css)) : null;
-          for (let i = 0; i < matches.snapshotLength; i++) {
-            const node = matches.snapshotItem(i);
-            if (node.nodeType !== 1 || (scoped && !scoped.has(node)) || !matchesIdentity(node)) continue;
-            if (el) throw new Error('LOCATOR_AMBIGUOUS: XPath 与其他定位条件仍匹配多个元素');
-            el = node;
-          }
-        ` : `
-          if (matches.snapshotLength > 1) throw new Error('LOCATOR_AMBIGUOUS: XPath 匹配多个元素');
-          el = matches.snapshotItem(0);
-        `}
+          nodes = nodes.filter(node => node.nodeType === 1 && (!scoped || scoped.has(node)) && matchesIdentity(node));
+        ` : options?.modalScope ? 'if (modal.active && nodes.length > 1) nodes = nodes.filter(matchesIdentity);' : ''}
+        const allowed = inScope(nodes);
+        if (allowed.length > 1) throw new Error('LOCATOR_AMBIGUOUS: XPath${options?.intersectXPath ? ' 与其他定位条件仍' : ' '}匹配多个元素');
+        el = allowed[0] || null;
       } else {
         el = document.evaluate(xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
       }
     } else if (loc.css) {
-      const matches = matchingCssCandidates();
+      const matches = inScope(matchingCssCandidates());
       if (matches.length > 1) throw new Error('LOCATOR_AMBIGUOUS: CSS 匹配多个元素');
       el = matches[0] || null;
     } else {
       const findMatch = (selector) => {
         let found = null;
-        let hidden = null;
+        let hidden = null, background = null;
         const visibleForRead = ${options?.preferVisibleSemantic ? 'visibilityForPass()' : 'null'};
         for (const root of roots) for (const candidate of root.querySelectorAll(selector)) {
           if (!matchesIdentity(candidate)${options?.visibleSemanticOnly ? options.includeEditContextOwner
@@ -464,11 +479,15 @@ export function elementOperationSource(locator: Locator, operation: string, opti
             if (!hidden) hidden = candidate;
             continue;
           }
+          if (!modal.allows(candidate)) {
+            if (!background) background = candidate;
+            continue;
+          }
           if (!requireUnique) return candidate;
           if (found) throw new Error('LOCATOR_AMBIGUOUS: 语义定位匹配多个元素');
           found = candidate;
         }
-        return found || hidden;
+        return found || background || hidden;
       };
       el = findMatch('*');
       // Old name-only locators may use a form key. A genuine accessible name always takes priority.
@@ -478,6 +497,7 @@ export function elementOperationSource(locator: Locator, operation: string, opti
       }
     }
     ${options?.strictIdentity ? 'if (el && (el.nodeType !== 1 || !matchesIdentity(el))) el = null;' : ''}
+    ${options?.modalScope ? 'modal.require(el);' : ''}
     const visualStateOf = (node) => {
       const rect = node.getBoundingClientRect();
       const owner = editContextVisualOwnerOf(node);

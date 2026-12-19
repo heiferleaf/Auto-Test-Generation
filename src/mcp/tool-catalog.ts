@@ -100,7 +100,7 @@ export const TOOL_DEFS: ToolDef[] = [
   {
     name: 'page.snapshot',
     description:
-      '当前已挂载的候选控件。text 是至多 200 个 UTF-16 码元的预览；同前缀条目可能相同。可用 page.screenshot 核实可见差异，在软件显示下批条目后再次观察。可选 targetId，省略或 null 使用当前目标。',
+      '当前已挂载的候选控件。原生模态对话框后的控件可见时仍为 enabled=false。自绘遮罩需另查，执行整稿前确认首步可用。text 是至多 200 个 UTF-16 码元的预览；同前缀条目可能相同。可用 page.screenshot 核实可见差异，在软件显示下批条目后再次观察。可选 targetId，省略或 null 使用当前目标。',
     inputSchema: obj({
       targetId: { type: ['string', 'null'], description: 'list_targets 的 id；省略/null=当前页' },
     }),

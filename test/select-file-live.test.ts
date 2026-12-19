@@ -206,6 +206,82 @@ function draftSuite(engine: string) {
     expect(await evidence()).toEqual({ ...attached, count: 1, text: 'zeta.txt=blue paper' });
   }, 20_000);
 
+  async function showAttachments(mode: 'show' | 'showModal', hidden = false) {
+    await page.setContent(`<title>Local draft preview</title>
+      <meta http-equiv="Content-Security-Policy" content="connect-src 'none'; form-action 'none'">
+      <input id="attachments" type="file" aria-label="Proof">
+      <dialog><input id="proof" type="file" aria-label="Proof"><button id="publish">Publish</button></dialog>
+      <output></output>`);
+    await page.evaluate(({ mode, hidden }) => {
+      document.getElementById('attachments')!.hidden = hidden;
+      const panel = document.querySelector('dialog')!;
+      const log = document.querySelector('output')!;
+      for (const type of ['input', 'change', 'click']) document.addEventListener(type, event => {
+        if (type === 'click') event.preventDefault();
+        log.append((event.target as Element).id + ':' + type + '\n');
+      }, true);
+      panel[mode]();
+      new MutationObserver(() => log.append('dialog:toggle\n')).observe(panel, { attributeFilter: ['open'] });
+    }, { mode, hidden });
+  }
+
+  const attachmentState = () => page.evaluate(async () => {
+    const filesAt = (id: string) => Promise.all(Array.from(
+      document.querySelector<HTMLInputElement>('#' + id)!.files!, async file => file.name + '=' + await file.text(),
+    ));
+    return {
+      open: document.querySelector('dialog')!.open, modal: !!document.querySelector('dialog:modal'),
+      background: await filesAt('attachments'), foreground: await filesAt('proof'),
+      events: document.querySelector('output')!.textContent!.split('\n').filter(Boolean),
+    };
+  });
+  const untouched = { open: true, modal: true, background: [], foreground: [], events: [] };
+  const background = { css: '#attachments' };
+  const dispatched = /已(?:经)?(?:发出|发送|派发|上传|交接|提交|触发)|结果(?:未确认|不确定|未知)|(?:was|already) dispatched|(?:outcome|result).{0,16}(?:unknown|uncertain|unconfirmed)/i;
+  async function deliver(locator: { css: string } | { xpath: string }, ref: string, ...next: object[]) {
+    const body = script({ ...attach([ref]), locator }, ...next);
+    expect(await call('script.open', { script: body })).toMatchObject({ opened: true });
+    return call<Receipt>('actions.execute_steps', { script: body, includeProgress: true });
+  }
+
+  it.each([false, true])('blocks background file delivery under a modal (hidden=%s) before Publish', async hidden => {
+    await showAttachments('showModal', hidden);
+    expect(await attachmentState()).toEqual(untouched);
+    const result = await deliver(background, files[0], click('publish'));
+    expect.soft(await attachmentState()).toEqual(untouched);
+    expect(result).toMatchObject({
+      ok: false, failedStepId: 'attach-proof', progress: { 'attach-proof': 'fail' },
+      error: expect.stringMatching(/模态|弹窗|弹框|对话框|弹出窗口|modal|dialog/i),
+    });
+    expect(result.error).not.toMatch(dispatched);
+    expect(result.progress?.publish).not.toBe('pass');
+  }, 20_000);
+
+  it.each([
+    { css: 'input[aria-label="Proof"]' },
+    { xpath: '//input[@aria-label="Proof"]' },
+  ])('delivers to the modal only for %j, then restores the background after close', async locator => {
+    await showAttachments('showModal');
+    const result = await deliver(locator, files[1]);
+    expect(result, result.error).toMatchObject({ ok: true });
+    const front = { ...untouched, foreground: ['备注.txt=测试附件'], events: ['proof:input', 'proof:change'] };
+    expect(await attachmentState()).toEqual(front);
+    await page.locator('dialog').evaluate(dialog => (dialog as HTMLDialogElement).close());
+    expect(await deliver(background, files[0])).toMatchObject({ ok: true });
+    expect(await attachmentState()).toEqual({
+      ...front, open: false, modal: false, background: ['zeta.txt=blue paper'],
+      events: [...front.events, 'dialog:toggle', 'attachments:input', 'attachments:change'],
+    });
+  }, 20_000);
+
+  it('allows actual background file delivery alongside a non-modal panel', async () => {
+    await showAttachments('show');
+    expect(await deliver(background, files[0])).toMatchObject({ ok: true });
+    expect(await attachmentState()).toEqual({
+      ...untouched, modal: false, background: ['zeta.txt=blue paper'], events: ['attachments:input', 'attachments:change'],
+    });
+  }, 20_000);
+
   it.each([
     { scenario: 'ambiguous', css: 'input[type=file]' },
     { scenario: 'disabled', css: '#attachments' },

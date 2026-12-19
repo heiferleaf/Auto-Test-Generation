@@ -50,19 +50,28 @@ describe('independent opt-in rendered browser fidelity', () => {
   it.runIf(enabled)('never dispatches another fill after a real write succeeds and its action promise rejects', async () => {
     const page = await browser!.newPage();
     let successfulWrites = 0;
+    let redispatches = 0;
     try {
       await page.setContent('<input aria-label="Controlled field" data-testid="controlled" value="original"><input aria-label="Other field" value="untouched">');
       await page.evaluate(() => { (window as any).writes = 0; document.addEventListener('input', () => (window as any).writes++); });
       const mutations = new Set(['fill', 'type', 'press', 'pressSequentially', 'insertText', 'evaluate']);
-      const locators = new Set(['locator', 'getByRole', 'getByText', 'getByTestId', 'getByLabel', 'getByPlaceholder', 'first', 'last', 'nth', 'filter']);
+      const syncTargets = new Set(['locator', 'getByRole', 'getByText', 'getByTestId', 'getByLabel', 'getByPlaceholder', 'first', 'last', 'nth', 'filter', 'asElement']);
+      const asyncTargets = new Set(['elementHandle', 'elementHandles', 'evaluateHandle', 'getProperty', '$', '$$', 'waitForSelector', 'all']);
       // Inject an observation error only after the browser really emits input. The DOM remains live,
       // so an implementation that catches and falls back can produce measurable duplicate writes.
-      const wrap = (object: any): any => new Proxy(object, { get(current, key) {
+      const wrap = (object: any): any => object === null ? null : new Proxy(object, { get(current, key) {
         const value = Reflect.get(current, key);
         if (key === 'keyboard') return wrap(value);
         if (typeof value !== 'function') return value;
-        if (locators.has(String(key))) return (...args: unknown[]) => wrap(value.apply(current, args));
+        if (syncTargets.has(String(key))) return (...args: unknown[]) => wrap(value.apply(current, args));
+        // Pinning a locator resolves asynchronously. Keep observing the returned element, too.
+        if (asyncTargets.has(String(key))) return async (...args: unknown[]) => {
+          const target = await value.apply(current, args);
+          return Array.isArray(target) ? target.map(wrap) : wrap(target);
+        };
         if (mutations.has(String(key))) return async (...args: unknown[]) => {
+          // A second action can fail before emitting input. Read-only evaluation remains allowed.
+          if (successfulWrites > 0 && key !== 'evaluate') redispatches++;
           const before = await page.evaluate(() => (window as any).writes);
           const result = await value.apply(current, args);
           const after = await page.evaluate(() => (window as any).writes);
@@ -73,6 +82,7 @@ describe('independent opt-in rendered browser fidelity', () => {
       } });
       await expect(fillOnPage(wrap(page), { testId: 'controlled', name: 'Controlled field', role: 'textbox' }, 'replacement')).rejects.toThrow('POST_DISPATCH_OBSERVATION_ERROR');
       expect.soft(successfulWrites).toBe(1);
+      expect.soft(redispatches).toBe(0);
       expect.soft(await page.evaluate(() => (window as any).writes)).toBe(1);
       expect.soft(await page.getByTestId('controlled').inputValue()).toBe('replacement');
       expect.soft(await page.getByRole('textbox', { name: 'Other field' }).inputValue()).toBe('untouched');

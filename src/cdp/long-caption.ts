@@ -30,7 +30,7 @@ export const LONG_CAPTION_SUBJECT_SOURCE = String.raw`
     }
     return separateLine.get(action);
   };
-  let subject = null;
+  let subject = null, blockedCaption = null;
   function visitCaption(el, enclosingAction) {
     const action = ownsAction(el) ? el : enclosingAction;
     let children = el.shadowRoot?.childNodes || el.childNodes;
@@ -56,12 +56,16 @@ export const LONG_CAPTION_SUBJECT_SOURCE = String.raw`
     if (action && action !== subject && hasTitle && !hasIndependentText
       && (hasDirectText || titleBranches > 1 || el === action || isHeading(el))
       && renderedTextOf(el) === loc.text && hasCompleteCaption(el, action) && visibleOf(action)) {
-      if (subject) throw new Error('LOCATOR_AMBIGUOUS: 多个可操作对象具有相同的可见标题');
-      subject = action;
+      if (limitToModal && !modal.allows(action)) blockedCaption = action;
+      else {
+        if (subject) throw new Error('LOCATOR_AMBIGUOUS: 多个可操作对象具有相同的可见标题');
+        subject = action;
+      }
     }
     // A hidden secondary control contributes no visible text to its parent's caption.
     const nestedTitle = action !== enclosingAction && enclosingAction && hasTitle && renderedTextOf(el).trim() !== '';
     return { owned: action === enclosingAction && hasTitle, independent: hasIndependentText || nestedTitle };
   }
   visitCaption(document.documentElement, null);
+  if (!subject) modal.require(blockedCaption);
 `;

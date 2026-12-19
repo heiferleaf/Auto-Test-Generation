@@ -281,6 +281,15 @@
 - [空闲开销](../../test/independent-record-idle.test.ts)用页面自有监听和定时器作对照，跨两轮检查根节点扫描和点击次数。[工作台录制](../../test/independent-cfg-append-cost.test.ts)从操作入口核对平铺追加、已挂载节点复用、输入合并、选中、逐步配图和最终稿。统计的是 DOM 挂载量，不代表全部录制耗时。
 - 这些用例使用受控页面，部分路径经过真实本地 WS 和 stdio。不能据此推断其它渲染器的转发行为或所有软件的运行成本。
 
+## 原生模态和操作对象
+
+对照 [UC-02](../requirements/requirements.md) 和 [设计 §5.47](../design/electron-coverage-and-replay.md)。在独立 Chromium 设置 `GENERIC_OBSERVATION_LIVE=1` 和 `INDEPENDENT_CHROME_EXE`，运行 `npm.cmd test -- test/modal-observation.browser.test.ts test/modal-operation.browser.test.ts test/select-file-live.test.ts --maxWorkers=1 --minWorkers=1`。附件组另有受控 Electron 开关。统计时将关闭开关的测试单列。
+
+- [观察](../../test/modal-observation.browser.test.ts)对照真实指针命中、快照和单对象结果。背景可以可见，同时应标为未启用。对照并排面板、普通对话框、层叠次序、关闭恢复和宿主对子页的影响。
+- [操作](../../test/modal-operation.browser.test.ts)走公开 MCP。在前后两层设置同名、异名和仍然歧义的控件。检查实际字段、回执、事件顺序和次数、框体开关、失败步骤及后继步骤。覆盖在悬停、聚焦和输入期间新出现的弹窗。拒绝动作不能靠暂时关闭弹窗实现，也不能把按下前失败误报为已提交。
+- [文件](../../test/select-file-live.test.ts)用合成附件区分前后两个上传控件。核对文件名、内容、输入与变更事件，确认失败时没有继续发布。用非模态和关闭后的正常交接排除一律拒绝。
+- 模型复核用同一份旧稿和新版本的空班次，先验证自主探索及整稿执行，再核对交付稿能否从全新初态完成同一批业务。两次各自检查重复执行前后的业务记录。仅凭工具成功或步骤全部变绿无法证明没有漏掉写入。
+
 ## 测试本身的复核
 
 独立审计只读需求和测试，筛查了与 Git 版本 `9a000cd` 同一范围的 220 份测试文件和 51 份配套代码。下表是深入阅读后识别的可漏判场景。它们限定测试能支持的结论，不单凭这些推演认定软件已经发生同类故障。

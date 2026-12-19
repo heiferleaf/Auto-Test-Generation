@@ -23,5 +23,5 @@ export function nativeSelectSource(locator: Locator, option: string, options?: S
     el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
     el.dispatchEvent(new Event('change', { bubbles: true }));
     return selected.value;
-  `, { requireUnique: true, visibleSemanticOnly: true });
+  `, { modalScope: true, requireUnique: true, visibleSemanticOnly: true });
 }

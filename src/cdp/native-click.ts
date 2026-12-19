@@ -1,5 +1,5 @@
 import type { Locator } from '../types/step';
-import { cssCandidatesSource, elementOperationSource, exactClickOperationSource, hasExactClickSubject } from './dom-query';
+import { elementOperationSource, exactClickOperationSource, hasExactClickSubject } from './dom-query';
 import { CLICK_HANDLER_SOURCE, DISCLOSURE_OWNER, DISCLOSURE_SUMMARY_SOURCE, ELEMENT_CLICK_POINT_SOURCE } from './click-handler';
 import { locatorToSelector } from './targets';
 
@@ -14,29 +14,15 @@ export function nativeClickSubjectSource(loc: Locator, operation: string): strin
 }
 
 function readNativeSubject(loc: Locator, operation: string): string {
-  if (semanticRole(loc)) return elementOperationSource(loc, operation, { requireUnique: true, visibleSemanticOnly: true });
+  if (semanticRole(loc)) return elementOperationSource(loc, operation, { modalScope: true, requireUnique: true, visibleSemanticOnly: true });
   if (hasExactClickSubject(loc)) return exactClickOperationSource(loc, operation);
-  if (loc.css && !loc.xpath) {
-    return elementOperationSource(loc, `
-      if (!el || el.getAttribute('aria-hidden') === 'true' || el.hasAttribute('inert')) throw new Error('CLICK: 未找到可操作的元素');
-      el = (${DISCLOSURE_OWNER})(el) || el;
-      ${operation}
-    `, { nativeCssClick: true });
-  }
-  const { selector, useXpath } = locatorToSelector(loc);
-  const query = JSON.stringify(selector);
-  return `(() => {
-    let match = ${useXpath ? `document.evaluate(${query}, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue`
-      : `document.querySelector(${query})`};
-    ${useXpath ? '' : `if (!match) {
-      const matches = (${cssCandidatesSource(true)})(${query});
-      if (matches.length > 1) throw new Error('CLICK: CSS 匹配多个元素');
-      match = matches[0];
-    }`}
-    if (!match) throw new Error('CLICK: 未找到元素');
-    const el = (${DISCLOSURE_OWNER})(match) || match;
+  // Preserve legacy selectors while sharing the modal and shadow-root policy with other actions.
+  const query = loc.css || loc.xpath ? loc : { css: locatorToSelector(loc).selector };
+  return elementOperationSource(query, `
+    if (!el || el.getAttribute('aria-hidden') === 'true' || el.hasAttribute('inert')) throw new Error('CLICK: 未找到可操作的元素');
+    el = (${DISCLOSURE_OWNER})(el) || el;
     ${operation}
-  })()`;
+  `, { modalScope: true, nativeCssClick: true, requireUnique: !!loc.xpath });
 }
 
 export function nativeClickPointReader(loc: Locator): string {

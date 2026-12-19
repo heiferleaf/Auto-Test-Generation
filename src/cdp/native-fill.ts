@@ -76,5 +76,5 @@ export function nativeFillSource(locator: Locator, value: string): string {
       }
       if (!el.isConnected || actual !== value) throw new Error('FILL: 输入已派发，目标最终内容与期望不符，未重试');
     });
-  `, { requireUnique: true, visibleSemanticOnly: true });
+  `, { modalScope: true, requireUnique: true, visibleSemanticOnly: true });
 }
