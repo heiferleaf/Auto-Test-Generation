@@ -1,0 +1,8 @@
+# Project-local MCP. Open Codex in this repository (or a child directory).
+# npm resolves package.json upwards and runs the script from the package root.
+# --silent keeps npm lifecycle banners off the JSON-RPC stdout stream.
+[mcp_servers.electron-auto-test]
+command = "npm"
+args = ["--silent", "run", "mcp"]
+# The workbench waits up to 15 minutes for playback. Allow its result to reach the client.
+tool_timeout_sec = 930
