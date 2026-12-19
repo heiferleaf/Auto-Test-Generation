@@ -1,3 +1,4 @@
+import { StepTrace } from './step-trace';
 import { randomUUID } from 'node:crypto';
 import type { KernelAdapter, RunSceneOptions } from './kernel-adapter';
 import { CdpError } from '../cdp/adapter';
@@ -40,7 +41,7 @@ export class KernelSession {
   load(script: Script): void { this.assertIdle(); this.state.script = script; this.state.run = undefined; this.emit('load-script', script); this.publish(); }
 
   async playback(
-    script: Script, fromStepId?: string, kind: SharedRun['kind'] = 'script', includeProgress = false,
+    script: Script, fromStepId?: string, kind: SharedRun['kind'] = 'script', receipt: boolean | 'trace' = false,
     plan?: ReadonlyMap<string, RunSceneOptions>,
   ) {
     this.assertIdle();
@@ -50,6 +51,7 @@ export class KernelSession {
     }
     validateRunnableScript(script, fromStepId);
     return withRootRun(this.adapter, async () => {
+      const trace = kind === 'script' && receipt === 'trace' ? new StepTrace() : undefined;
       const run: SharedRun = { id: randomUUID(), kind, status: 'running', fromStepId, steps: Object.create(null) };
       this.state.mode = 'running'; this.state.run = run;
       const shots: Script['shots'] = kind === 'script' ? Object.assign(Object.create(null), script.shots ?? {}) : undefined;
@@ -60,9 +62,10 @@ export class KernelSession {
       while (stack.length) { const step = stack.pop()!; index.set(step.id, step); stack.push(...(step.children ?? [])); }
       this.publish();
       try {
-        const result = await this.adapter.playback(script, async (stepId, status) => {
+        const result = await this.adapter.playback(script, async (stepId, status, decision) => {
           if (this.state.run !== run || run.status !== 'running') return;
           run.steps[stepId] = status;
+          trace?.record(stepId, status, decision);
           const step = index.get(stepId);
           const progress = { runId: run.id, stepId, status };
           if (!shots || !step || !isLeafStep(step)) {
@@ -115,7 +118,9 @@ export class KernelSession {
         if (result.error) run.error = run.error ? `${result.error}；${run.error}` : result.error;
         if (!result.ok && result.failedStepId) run.failure = await this.failureScene(script, result.failedStepId, subject);
         // Bind the reply to its own completed run before publishing idle to the next caller.
-        return includeProgress && kind === 'script' ? { ...result, runId: run.id, progress: { ...run.steps } } : result;
+        if (!receipt || kind !== 'script') return result;
+        const progress = { ...run.steps };
+        return { ...result, runId: run.id, progress, ...(trace ? { trace: trace.snapshot() } : {}) };
       } catch (error) {
         run.status = 'unknown'; run.error = error instanceof Error ? error.message : String(error);
         throw error;

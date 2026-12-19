@@ -17,7 +17,7 @@ import { importScript as loadScriptJson } from '../script/io';
 import { KernelSession } from '../session/kernel-session';
 import type { KernelAdapter, RunSceneOptions } from '../session/kernel-adapter';
 
-type RpcReq = { id: number; method: keyof UiKernel | 'loadScript' | 'session.state' | 'refreshTargets' | 'snapshotTarget' | 'readText'; args: unknown[] };
+type RpcReq = { id: number; method: keyof UiKernel | 'loadScript' | 'session.state' | 'refreshTargets' | 'snapshotTarget' | 'readText' | 'playbackTrace'; args: unknown[] };
 type RpcRes = { id: number; ok: true; result?: unknown } | { id: number; ok: false; error: string };
 /** 服务端主动推送消息（非请求/响应），用于录制增量事件、运行进度等。 */
 type WsEvent = { type: 'event'; event: string; data: unknown };
@@ -248,7 +248,7 @@ export function attachKernelBridge(
           send({ id: req.id, ok: true, result: { ok: true } });
           return;
         }
-        if (method === 'playback') {
+        if (method === 'playback' || method === 'playbackTrace') {
           // 运行全部 / 从此处运行（R3 / spec §2.7）：函数不可跨 WS 传递，故在桥端注册进度回调，
           // 用 R1 的单向推送通道把每步 running/pass/fail 下发给浏览器端。
           // 必须走专门分支（同 startRecording），不能落到下方通用 fn.apply。
@@ -257,9 +257,14 @@ export function attachKernelBridge(
           const args = sanitizeArgs(req.args as unknown[]);
           const script = assertRunnableScript(args[0]);
           // fromStepId 可选（第 2 参）；跨 WS 的 undefined 经 JSON 变 null，统一还原。
-          const fromStepId = args[1] === null || args[1] === undefined ? undefined : String(args[1]);
+          const fromStepId = args[1] ?? undefined;
+          if (fromStepId !== undefined && (typeof fromStepId !== 'string' || !fromStepId.trim())) {
+            throw new Error('fromStepId 必须是脚本中存在的非空步骤 ID');
+          }
           const { kind, includeProgress, plan } = playbackOptions(args[2]);
-          const res = await session.playback(script, fromStepId, kind, includeProgress, plan);
+          const res = method === 'playbackTrace'
+            ? await session.playback(script, fromStepId, 'script', 'trace')
+            : await session.playback(script, fromStepId, kind, includeProgress, plan);
           send({ id: req.id, ok: true, result: res });
           return;
         }

@@ -182,7 +182,8 @@ export const TOOL_DEFS: ToolDef[] = [
     description: '执行整份 Script，遵守步骤的 target，可按需返回本次运行的步骤状态。' + SCRIPT_JSON_RULES,
     inputSchema: obj({
       script: { description: 'Script 对象或 JSON 字符串' },
-      fromStepId: { type: ['string', 'null'], description: '精确匹配步骤 ID。省略或 null 表示从头执行。' },
+      fromStepId: { type: ['string', 'null'], description: '精确匹配步骤 ID。省略或 null 表示从头执行。循环内起点只在首轮跳过前序步骤，后续轮仍可能写入。' },
+      includeTrace: { type: 'boolean', description: '传 true 会运行脚本并返回 runId、progress 和 trace。counts 按 ID 统计结束次数，events 按序列出最近最多 100 次结束及条件判断 decision，omitted 为省略条数。求值成功也可能为 false。实际写入请另查软件回执。' },
       includeProgress: { type: 'boolean', description: '为 true 时另返回 runId 和 progress。progress 按步骤 ID 记录本次最后实际报告的 running、pass 或 fail。' },
     }),
   },

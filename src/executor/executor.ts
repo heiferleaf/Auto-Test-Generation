@@ -21,7 +21,7 @@ import { assertionFailureLocator, snapshotFailureSubject, type FailureSubject } 
  * 再由 bridge-server 经单向推送通道下发给浏览器端。
  * 等待异步上报完成，特别是 running 事件的高亮截图必须先于目标操作。
  */
-export type StepProgress = (stepId: string, status: 'running' | 'pass' | 'fail') => unknown;
+export type StepProgress = (stepId: string, status: 'running' | 'pass' | 'fail', decision?: boolean) => unknown;
 
 /**
  * 执行整个脚本：对每条顶层 step 调递归 runNode。
@@ -65,9 +65,9 @@ export async function runScriptWithFailureSubject(
     const files = await prepareScriptFiles(script, typeof adapter.selectFile === 'function');
     // 进度上报是辅助能力：订阅方回调抛错不得中断脚本执行。
     const report: StepProgress = onStep
-      ? async (id, st) => {
+      ? async (...args) => {
           try {
-            await onStep(id, st);
+            await onStep(...args);
           } catch (err) {
             console.warn('[executor] 进度回调抛错（已忽略）:', err instanceof Error ? err.message : err);
           }
@@ -174,7 +174,7 @@ async function evaluateCondition(adapter: CdpAdapter, node: Step, onStep: StepPr
       phase = 'branch-condition';
       if (!condition) throw new Error('缺少判断条件');
       const result = await runControlCondition(adapter, condition, state.ctx);
-      await onStep(node.id, 'pass');
+      await onStep(node.id, 'pass', result.passed);
       return result.passed;
     });
   } catch (err) {

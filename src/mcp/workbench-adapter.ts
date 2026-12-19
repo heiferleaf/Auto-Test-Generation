@@ -3,7 +3,7 @@ import type { TextRequest, TextObservation } from '../cdp/text-observation';
 import type { Script, Locator } from '../types/step';
 import type { InteractionEvent } from '../recorder/recorder';
 import { RpcTransportError, type RpcClient } from '../transport/rpc-client';
-import type { RunResult, RunResultWithProgress } from '../types/run';
+import type { RunResult, RunResultWithProgress, RunResultWithTrace } from '../types/run';
 
 /** MCP delegates to the workbench's adapter; it does not create a second CDP connection. */
 export class WorkbenchAdapter implements CdpAdapter, VisualCapable {
@@ -116,6 +116,11 @@ export class WorkbenchAdapter implements CdpAdapter, VisualCapable {
     if (this.recording === owner) this.recording = undefined;
     return events;
   }
+  /** Older bridges must reject this request before any action, with no fallback to ordinary playback. */
+  async executeWithTrace(script: Script, fromStepId?: string) {
+    return (await this.getClient()).call<RunResultWithTrace>('playbackTrace', [script, fromStepId], 900_000);
+  }
+
   async execute(script: Script, fromStepId?: string, kind: 'script' | 'probe' = 'script', includeProgress = false) {
     const options = includeProgress ? { kind, includeProgress } : { kind };
     return (await this.getClient()).call<RunResult | RunResultWithProgress>('playback', [script, fromStepId, options], 900_000);

@@ -7,7 +7,8 @@ import type { CdpAdapter, ScreenshotOptions, TargetInfo } from '../cdp/adapter';
 import { readTargetText } from '../cdp/text-observation';
 import { readTargetSnapshot } from '../cdp/adapter';
 import type { Assertion, Locator, Script, Step, StepType } from '../types/step';
-import type { RunProgress, RunResult, RunResultWithProgress } from '../types/run';
+import type { RunProgress, RunResult, RunResultWithProgress, RunResultWithTrace } from '../types/run';
+import { StepTrace } from '../session/step-trace';
 import { DEFAULT_WAIT_UNTIL_TIMEOUT_MS, SCRIPT_SCHEMA } from '../types/step';
 import { runCli } from '../cli';
 import { runAssertion } from '../executor/assert';
@@ -46,6 +47,7 @@ export type McpDeps = {
   recordedStepIds?: string[];
   /** Only a successful start in this MCP session authorizes collecting a shared backend result. */
   recordingStarted?: boolean;
+  executeWithTrace?: (script: Script, fromStepId?: string) => Promise<RunResultWithTrace>;
   executeScript?: (script: Script, fromStepId?: string, kind?: 'script' | 'probe', includeProgress?: boolean) => Promise<RunResult | RunResultWithProgress>;
 };
 
@@ -91,8 +93,16 @@ async function runProbe(deps: McpDeps, step: Step): Promise<ToolResult> {
   return ok({ ok: true, stepId: step.id });
 }
 
-async function executeSteps(deps: McpDeps, script: Script, fromStepId: string | undefined, includeProgress: boolean) {
+async function executeSteps(deps: McpDeps, script: Script, fromStepId: string | undefined, includeProgress: boolean, includeTrace: boolean) {
   if (deps.executeScript) {
+    if (includeTrace) {
+      if (!deps.executeWithTrace) throw new Error('当前工作台不支持执行轨迹，请先升级工作台');
+      const result = await deps.executeWithTrace(script, fromStepId);
+      if (!result?.trace || !result.runId || !result.progress) {
+        throw new Error('工作台未提供本次执行轨迹，请先核对软件中的实际结果，避免重复提交');
+      }
+      return result;
+    }
     // The owning workbench resolves its own judge. A function must never cross JSON-RPC.
     if (!includeProgress) return deps.executeScript(script, fromStepId);
     const result = await deps.executeScript(script, fromStepId, 'script', true);
@@ -104,12 +114,19 @@ async function executeSteps(deps: McpDeps, script: Script, fromStepId: string | 
     return result;
   }
   const options = { script, fromStepId, adapter: deps.adapter, ctx: { judge: resolveHostJudge() } };
-  if (!includeProgress) return runCli(options);
+  if (!includeProgress && !includeTrace) return runCli(options);
   // An injected adapter has no shared workbench. Collect events from the same runCli call.
   const runId = randomUUID();
   const progress: RunProgress = Object.create(null);
-  const result = await runCli({ ...options, onStep: (id, status) => { progress[id] = status; } });
-  return { ...result, runId, progress };
+  const trace = includeTrace ? new StepTrace() : undefined;
+  const result = await runCli({
+    ...options,
+    onStep(id, status, decision) {
+      progress[id] = status;
+      trace?.record(id, status, decision);
+    },
+  });
+  return { ...result, runId, progress, ...(trace ? { trace: trace.snapshot() } : {}) };
 }
 
 function readScriptArg(args: Record<string, unknown>): Script {
@@ -277,13 +294,14 @@ export async function dispatchTool(name: string, rawArgs: unknown, deps: McpDeps
       }
       case 'actions.execute_steps': {
         // Flat calls mix Script fields with tool options. Only authored fields belong in the workbench's draft.
-        const { fromStepId: requestedStart, includeProgress, ...scriptArgs } = args;
+        const { fromStepId: requestedStart, includeProgress, includeTrace, ...scriptArgs } = args;
         const fromStepId = requestedStart ?? undefined;
         if (fromStepId !== undefined && (typeof fromStepId !== 'string' || !fromStepId.trim())) {
           return fail('fromStepId 必须是脚本中存在的非空步骤 ID');
         }
         if (includeProgress !== undefined && typeof includeProgress !== 'boolean') return fail('includeProgress 必须为布尔值');
-        return ok(await executeSteps(deps, readScriptArg(scriptArgs), fromStepId, includeProgress === true));
+        if (includeTrace !== undefined && typeof includeTrace !== 'boolean') return fail('includeTrace 必须为布尔值');
+        return ok(await executeSteps(deps, readScriptArg(scriptArgs), fromStepId, includeProgress === true, includeTrace === true));
       }
       case 'script.import': {
         const json = asOptionalString(args.json);

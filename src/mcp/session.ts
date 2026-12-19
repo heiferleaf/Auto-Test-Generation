@@ -42,6 +42,7 @@ export function createLiveSession(root = PROJECT_ROOT, options: { workbenchUrl?:
 
   const deps: McpDeps & { dispose: () => Promise<void> } = {
     adapter: inner,
+    executeWithTrace: (script, fromStepId) => inner.executeWithTrace(script, fromStepId),
     executeScript: (script, fromStepId, kind, includeProgress) => inner.execute(script, fromStepId, kind, includeProgress),
     recorded,
     async launchTarget(opts) {

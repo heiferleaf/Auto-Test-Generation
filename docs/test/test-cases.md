@@ -4,6 +4,11 @@
 > 项目约定见 [项目约定](../../AGENTS.md)。日常使用 `npm test` 启动默认回归，真机用例按环境开关启用，
 > 真机测试靠 `CODEBUDDY_LIVE=1` / `WORKBUDDY_LIVE=1` 环境变量开启，命令仍是 `npm test -- <文件>`。
 
+## 循环与分支的实际执行顺序
+
+- `npm test -- test/step-trace-contract.test.ts` 核对旧回执、注入适配器和共享工作台的运行归属、真实先后、计数和裁剪。不能用同一次重新读条件来推断上一次结果。
+- 设置 `STEP_TRACE_LIVE=1`。用 `INDEPENDENT_CHROME_EXE` 指定 Chrome，或用 `INDEPENDENT_ORDER_ELECTRON` 指定 Electron，运行 `test/step-trace-live.browser.test.ts`。用应用侧点击和回执证明实际分支，分别核对循环内的起点、失败前的执行与未运行的步骤。
+
 ## 按真实回执执行后续步骤
 
 - 设置 `RECEIPT_CONDITIONS_LIVE=1` 和 `INDEPENDENT_CHROME_EXE`，运行 `test/receipt-conditions-live.browser.test.ts`。用主页面和同源子页核对提交、显示、登记的实际顺序，再删除提交步骤。另验超过 4000 码点的结果、编辑宿主、隐藏副本、定位缺失和歧义。设置 `INDEPENDENT_ORDER_ELECTRON` 后可在受控 Electron 重复这些检查。

@@ -116,7 +116,7 @@ Tool 是对已有内核的 1:1 封装（`src/mcp/dispatch.ts` 调 `src/index.ts`
 | `page.screenshot` | 返回 png base64；可选 highlight / 落盘。不改 Script schema。 |
 | `script.import` / `script.export` | 校验解析 / 序列化。 |
 | `script.open` | `loadScript` 推进当前工作台会话。 |
-| `actions.execute_steps` | 执行整份 Script，遵守步骤的 `target`。`fromStepId` 精确引用旧稿中的步骤 ID。省略或 null 从头执行。空白或不存在的 ID 在派发前报错。可选 `includeProgress: true` 在原结果上附本次 `runId` 和按步骤 ID 记录最后实际状态的 `progress`。 |
+| `actions.execute_steps` | 执行整份 Script，遵守步骤的 `target`。`fromStepId` 精确引用旧稿中的步骤 ID。省略或 null 从头执行。空白或不存在的 ID 在派发前报错。可选 `includeProgress: true` 在原结果上附本次 `runId` 和按步骤 ID 记录最后实际状态的 `progress`。`includeTrace: true` 同时返回进度和[最近的步骤顺序、条件结果与累计次数](electron-coverage-and-replay.md#558-本次运行的步骤顺序与判断结果)。 |
 
 ### 5.3 可选单步探针（与脚本步骤同一套原子）
 
