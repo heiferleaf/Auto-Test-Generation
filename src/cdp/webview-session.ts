@@ -7,6 +7,7 @@
 // 依据：docs/design/m2-webview-cdp.md §3。
 
 import { randomUUID } from 'node:crypto';
+import { actionReceipt, MissingReplyError, UnconfirmedActionError } from './action-outcome';
 import WebSocket from 'ws';
 import type { TargetType } from './targets';
 import type { SerializedNode } from './adapter';
@@ -23,10 +24,14 @@ import { acquireClickSubject, hoverOwnedPoint, type ClickPoint } from './click-h
 export { SNAPSHOT_COLLECT };
 
 function rendererResult(reply: {
-  result: { value?: unknown; objectId?: string };
+  result: { type: string; value?: unknown; objectId?: string };
   exceptionDetails?: { text: string; exception?: { description?: string } };
 }) {
   if (reply.exceptionDetails) throw new Error('WEBVIEW_EVAL: ' + (reply.exceptionDetails.exception?.description ?? reply.exceptionDetails.text));
+  // CDP still returns a typed RemoteObject for a successful expression with no value.
+  if (!reply.result || typeof reply.result.type !== 'string' || !reply.result.type) {
+    throw new MissingReplyError('WEBVIEW_CDP_INVALID_REPLY: 未能读取求值响应，缺少结果类型');
+  }
   return reply.result;
 }
 
@@ -154,9 +159,10 @@ class CdpSession {
 
   private failure(code: string, method?: string, sent = false, detail?: string): Error {
     const delivery = sent
-      ? '执行结果未确认，请勿自动重试；观察结束未自动取消请求'
+      ? '未能读取软件响应'
       : '请求未发出，连接不可用';
-    return new Error(`WEBVIEW_CDP_${code}${method ? ` (${method})` : ''}: ${delivery}${detail ? `; ${detail}` : ''}`);
+    const Failure = sent ? MissingReplyError : Error;
+    return new Failure(`WEBVIEW_CDP_${code}${method ? ` (${method})` : ''}: ${delivery}${detail ? `; ${detail}` : ''}`);
   }
 
   private handleOpen = () => {
@@ -177,8 +183,16 @@ class CdpSession {
     try { m = JSON.parse(data.toString()); } catch { return; }
     if (!m || typeof m !== 'object') return;
     if (typeof m.id === 'number') {
-      const error = m.error ? new Error(`${m.error.message} (${m.error.data ?? ''})`) : undefined;
-      this.settle(m.id, error, m.result);
+      const request = this.pending.get(m.id);
+      if (!request) return;
+      // A matching id alone cannot acknowledge an action. CDP commands without data return {}.
+      if (m.error && typeof m.error.message === 'string') {
+        this.settle(m.id, new Error(`${m.error.message} (${m.error.data ?? ''})`));
+      } else if (m.error || !m.result || typeof m.result !== 'object' || Array.isArray(m.result)) {
+        this.settle(m.id, this.failure('INVALID_REPLY', request.method, true, '响应格式无效'));
+      } else {
+        this.settle(m.id, undefined, m.result);
+      }
       return;
     }
     if (typeof m.method === 'string') {
@@ -527,7 +541,7 @@ export class WebviewCdpTarget implements CdpTarget {
   /** 保留已经确认的副作用阶段，避免后续请求未发送被误解为整个动作可安全重发。 */
   private partialActionFailure(action: string, confirmed: string, error: unknown): Error {
     const reason = error instanceof Error ? error.message : String(error);
-    return new Error(
+    return new UnconfirmedActionError(
       `WEBVIEW_${action}: ${confirmed}；动作部分派发且未完整完成，整体执行结果未确认，不可安全重发；后续请求失败：${reason}`,
       { cause: error },
     );
@@ -538,7 +552,7 @@ export class WebviewCdpTarget implements CdpTarget {
     const target = typeof locator === 'string'
       ? (locator.startsWith('xpath=') ? { xpath: locator } : { css: locator })
       : locator;
-    await this.evaluate(nativeFillSource(target, value));
+    await actionReceipt(this.evaluate(nativeFillSource(target, value)));
   }
 
   async selectFile(locator: Locator, files: readonly string[]): Promise<void> {
@@ -572,13 +586,13 @@ export class WebviewCdpTarget implements CdpTarget {
 
   /** webview 内层没有 Playwright 指针，用 CDP Input 在坐标点一下。 */
   async mouseClick(x: number, y: number): Promise<void> {
-    await this.session.send('Input.dispatchMouseEvent', {
+    await actionReceipt(this.session.send('Input.dispatchMouseEvent', {
       type: 'mousePressed',
       x,
       y,
       button: 'left',
       clickCount: 1,
-    });
+    }));
     try {
       await this.session.send('Input.dispatchMouseEvent', {
         type: 'mouseReleased',

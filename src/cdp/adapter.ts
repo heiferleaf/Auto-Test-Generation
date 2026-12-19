@@ -1,6 +1,7 @@
 // CDP 适配层：基于 Playwright connectOverCDP 控制 Electron 应用。
 // 设计依据：docs/design/design.md §5；错误需带明确错误码，不静默崩溃（§8-5）。
 
+import { actionReceipt } from './action-outcome';
 import type { ChildProcess } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
@@ -586,8 +587,12 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
     await entry.target.fill(this.selectorString(sel), value);
   }
 
+  private async evaluateAction(source: string): Promise<void> {
+    await actionReceipt(this.currentTarget().evaluate(source));
+  }
+
   async select(loc: Locator, option: string, options?: SelectOptions): Promise<void> {
-    await this.currentTarget().evaluate(nativeSelectSource(loc, option, options ?? undefined));
+    await this.evaluateAction(nativeSelectSource(loc, option, options ?? undefined));
   }
 
   async selectFile(locator: Locator, files: readonly string[]): Promise<void> {
@@ -600,7 +605,7 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
 
   async hover(loc: Locator): Promise<void> {
     const sel = locatorToSelector(loc);
-    await this.currentTarget().evaluate(
+    await this.evaluateAction(
       `(() => { const e = ${this.queryExpr(sel)}; if(!e) throw new Error('HOVER: 未找到元素'); e.dispatchEvent(new MouseEvent('mouseover',{bubbles:true})); e.dispatchEvent(new MouseEvent('mouseenter',{bubbles:true})); })()`,
     );
   }

@@ -94,6 +94,14 @@ function makePointer(dom: DomFixture) {
 
 type ElementExpression = string | ((element: unknown, arg?: unknown) => unknown);
 
+// JSON omits undefined values. CDP still identifies a successful evaluation
+// that returned undefined, so an empty remote object cannot stand in for it.
+function remoteValue(value: unknown) {
+  if (value === undefined) return { type: 'undefined' };
+  if (value === null) return { type: 'object', subtype: 'null', value };
+  return { type: typeof value, value };
+}
+
 /** Browser/Page and native socket are controlled boundaries; production target/executor/session code stays real. */
 export class ContextFixture {
   readonly trace: Trace[] = [];
@@ -197,14 +205,14 @@ export class ContextFixture {
                 const objectId = String(++nextObject);
                 remoteObjects.set(objectId, { value, group: request.params.objectGroup });
                 result = { result: { type: typeof value, objectId } };
-              } else result = { result: { value } };
+              } else result = { result: remoteValue(value) };
             }
             catch (error) { result = { exceptionDetails: { text: String(error) } }; }
           } else if (request.method === 'Runtime.callFunctionOn') {
             const object = remoteObjects.get(request.params.objectId);
             if (!object) throw new Error('Unknown fixture remote object');
             const fn = this.b.window.eval(`(${request.params.functionDeclaration})`);
-            try { result = { result: { value: await fn.call(object.value) } }; }
+            try { result = { result: remoteValue(await fn.call(object.value)) }; }
             catch (error) { result = { exceptionDetails: { text: String(error) } }; }
           } else if (request.method === 'Runtime.releaseObjectGroup') {
             for (const [id, object] of remoteObjects) if (object.group === request.params.objectGroup) remoteObjects.delete(id);
