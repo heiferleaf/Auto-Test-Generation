@@ -413,6 +413,15 @@ export class WebviewCdpTarget implements CdpTarget {
       awaitPromise: true,
       contextId: ctx,
     });
+    // Even a by-value evaluation can retain remote exception objects. Release
+    // both handles without making the original failure wait for another CDP reply.
+    if (r?.exceptionDetails) {
+      const handles = new Set([r.result?.objectId, r.exceptionDetails.exception?.objectId]);
+      for (const objectId of handles) {
+        if (typeof objectId !== 'string' || !objectId) continue;
+        void this.session.send('Runtime.releaseObject', { objectId }).catch(() => undefined);
+      }
+    }
     return rendererResult(r).value as T;
   }
 

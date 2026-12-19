@@ -79,6 +79,8 @@ interface CdpTarget {
 
 ## 5. 风险与缓解
 
+- 按值求值失败时，CDP 仍可在结果和异常中各留下一个远程对象。会话对两处标识去重后各释放一次，清理响应受会话超时约束，不能拖延或替换调用方收到的原始错误。正常按值返回不增加往返。用 `test/webview-evaluate-release.test.ts` 检查连续报错、单处或两处持有、重复标识、释放失败和后续成功。
+
 - **内层 context 时机**：`Runtime.executionContextCreated` 可能在 connect 后才到；缓解：connect 后 `Runtime.enable` + 轮询直到出现非空 context。
 - 富文本替换和清空均核对目标的实际内容。应用取消输入或在输入监听器的微任务中改写最终值时，调用返回失败。
 - 独立原生内嵌页测试由 `ATG_RENDERED_TEXT_ELECTRON` 指定 Electron 可执行文件。CodeBuddy 发行版验收单列。
