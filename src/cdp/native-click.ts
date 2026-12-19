@@ -9,8 +9,20 @@ function semanticRole(loc: Locator): boolean {
 
 /** Use exactly the same native recipient for a click and its pre-dispatch picture. */
 export function nativeClickSubjectSource(loc: Locator, operation: string): string {
+  // This closure belongs to one capture or one press. Its nested pointer checks share the initial scope.
+  return `(() => { let requireIdentity = false; return ${readNativeSubject(loc, operation)}; })()`;
+}
+
+function readNativeSubject(loc: Locator, operation: string): string {
   if (semanticRole(loc)) return elementOperationSource(loc, operation, { requireUnique: true, visibleSemanticOnly: true });
   if (hasExactClickSubject(loc)) return exactClickOperationSource(loc, operation);
+  if (loc.css && !loc.xpath) {
+    return elementOperationSource(loc, `
+      if (!el || el.getAttribute('aria-hidden') === 'true' || el.hasAttribute('inert')) throw new Error('CLICK: 未找到可操作的元素');
+      el = (${DISCLOSURE_OWNER})(el) || el;
+      ${operation}
+    `, { nativeCssClick: true });
+  }
   const { selector, useXpath } = locatorToSelector(loc);
   const query = JSON.stringify(selector);
   return `(() => {
@@ -28,7 +40,7 @@ export function nativeClickSubjectSource(loc: Locator, operation: string): strin
 }
 
 export function nativeClickPointReader(loc: Locator): string {
-  const inspect = nativeClickSubjectSource(loc, `
+  const inspect = readNativeSubject(loc, `
     if (!el || el !== pinned) throw new Error('CLICK: 定位所指的对象已变化');
     if (wasDisclosure && !isDisclosureSummary(el)) throw new Error('CLICK: 展开控件已变化');
     if (hadHandler && !hasClickHandler(el)) throw new Error('CLICK: 卡片点击处理已失效');

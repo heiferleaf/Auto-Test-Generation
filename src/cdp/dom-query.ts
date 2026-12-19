@@ -250,25 +250,8 @@ export function exactClickOperationSource(locator: Locator, operation: string): 
   })()`;
 }
 
-/** Resolve once in the renderer, then run a fixed internal operation on that exact element. */
-export function elementOperationSource(locator: Locator, operation: string, options?: {
-  requireUnique?: boolean; scopedExactText?: boolean; readRenderedText?: boolean; visibleButton?: boolean; visibleSemanticOnly?: boolean;
-  includeEditContextOwner?: boolean;
-  /** Enforce every semantic constraint even on a single structural match, without recorded-button fallback. */
-  strictIdentity?: boolean;
-}): string {
-  const exact = options?.scopedExactText && hasScopedExactText(locator);
-  return `(() => {
-    const loc = ${JSON.stringify(locator ?? {})};
-    const requireUnique = ${options?.requireUnique === true};
-    ${collectRootsSource()}
-    ${DISCLOSURE_SUMMARY_SOURCE}
-    ${READ_HELPERS}
-    ${exact || options?.readRenderedText ? RENDERED_TEXT_SOURCE : ''}
-    if (!['role','name','text','testId','css','xpath'].some(key => loc[key] !== undefined && loc[key] !== '')) {
-      throw new Error('LOCATOR_EMPTY: 需要元素定位');
-    }
-    let el = null;
+function identityMatcherSource(exact: boolean): string {
+  return `
     let useFormName = false;
     const matchText = (actual, wanted) => loc.textExact ? actual === wanted : actual.includes(wanted);
     const matchesIdentity = node => {
@@ -282,9 +265,53 @@ export function elementOperationSource(locator: Locator, operation: string, opti
       if (loc.text !== undefined && !matchText(${exact ? 'renderedTextOf' : 'textOf'}(node), loc.text)) return false;
       return true;
     };
+  `;
+}
+
+/** Keep Playwright's actual matches, including selectors that cross a shadow host. */
+export function componentClickSource(locator: Locator): string {
+  return `nodes => {
+    const loc = ${JSON.stringify(locator)};
+    ${DISCLOSURE_SUMMARY_SOURCE}
+    ${ELEMENT_NAME_SOURCE}
+    ${identityMatcherSource(false)}
+    const matches = nodes.filter(matchesIdentity);
+    if (matches.length > 1) throw new Error('LOCATOR_AMBIGUOUS: CSS 匹配多个元素');
+    const el = matches[0];
+    if (!el || el.getAttribute('aria-hidden') === 'true' || el.hasAttribute('inert')) throw new Error('CLICK: 未找到可操作的元素');
+    return el;
+  }`;
+}
+
+/** Resolve once in the renderer, then run a fixed internal operation on that exact element. */
+export function elementOperationSource(locator: Locator, operation: string, options?: {
+  /** Enforce every semantic constraint even on a single structural match, without recorded-button fallback. */
+  strictIdentity?: boolean;
+  requireUnique?: boolean; scopedExactText?: boolean; readRenderedText?: boolean; visibleButton?: boolean; visibleSemanticOnly?: boolean;
+  includeEditContextOwner?: boolean; nativeCssClick?: boolean;
+}): string {
+  const exact = options?.scopedExactText && hasScopedExactText(locator);
+  return `(() => {
+    const loc = ${JSON.stringify(locator ?? {})};
+    const requireUnique = ${options?.requireUnique === true};
+    ${collectRootsSource()}
+    ${DISCLOSURE_SUMMARY_SOURCE}
+    ${READ_HELPERS}
+    ${exact || options?.readRenderedText ? RENDERED_TEXT_SOURCE : ''}
+    if (!['role','name','text','testId','css','xpath'].some(key => loc[key] !== undefined && loc[key] !== '')) {
+      throw new Error('LOCATOR_EMPTY: 需要元素定位');
+    }
+    let el = null;
+    ${identityMatcherSource(!!exact)}
     const cssCandidates = ${cssCandidatesSource(false)};
     const matchingCssCandidates = ${!options?.strictIdentity && hasRecordedButtonPosition(locator) ? recordedButtonCandidatesSource(locator, options?.visibleButton === true) : `() => {
       const candidates = cssCandidates(loc.css);
+      ${options?.nativeCssClick ? `
+        // Keep the original cross-component requirement through hover, even if a neighbour disappears.
+        if (candidates.some(node => node.getRootNode() !== candidates[0].getRootNode())) requireIdentity = true;
+        if (requireIdentity) return candidates.filter(matchesIdentity);
+        return candidates[0]?.getRootNode() === document ? candidates.slice(0, 1) : candidates;
+      ` : ''}
       // Older CSS paths can stand alone; a scoped exact label must still identify even a single candidate.
       return ${exact ? 'candidates.filter(node => visibleOf(node) && matchesIdentity(node))'
         : 'candidates.length > 1 ? candidates.filter(matchesIdentity) : candidates'};

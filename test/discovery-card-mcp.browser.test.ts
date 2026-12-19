@@ -712,10 +712,15 @@ describe.runIf(process.env.GENERIC_OBSERVATION_LIVE === '1')('discovering detail
     expect.soft(await page.locator('output').textContent()).toBe(receipt);
     expect(result.ok).toBe(true);
     // The click hides both buttons. Only an image captured once the search control appeared can show its outline.
+    await expectSecondButtonOutlined(steps[1].id);
+  }, 30_000);
+
+  // Both fixtures place white buttons at (40, 100) and (240, 100). Check the left edges of the actual step picture.
+  async function expectSecondButtonOutlined(stepId: string) {
     const rpc = new RpcClient(httpToKernelWs(workbenchUrl), { createSocket: url => new WebSocket(url) as unknown as RpcSocket });
     try {
       const state = await rpc.call<{ script: Script }>('session.state');
-      const url = state.script.shots?.[steps[1].id];
+      const url = state.script.shots?.[stepId];
       expect(url).toMatch(/^data:image\/png;base64,/);
       const png = PNG.sync.read(Buffer.from(url!.split(',')[1], 'base64'));
       const scale = png.width / await page.evaluate(() => innerWidth);
@@ -731,7 +736,94 @@ describe.runIf(process.env.GENERIC_OBSERVATION_LIVE === '1')('discovering detail
       }
       expect([outlined(40), outlined(240)]).toEqual([false, true]);
     } finally { rpc.close(); }
-  }, 30_000);
+  }
+
+  describe('equal button IDs across component roots', () => {
+    const named = { css: '#open', role: 'button', name: 'Open Cobalt', textExact: true };
+    const exact = { ...named, text: 'Cobalt' };
+    const descendant = { ...named, css: 'main #open' };
+
+    async function mountButtons(mode: string) {
+      await page.mouse.move(1, 1);
+      await page.setContent('<title>Card catalogue fixture</title><main></main><output></output><aside></aside>');
+      await page.evaluate(mode => {
+        for (const item of ['Amber', 'Cobalt']) {
+          const host = document.createElement('section');
+          document.querySelector('main')!.append(host);
+          const isFirst = item === 'Amber';
+          const card = mode === 'card' || mode === 'card-loses-handler';
+          const button = document.createElement(card ? 'div' : 'button');
+          const root = isFirst && mode.startsWith('mixed') ? host : host.attachShadow({ mode: 'open' });
+          root.append(button);
+          if (card) button.setAttribute('role', 'button');
+          button.id = mode === 'unique' && isFirst ? 'other' : 'open';
+          button.dataset.testid = item.toLowerCase();
+          button.textContent = item;
+          button.setAttribute('aria-label', 'Open ' + (mode.endsWith('same-name') ? 'Cobalt' : item));
+          button.style.cssText = 'position:absolute;top:100px;left:' + (isFirst ? 40 : 240) +
+            'px;width:120px;height:40px;border:0;background:white;color:black';
+          button.onclick = () => { document.querySelector('aside')!.textContent = item; };
+          if (!isFirst) {
+            button.onpointerenter = event => {
+              if (!event.isTrusted) return;
+              if (mode === 'renamed-on-hover' || mode === 'renamed-last') {
+                button.setAttribute('aria-label', 'Archive Cobalt');
+                if (mode === 'renamed-last') document.querySelector('section')!.remove();
+              }
+              if (mode === 'card-loses-handler') button.onclick = null;
+            };
+          }
+        }
+        // Observe all dispatches independently, including a press after the card lost its action.
+        for (const type of ['pointerdown', 'click']) {
+          document.querySelector('main')!.addEventListener(type, event => {
+            const hit = event.composedPath()[0] as HTMLElement;
+            document.querySelector('output')!.append(event.type + '/' + hit.textContent + '\n');
+          }, true);
+        }
+      }, mode);
+    }
+
+    it.each([
+      { description: 'accessible name', mode: 'normal', locator: named, opens: true },
+      { description: 'accessible name and exact visible text', mode: 'normal', locator: exact, opens: true },
+      { description: 'test ID', mode: 'normal', locator: { css: '#open', testId: 'cobalt' }, opens: true },
+      { description: 'a unique CSS candidate', mode: 'unique', locator: { css: '#open' }, opens: true },
+      { description: 'only the shared CSS', mode: 'normal', locator: { css: '#open' }, opens: false },
+      { description: 'the same accessible name twice', mode: 'same-name', locator: named, opens: false },
+      { description: 'a stale name', mode: 'normal', locator: { ...named, name: 'Open Jasper' }, opens: false },
+      { description: 'a name changing before the press', mode: 'renamed-on-hover', locator: named, opens: false },
+      { description: 'a renamed last candidate after hover', mode: 'renamed-last', locator: named, opens: false },
+      { description: 'a role button card with a click handler', mode: 'card', locator: named, opens: true },
+      { description: 'a role button card losing its click handler', mode: 'card-loses-handler', locator: named, opens: false },
+      { description: 'an aria-hidden target', mode: 'aria-hidden', locator: named, opens: false },
+      { description: 'a descendant across a shadow host', mode: 'mixed', locator: descendant, opens: true },
+      { description: 'same-name descendants across a shadow host', mode: 'mixed-same-name', locator: descendant, opens: false },
+    ])('checks $description before dispatching a press', async ({ mode, locator, opens }) => {
+      await mountButtons(mode);
+      const buttons = (await call<SerializedNode[]>('page.snapshot', { targetId }))
+        .filter(node => node.visible && node.role === 'button');
+      expect(buttons.map(node => node.name).sort()).toEqual([mode.endsWith('same-name') ? 'Open Cobalt' : 'Open Amber', 'Open Cobalt']);
+      const script: Script = {
+        schema: SCRIPT_SCHEMA, app: { name: 'Catalogue' },
+        steps: [{ id: 'open-record', type: 'click', source: 'agent', target: targetId, locator }],
+      };
+      expect(await call('script.open', { script })).toMatchObject({ opened: true });
+      const selected = page.locator('[data-testid="cobalt"]');
+      if (mode === 'aria-hidden') await selected.evaluate(node => node.setAttribute('aria-hidden', 'true'));
+      if (mode === 'card-loses-handler') expect(await selected.evaluate(node => typeof (node as HTMLElement).onclick)).toBe('function');
+      const result = await call('actions.execute_steps', { script });
+      if (mode === 'card-loses-handler') expect.soft(await selected.evaluate(node => (node as HTMLElement).onclick === null)).toBe(true);
+      if (mode === 'renamed-last') {
+        expect.soft(await selected.getAttribute('aria-label')).toBe('Archive Cobalt');
+        expect.soft(await page.locator('#open').count()).toBe(1);
+      }
+      expect.soft(await page.locator('output').textContent()).toBe(opens ? 'pointerdown/Cobalt\nclick/Cobalt\n' : '');
+      expect.soft(await page.locator('aside').textContent()).toBe(opens ? 'Cobalt' : '');
+      expect.soft(result).toMatchObject(opens ? { ok: true } : { ok: false, failedStepId: 'open-record' });
+      if (opens) await expectSecondButtonOutlined('open-record');
+    }, 30_000);
+  });
 
   describe('legacy text wait before a registration', () => {
     const receipt = 'Parcel cleared for registration';

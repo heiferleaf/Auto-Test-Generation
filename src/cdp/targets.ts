@@ -6,7 +6,7 @@ import type { WebSocket as WsType } from 'ws';
 import type { Locator } from '../types/step';
 import { isNonActionableName, isNonActionableRole } from '../recorder/inject';
 import { acquireClickSubject, CARD_CLICK_POINT_SOURCE, CLICK_HANDLER_SOURCE, DISCLOSURE_OWNER, ELEMENT_CLICK_POINT_SOURCE, hoverOwnedPoint, UnconfirmedClickError, type ClickPoint } from './click-handler';
-import { elementOperationSource, exactClickOperationSource, hasExactClickSubject, hasRecordedButtonPosition } from './dom-query';
+import { componentClickSource, elementOperationSource, exactClickOperationSource, hasExactClickSubject, hasRecordedButtonPosition } from './dom-query';
 import { fillPinnedDraft } from './draft-fill';
 import { topLevelHitPoint } from './frame-hit-point';
 import { PlaywrightPageTarget, PlaywrightFrameTarget, WebviewCdpTarget, type CdpTarget } from './webview-session';
@@ -299,33 +299,49 @@ export function resolveLocator(scope: Page | Frame, loc: Locator): PwLocator {
  * 候选顺序：可见文本 / label / css。count() 为 0 立即换下一路，避免每路卡 3s。
  */
 export async function clickOnPage(page: Page | Frame, loc: Locator): Promise<void> {
-  await withClickOnPage(page, loc, async (chosen, disclosure) => {
-    if (!disclosure && !hasExactClickSubject(loc)) return clickLocatedSubject(page, chosen);
-    const inspect = disclosure ? `pinned => {
-      if ((${DISCLOSURE_OWNER})(pinned) !== pinned) throw new Error('CLICK: 展开控件已变化');
-      return (${ELEMENT_CLICK_POINT_SOURCE})(pinned);
-    }` : `pinned => ${exactClickOperationSource(loc, `
-      if (!el || el !== pinned) throw new Error('CLICK: 精确定位对象已变化');
-      if (Element.prototype.matches.call(el, ':disabled,[aria-disabled="true"]')) throw new Error('CLICK: 目标已禁用');
-      return (${ELEMENT_CLICK_POINT_SOURCE})(el);
-    `)}`;
-    await pressOwnedPoint(page, chosen, inspect);
+  await withClickOnPage(page, loc, async (chosen, subjectSource, verifySelection) => {
+    if (!subjectSource) return clickLocatedSubject(page, chosen);
+    const hadHandler = await chosen.evaluate((node, source) => (0, eval)(source)(node),
+      `el => { ${CLICK_HANDLER_SOURCE} return hasClickHandler(el); }`);
+    const inspect = `pinned => {
+      const current = ${subjectSource};
+      if (current !== pinned) throw new Error('CLICK: 精确定位对象已变化');
+      if (Element.prototype.matches.call(pinned, ':disabled,[aria-disabled="true"]')) throw new Error('CLICK: 目标已禁用');
+      return (${hadHandler ? CARD_CLICK_POINT_SOURCE : ELEMENT_CLICK_POINT_SOURCE})(pinned);
+    }`;
+    await pressOwnedPoint(page, chosen, inspect, verifySelection);
   }, true);
 }
 
 type ClickRecipient = Pick<PwLocator, 'evaluate' | 'evaluateHandle' | 'click' | 'hover' | 'scrollIntoViewIfNeeded' | 'screenshot'>;
 
 /** Keep the selected object until the operation ends, even if neighboring rows are reordered. */
-export async function withClickOnPage<T>(page: Page | Frame, loc: Locator, use: (el: ClickRecipient, disclosure?: boolean) => Promise<T>, waitForAppearance = false): Promise<T> {
-  if (!hasExactClickSubject(loc)) {
-    const { locator, disclosure } = await resolveClickOnPage(page, loc);
+export async function withClickOnPage<T>(page: Page | Frame, loc: Locator, use: (el: ClickRecipient, subjectSource?: string, verifySelection?: () => Promise<void>) => Promise<T>, waitForAppearance = false): Promise<T> {
+  const selected = hasExactClickSubject(loc) ? undefined : await resolveClickOnPage(page, loc);
+  if (selected && 'scope' in selected) {
+    const { scope, index, match } = selected;
+    const subject = await scope.nth(index).evaluateHandle((node, owner) => (0, eval)(owner)(node) || node, DISCLOSURE_OWNER);
+    const verify = async () => {
+      const same = await scope.evaluateAll((nodes, args) => {
+        const node = (0, eval)(args.match)(nodes);
+        return ((0, eval)(args.owner)(node) || node) === args.subject;
+      }, { match, owner: DISCLOSURE_OWNER, subject });
+      if (!same) throw new Error('CLICK: 组件内的操作对象已变化');
+    };
+    try {
+      await verify();
+      return await use(subject, 'pinned', verify);
+    } finally { await subject.dispose().catch(() => {}); }
+  }
+  if (selected) {
+    const { locator, disclosure } = selected;
     if (!disclosure) return use(locator);
     const summary = await locator.evaluateHandle((node, source) => {
       const owner = (0, eval)(source)(node) as HTMLElement | null;
       if (!owner) throw new Error('CLICK: 展开控件已变化');
       return owner;
     }, DISCLOSURE_OWNER);
-    try { return await use(summary, true); }
+    try { return await use(summary, `(${DISCLOSURE_OWNER})(pinned)`); }
     finally { await summary.dispose().catch(() => {}); }
   }
   const source = exactClickOperationSource(loc, 'return el;');
@@ -335,7 +351,7 @@ export async function withClickOnPage<T>(page: Page | Frame, loc: Locator, use: 
     if (!subject) await handle.dispose();
     return subject;
   }, waitForAppearance && hasRecordedButtonPosition(loc));
-  try { return await use(element); }
+  try { return await use(element, source); }
   finally { await element.dispose().catch(() => {}); }
 }
 
@@ -362,7 +378,7 @@ async function clickAtPointer(mouse: Mouse): Promise<void> {
 }
 
 /** Preserve the established fallback order for scripts without a scoped exact text requirement. */
-async function resolveClickOnPage(page: Page | Frame, loc: Locator): Promise<{ locator: PwLocator; disclosure: boolean }> {
+async function resolveClickOnPage(page: Page | Frame, loc: Locator): Promise<{ locator: PwLocator; disclosure: boolean } | { scope: PwLocator; index: number; match: string }> {
   const l = loc ?? {};
   const text = isNonActionableName(l.text ?? l.name) ? undefined : (l.text ?? l.name);
   const roleOk = !!l.role && !isNonActionableRole(l.role) && (l.role || '').toLowerCase() !== 'generic';
@@ -396,9 +412,21 @@ async function resolveClickOnPage(page: Page | Frame, loc: Locator): Promise<{ l
   let lastErr: unknown;
   let chosen: { locator: PwLocator; disclosure: boolean } | undefined;
   for (const cand of candidates) {
+    let n: number;
+    try { n = await cand.count(); }
+    catch (err) { lastErr = err; continue; }
+    if (n === 0) continue;
+    // A selector can be unique inside each component and still match unrelated actions.
+    // Never fall through to a page-wide label when the supplied scope is ambiguous.
+    if (l.css && !l.xpath && cand === candidates[0] && n > 1) {
+      const match = componentClickSource(l);
+      const index = await cand.evaluateAll((nodes, source) => {
+        if (!nodes.some(node => node.getRootNode() !== nodes[0].getRootNode())) return -1;
+        return nodes.indexOf((0, eval)(source)(nodes));
+      }, match);
+      if (index >= 0) return { scope: cand, index, match };
+    }
     try {
-      const n = await cand.count();
-      if (n === 0) continue;
       for (let i = 0; i < n; i++) {
         const el = cand.nth(i);
         const subject = await el.evaluate((node, disclosureOwner) => {
