@@ -5,14 +5,56 @@ import type { Script } from '../types/step';
 import { ScriptError, validateScript } from './validate';
 export { STEP_TYPE_LIST, stepTypeErrorMessage } from './validate';
 
-export function importScript(json: string): Script {
-  let data: unknown;
-  try {
-    data = JSON.parse(json);
-  } catch {
-    throw new ScriptError('脚本不是合法 JSON');
+// A JSON number can round to a safe integer before the structural validator sees it.
+// Count decimal places directly so even very small exponents cannot underflow to zero.
+function hasFraction(token: string): boolean {
+  const [coefficient, power = '0'] = token.split(/[eE]/);
+  const point = coefficient.indexOf('.');
+  const scale = (point < 0 ? 0 : coefficient.length - point - 1) - Number(power);
+  return scale > 0 && /[1-9]/.test(coefficient.replace('.', '').slice(-scale));
+}
+
+function checkCountLiterals(json: string): void {
+  if (!/:\s*-?\d+[.eE]/.test(json)) return;
+  // JSON.parse has already checked the syntax. Consume entire quoted strings, including escapes,
+  // so a script example in a note cannot masquerade as a property. Works on Node 18 as well.
+  const numericValue = /\s*:\s*(-?\d[\d.eE+-]*)/y;
+  const parts: string[] = [];
+  let copied = 0;
+  for (let start = json.indexOf('"'); start >= 0;) {
+    // A large string of escapes can overflow the regexp stack. Advance past each escape once.
+    let end = start + 1;
+    while (json[end] !== '"') end += json[end] === '\\' ? 2 : 1;
+    numericValue.lastIndex = end + 1;
+    const token = numericValue.exec(json)?.[1];
+    if (token && /[.eE]/.test(token) && Number.isSafeInteger(Number(token)) && hasFraction(token)
+        && JSON.parse(json.slice(start, end + 1)) === 'loopCount') {
+      parts.push(json.slice(copied, numericValue.lastIndex - token.length), 'null');
+      copied = numericValue.lastIndex;
+    }
+    start = json.indexOf('"', end + 1);
   }
-  return validateScript(data);
+  // Only the schema knows which keys are control fields. Validate a marked copy on the rare
+  // ambiguous input and return the untouched original when the key belongs to metadata.
+  if (parts.length) validateScript(JSON.parse(parts.join('') + json.slice(copied)));
+}
+
+/** Parse the original tokens before CLI preflight or import normalizes the count to a JS number. */
+export function parseScriptJson(json: string): unknown {
+  // JavaScript callers can supply a UTF-8 Buffer. Scan the exact same text JSON.parse consumed.
+  const text = String(json);
+  const data: unknown = JSON.parse(text);
+  checkCountLiterals(text);
+  return data;
+}
+
+export function importScript(json: string): Script {
+  try {
+    return validateScript(parseScriptJson(json));
+  } catch (error) {
+    if (error instanceof SyntaxError) throw new ScriptError('脚本不是合法 JSON');
+    throw error;
+  }
 }
 
 export function exportScript(script: Script): string {

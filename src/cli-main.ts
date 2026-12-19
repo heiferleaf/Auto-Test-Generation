@@ -9,6 +9,8 @@ import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { dirname, parse } from 'node:path';
 import { PlaywrightCdpAdapter, CdpError } from './cdp/adapter';
 import { runCli } from './cli';
+import { parseScriptJson } from './script/io';
+import { ScriptError } from './script/validate';
 import { Recorder } from './recorder/recorder';
 import { formatCoverage } from './recorder/coverage';
 import type { Script } from './types/step';
@@ -73,8 +75,9 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
       }
       let script: Script;
       try {
-        script = JSON.parse(readFileSync(args.script, 'utf-8')) as Script;
+        script = parseScriptJson(readFileSync(args.script, 'utf-8')) as Script;
       } catch (err) {
+        if (err instanceof ScriptError) throw err;
         console.error(`读取脚本失败: ${(err as Error).message}`);
         return 2;
       }

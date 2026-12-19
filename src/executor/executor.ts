@@ -151,6 +151,8 @@ async function runNode(adapter: CdpAdapter, node: Step, onStep: StepProgress, st
     case 'while': {
       const count = ctrl.loopCount ?? 1;
       const children = childrenOf(node);
+      // An empty fixed loop has no observable work. A condition still needs each real read.
+      if (!ctrl.condition && children.length === 0) break;
       // 起点在循环体内时，首轮仍需判断条件，命中起点后每轮执行整个循环体。
       for (let i = 0; i < count; i++) {
         if (ctrl.condition && !await evaluateCondition(adapter, node, onStep, state)) break;

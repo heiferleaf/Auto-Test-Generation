@@ -1,5 +1,5 @@
 // Shared browser/Node preflight: preserve editable drafts, reject invalid execution before any effect.
-import { SCRIPT_SCHEMAS, STEP_TYPES, STEP_SOURCES, CONTROL_KINDS, ASSERTION_KINDS, isLeafStep, validTextLocator } from '../types/step';
+import { SCRIPT_SCHEMAS, STEP_TYPES, STEP_SOURCES, CONTROL_KINDS, ASSERTION_KINDS, isLeafStep, isLoopCount, validTextLocator } from '../types/step';
 import { isValidBaselineName } from './baseline-name';
 import type { Script, Step, Assertion, Locator } from '../types/step';
 
@@ -97,9 +97,9 @@ function checkBranchPlacement(owner: Obj, path: string, stepId: string): void {
 function optionalStrings(v: Obj, keys: string[], path: string, stepId?: string): void {
   for (const key of keys) if (v[key] !== undefined && typeof v[key] !== 'string') fail(`${path}.${key}`, '必须是字符串', stepId);
 }
-function duration(v: unknown, path: string, stepId?: string, integer = false): void {
-  if (v !== undefined && (typeof v !== 'number' || !Number.isFinite(v) || v < 0 || (integer && !Number.isInteger(v)))) {
-    fail(path, integer ? '必须是非负有限整数' : '必须是非负有限数值', stepId);
+function duration(v: unknown, path: string, stepId?: string): void {
+  if (v !== undefined && (typeof v !== 'number' || !Number.isFinite(v) || v < 0)) {
+    fail(path, '必须是非负有限数值', stepId);
   }
 }
 function locator(v: unknown, path: string, stepId?: string): void {
@@ -186,7 +186,9 @@ export function validateScript(v: unknown): Script {
           checkBranchPlacement(s.control, `${path}.control`, id);
         }
         optionalStrings(s.control, ['name'], `${path}.control`, id);
-        duration(s.control.loopCount, `${path}.control.loopCount`, id, true);
+        if (s.control.loopCount !== undefined && !isLoopCount(s.control.loopCount)) {
+          fail(`${path}.control.loopCount`, '循环次数必须是非负安全整数', id);
+        }
         if (s.control.condition !== undefined) assertion(s.control.condition, `${path}.control.condition`, id);
       }
       if (!(STEP_SOURCES as readonly unknown[]).includes(s.source)) fail(`${path}.source`, '未知或缺少步骤来源', id);

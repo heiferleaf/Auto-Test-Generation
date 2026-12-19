@@ -17,6 +17,11 @@ export type ControlKind = typeof CONTROL_KINDS[number];
 /** The time budget for a condition wait when a script omits its explicit timeout. */
 export const DEFAULT_WAIT_UNTIL_TIMEOUT_MS = 10_000;
 
+/** Every iteration index must advance by exactly one, even at the configured upper bound. */
+export function isLoopCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
 /**
  * 步骤运行态（M3-R3）：**瞬时 UI 状态，刻意不作为 `Step` 的字段**。
  * 理由（SRP）：`Step` 是持久化数据（导出写盘、进 R5 版本层 diff），

@@ -18,7 +18,7 @@ import { Recorder, type InteractionEvent, sameFillLocator, shouldKeepRecordingEv
 import { formatCoverage } from '../recorder/coverage';
 import { ScriptEditor, isAtomicGroup } from '../editor/editor';
 import { parseShotsMap, shotToBase64, shotToDataUrl } from '../script/io';
-import { DEFAULT_WAIT_UNTIL_TIMEOUT_MS, isLeafStep, isPureTimer, SCRIPT_SCHEMA, stepLocator } from '../types/step';
+import { DEFAULT_WAIT_UNTIL_TIMEOUT_MS, isLeafStep, isLoopCount, isPureTimer, SCRIPT_SCHEMA, stepLocator } from '../types/step';
 import { CfgView, SHOT_HINT_NONE } from './cfg-view';
 import { TYPE_LABEL, atomicGroupName, compactLabel, describeLocator, describeStepBrief, stepAssertion } from './step-label';
 import { mapHighlightRect, viewportFromRect } from './highlight-map';
@@ -459,6 +459,8 @@ export class UiShell {
   private detailOpen = false;
   /** 表单草稿仅供当前编辑，关闭丢弃，确定时才更新 Script。 */
   private editorDraft?: Step;
+  // Rebuilding the condition form must not convert uncommitted input into a rounded number.
+  private loopCountDraft?: { stepId: string; value: string };
   /** 点选/框选后流图主栏；点空白后截图主栏。录制中始终流图主栏。 */
   private cfgPrimary = false;
   /** 舞台当前预览的 stepId（悬停可切，离开不撤回）。 */
@@ -1188,7 +1190,14 @@ export class UiShell {
       area.appendChild(this.editField(step, 'control.name', '组名', step.control.name ?? ''));
       if (step.control.kind === 'while') {
         const conditional = !!step.control.condition;
-        area.appendChild(this.editField(step, 'control.loopCount', conditional ? '最多循环次数' : '循环次数', String(step.control.loopCount ?? 1)));
+        const field = document.createElement('input');
+        area.appendChild(this.editField(step, 'control.loopCount', conditional ? '最多循环次数' : '循环次数',
+          String(step.control.loopCount ?? 1), { field }));
+        if (this.loopCountDraft?.stepId === step.id) field.value = this.loopCountDraft.value;
+        field.addEventListener('input', () => {
+          field.setCustomValidity('');
+          this.loopCountDraft = { stepId: step.id, value: field.value };
+        });
         const toggle = document.createElement('button');
         toggle.type = 'button';
         toggle.textContent = conditional ? '移除循环条件' : '添加循环条件';
@@ -1420,7 +1429,7 @@ export class UiShell {
         const baseCond = (patch.control?.condition ?? step.control?.condition) ?? ({ kind: 'visible' } as Assertion);
         patch.control = { ...baseCtrl, condition: { ...baseCond, value: v } };
       } else if (path === 'control.name') patch.control = { ...(patch.control ?? step.control!), name: v };
-      else if (path === 'control.loopCount') patch.control = { ...(patch.control ?? step.control!), loopCount: Number(v.trim() || '1') };
+      else if (path === 'control.loopCount') this.loopCountDraft = { stepId: step.id, value: v };
     });
     if (editedAssertion) Object.assign(patch, assertionEditPatch({ ...step, params: patch.params ?? step.params }, editedAssertion));
     return patch;
@@ -1444,12 +1453,16 @@ export class UiShell {
     const saved = { ...base, ...this.readEditPatch(base) };
     const countField = this.mount.querySelector<HTMLInputElement>('[data-edit-field="control.loopCount"]');
     if (countField && saved.control?.kind === 'while') {
-      const count = saved.control.loopCount ?? 1;
-      countField.setCustomValidity(Number.isInteger(count) && count >= 0 ? '' : '循环次数必须是非负整数');
+      const digits = countField.value.trim() || '1';
+      const count = Number(digits);
+      const valid = /^[0-9]+$/.test(digits) && isLoopCount(count);
+      countField.setCustomValidity(valid ? '' : '循环次数请填写 0 至 9007199254740991 的整数，仅限数字');
       if (!countField.reportValidity()) {
         this.clearSaveNotice();
         return;
       }
+      if (countField.value !== countField.defaultValue) saved.control = { ...saved.control, loopCount: count };
+      this.loopCountDraft = undefined;
     }
     const visualChanged = JSON.stringify({ locator: shotLocatorOf(original), target: original.target }) !== JSON.stringify({ locator: shotLocatorOf(saved), target: saved.target });
     if (visualChanged) {
@@ -2774,6 +2787,7 @@ export class UiShell {
   private openInspector(stepId: string): void {
     const step = this.findStep(stepId);
     if (!step) return;
+    this.loopCountDraft = undefined;
     this.editorDraft = step;
     this.selectedStepId = stepId;
     if (this.selectedIds.size <= 1) this.selectedIds = new Set([stepId]);
@@ -2787,6 +2801,7 @@ export class UiShell {
     if (!this.detailOpen && !this.saveNotice) return;
     this.detailOpen = false;
     this.editorDraft = undefined;
+    this.loopCountDraft = undefined;
     this.saveNotice = false;
     const pane = this.mount.querySelector('[data-detail]') as HTMLElement | null;
     this.mount.setAttribute('data-layout', this.layoutMode());
@@ -2808,6 +2823,7 @@ export class UiShell {
     this.cfgPrimary = false;
     this.detailOpen = false;
     this.editorDraft = undefined;
+    this.loopCountDraft = undefined;
     this.saveNotice = false;
     if (this.selectedStepId) this.selectedIds = new Set([this.selectedStepId]);
     else this.selectedIds.clear();
@@ -2857,6 +2873,7 @@ export class UiShell {
     this.selectedIds = new Set([stepId]);
     this.detailOpen = false;
     this.editorDraft = undefined;
+    this.loopCountDraft = undefined;
     this.saveNotice = false;
     this.packMenuIds = undefined;
     this.cfgPrimary = true;

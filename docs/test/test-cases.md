@@ -4,6 +4,10 @@
 > 项目约定见 [项目约定](../../AGENTS.md)。日常使用 `npm test` 启动默认回归，真机用例按环境开关启用，
 > 真机测试靠 `CODEBUDDY_LIVE=1` / `WORKBUDDY_LIVE=1` 环境变量开启，命令仍是 `npm test -- <文件>`。
 
+## 循环次数的输入与执行
+
+运行 `npm test -- test/loop-count-boundaries.test.ts test/loop-count-editor.test.ts test/loop-count-json.test.ts`。以写入哨兵验证超界次数在运行前被拒绝，独立限时进程验证空循环。通过 `app.boot()` 检查添加、移除条件后是否保留次数草稿及原稿，改正后保存并运行。另查原始 JSON 小数、指数、转义键名、8 MiB 转义文本、JavaScript 调用方直接交给导入函数的 UTF-8 Buffer、业务元数据和工作台文件改正重试。CLI 既有行为要求无效输入在连接前拒绝，并保留文件及语法错误与结构错误的退出码区别。
+
 ## 选择组的分支位置
 
 运行 `npm test -- test/misplaced-branch.test.ts`。在未选路径中错放备用操作，在其前面放一笔可观察的写入。通过 MCP 导入、打开、执行，检查字段路径、修正提示、原稿和零写入。再用两版脚本对照单分支、双分支和同名元数据。

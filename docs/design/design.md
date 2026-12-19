@@ -70,6 +70,8 @@
 
 选择组的 `children` 按真、假顺序放置分支。每枝需要多步时放一个顺序组。[错位分支的处理](electron-coverage-and-replay.md#560-在执行前发现错放的分支)在导入及整稿执行前一致生效。
 
+[循环次数](electron-coverage-and-replay.md#561-循环次数与空循环)为非负安全整数。原始脚本文件和 JSON 字符串在转成数字时不能把小数舍入为次数。工作台编辑时保留次数草稿至确认。
+
 叶子类型包括 `click`、`fill`、`select`、`selectFile`、`wait`、`assert`、`hover`、`eval`、`snapshot` 和 `waitUntil`。`repeat` 必须作为带 `children` 的循环组出现。
 
 `selectFile` 使用 `params.files` 保存相对引用。执行宿主先打开整稿涉及的每个测试文件，确认可读后释放句柄，再按业务顺序选择文件。派发回执缺失时停止后续步骤，本轮状态为 `unknown`。详见[文件选择与结果核对](electron-coverage-and-replay.md#510-通过业务附件检验操作覆盖)。
