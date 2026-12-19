@@ -1,0 +1,101 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Office delivery fixture</title>
+<button>选择分组</button><button>Select model: Hy4 flash</button>
+<div contenteditable="true" role="textbox" aria-label="任务描述" style="min-height: 2em"></div>
+<button id="send" aria-label="发送" disabled>发送</button>
+<p id="message"></p>
+<section id="cards"></section>
+<button id="all" hidden>查看所有产物</button>
+<aside id="list" hidden></aside>
+<section id="preview" hidden>
+  <div role="tab" aria-selected="true"></div>
+  <div><div id="save" role="button"></div><span><button id="share" aria-haspopup="menu" aria-expanded="false" aria-controls="channels"></button></span></div>
+  <ul role="none" id="channels" aria-labelledby="share" hidden></ul>
+</section>
+<aside aria-label="其他面板"><ul role="menu" id="other-menu" aria-label="另一文件的分享渠道" hidden></ul></aside>
+<script>
+  const find = selector => document.querySelector(selector);
+  const editor = find('[contenteditable]');
+  const send = find('#send');
+  const list = find('#list');
+  const preview = find('#preview');
+  const share = find('#share');
+  const menu = find('#channels');
+  const names = ['发送链接', '发送文件到微信', '发送文件到企业微信'];
+  const pendingChannels = new Map([['new-word', names[1]], ['new-slides', names[2]]]);
+  const evidence = window.officeEvidence = { tasks: [], previews: [], menus: [], channelClicks: [] };
+  let opened;
+
+  editor.addEventListener('input', () => { send.disabled = !editor.textContent.trim(); });
+  send.onclick = () => {
+    evidence.tasks.push(editor.textContent);
+    find('#message').textContent = editor.textContent;
+    editor.textContent = '';
+    send.disabled = true;
+    find('#all').hidden = false;
+  };
+  find('#all').onclick = () => { list.hidden = !list.hidden; };
+  const open = file => {
+    opened = file;
+    evidence.previews.push(file.id);
+    preview.hidden = false;
+    list.hidden = true;
+    menu.hidden = true;
+    share.setAttribute('aria-expanded', 'false');
+    const tab = preview.querySelector('[role=tab]');
+    tab.title = tab.textContent = file.name;
+    find('#save').setAttribute('aria-label', '保存 ' + file.name);
+    share.setAttribute('aria-label', '分享 ' + file.name);
+    share.textContent = '分享';
+  };
+  document.addEventListener('deliver-file', event => {
+    const file = event.detail;
+    const card = document.createElement('button');
+    const row = document.createElement('div');
+    row.setAttribute('role', 'button');
+    row.tabIndex = 0;
+    card.textContent = row.textContent = file.name;
+    card.onclick = row.onclick = () => open(file);
+    // In the product the conversation card and the preview toolbar both offer file sharing.
+    const cardShare = document.createElement('button');
+    cardShare.setAttribute('aria-label', '分享 ' + file.name);
+    cardShare.setAttribute('aria-haspopup', 'menu');
+    cardShare.onclick = () => evidence.menus.push({ file: 'card:' + file.id, options: names });
+    const group = document.createElement('article');
+    group.append(card, cardShare);
+    find('#cards').append(group);
+    list.append(row);
+  });
+  function addChannel(container, name) {
+    const channel = document.createElement('li');
+    channel.setAttribute('role', 'menuitem');
+    const caption = document.createElement('div');
+    caption.textContent = name;
+    const description = document.createElement('small');
+    description.textContent = '查看此方式的说明';
+    channel.append(caption, description);
+    channel.onclick = () => evidence.channelClicks.push({ file: opened.id, name });
+    container.append(channel);
+  }
+  share.onclick = () => {
+    menu.hidden = !menu.hidden;
+    share.setAttribute('aria-expanded', String(!menu.hidden));
+    if (menu.hidden) return;
+    menu.replaceChildren();
+    const available = names.filter(name => name !== pendingChannels.get(opened.id));
+    available.forEach(name => addChannel(menu, name));
+    evidence.menus.push({ file: opened.id, options: [...menu.children].map(node => node.firstElementChild.textContent) });
+    // A different panel supplies exactly the missing label while this file's menu is incomplete.
+    const other = find('#other-menu');
+    other.replaceChildren();
+    if (pendingChannels.has(opened.id)) addChannel(other, pendingChannels.get(opened.id));
+    other.hidden = !other.childElementCount;
+  };
+  document.addEventListener('enable-file-channels', () => {
+    pendingChannels.delete(opened.id);
+    menu.replaceChildren();
+    names.forEach(name => addChannel(menu, name));
+    find('#other-menu').hidden = true;
+  });
+</script>

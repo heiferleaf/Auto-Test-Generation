@@ -1,0 +1,199 @@
+import { randomUUID } from 'node:crypto';
+import type { KernelAdapter, RunSceneOptions } from './kernel-adapter';
+import { CdpError } from '../cdp/adapter';
+import type { Script, Step } from '../types/step';
+import type { SessionSnapshot, SharedRun } from './shared-state';
+import { assertIdle, SessionBusyError } from './activity';
+import { isLeafStep, isPureTimer, stepAssertion, stepLocator } from '../types/step';
+import { withRootRun, withStepTarget } from './run-context';
+import { validateRunnableScript } from '../script/validate';
+import { assertionFailureLocator, failureSubjectOf, type FailureSubject } from '../executor/failure-context';
+
+/** One server owns the operation, progress and terminal evidence for every connected client. */
+export class KernelSession {
+  readonly state: SessionSnapshot = { sessionId: randomUUID(), revision: 0, connected: false, targets: [], mode: 'idle' };
+  private unsubscribeConnection?: () => void;
+  constructor(readonly adapter: KernelAdapter, private emit: (event: string, data: unknown) => void) {
+    this.syncConnection();
+    this.unsubscribeConnection = adapter.onConnectionChanged?.(() => this.publish());
+  }
+  dispose(): void { this.unsubscribeConnection?.(); this.unsubscribeConnection = undefined; }
+  private syncConnection(): void {
+    const connection = this.adapter.getConnectionState?.();
+    if (!connection) return;
+    this.state.connected = connection.connected;
+    // Disconnected capture modes end locally; an in-flight run keeps its own terminal evidence.
+    if (!connection.connected && (this.state.mode === 'recording' || this.state.mode === 'picking')) this.state.mode = 'idle';
+    if (connection.connected && connection.connectedPort !== undefined) this.state.connectedPort = connection.connectedPort;
+    else delete this.state.connectedPort;
+  }
+  assertIdle(): void {
+    if (this.state.mode !== 'idle') throw new SessionBusyError(this.state.mode);
+    assertIdle(this.adapter);
+  }
+  publish(): void {
+    this.state.revision += 1;
+    this.syncConnection();
+    this.state.targets = this.state.connected ? this.adapter.listTargets() : [];
+    this.emit('session-state', this.state);
+  }
+  load(script: Script): void { this.assertIdle(); this.state.script = script; this.state.run = undefined; this.emit('load-script', script); this.publish(); }
+
+  async playback(
+    script: Script, fromStepId?: string, kind: SharedRun['kind'] = 'script', includeProgress = false,
+    plan?: ReadonlyMap<string, RunSceneOptions>,
+  ) {
+    this.assertIdle();
+    // Shared playback consumes the selected connection; only an explicit connect may establish another one.
+    if (this.adapter.getConnectionState?.().connected === false) {
+      throw new CdpError('CDP_NOT_CONNECTED', '调试连接已断开，请先显式 connect 后再运行');
+    }
+    validateRunnableScript(script, fromStepId);
+    return withRootRun(this.adapter, async () => {
+      const run: SharedRun = { id: randomUUID(), kind, status: 'running', fromStepId, steps: Object.create(null) };
+      this.state.mode = 'running'; this.state.run = run;
+      const shots: Script['shots'] = kind === 'script' ? Object.assign(Object.create(null), script.shots ?? {}) : undefined;
+      if (shots) this.state.script = { ...script, shots };
+      const index = new Map<string, Step>();
+      const pendingClickShots = new Map<string, { shot?: string; error?: string }>();
+      const stack = [...script.steps];
+      while (stack.length) { const step = stack.pop()!; index.set(step.id, step); stack.push(...(step.children ?? [])); }
+      this.publish();
+      try {
+        const result = await this.adapter.playback(script, async (stepId, status) => {
+          if (this.state.run !== run || run.status !== 'running') return;
+          run.steps[stepId] = status;
+          const step = index.get(stepId);
+          const progress = { runId: run.id, stepId, status };
+          if (!shots || !step || !isLeafStep(step)) {
+            this.emit('step-progress', progress);
+            return;
+          }
+          // This attempt owns the executed leaf's evidence. Skipped leaves keep their historical images.
+          delete shots[stepId];
+          if (status === 'running') {
+            // 先拍再放行动作。真实点击复用一次严格定位的预拍，避免截图之间控件消失或错位。
+            const preview = plan?.get(stepId);
+            let shot: string | undefined;
+            if (step.type === 'click') {
+              const capture = await this.preClickScene(step);
+              pendingClickShots.set(stepId, capture);
+              if (preview) shot = capture.shot;
+            }
+            // 旧适配器的普通截图可给工作台预览，不能作为已确认点击对象的历史证据。
+            if (preview && (step.type !== 'click' || !this.adapter.captureClickScene)) {
+              shot = await this.previewScene(step, preview);
+            }
+            this.emit('step-progress', shot ? { ...progress, shot } : progress);
+            return;
+          }
+          this.emit('step-progress', progress);
+          if (step.type === 'click') {
+            const capture = pendingClickShots.get(stepId);
+            if (status === 'pass') {
+              if (capture?.shot) shots[stepId] = 'data:image/png;base64,' + capture.shot;
+              else if (capture?.error) run.error ??= capture.error;
+            }
+            pendingClickShots.delete(stepId);
+            return;
+          }
+          if (status === 'pass' && !isPureTimer(step)) {
+            try {
+              const locator = stepLocator(step);
+              // Burn the executed object's frame into this step's PNG, so cached history needs no live coordinates.
+              const options = { ...(step.target ? { target: step.target } : {}), ...(locator ? { highlight: locator } : {}) };
+              const png = await this.captureRunScene(Object.keys(options).length ? options : undefined);
+              shots[stepId] = `data:image/png;base64,${png.toString('base64')}`;
+            } catch (error) { run.error ??= `步骤 ${stepId} 截图缺失：${error instanceof Error ? error.message : String(error)}`; }
+          }
+        }, fromStepId);
+        run.result = result;
+        const subject = failureSubjectOf(result);
+        run.status = result.ok ? 'passed' : 'failed';
+        if (subject?.phase === 'click-acknowledgement') run.status = 'unknown';
+        if (result.error) run.error = run.error ? `${result.error}；${run.error}` : result.error;
+        if (!result.ok && result.failedStepId) run.failure = await this.failureScene(script, result.failedStepId, subject);
+        // Bind the reply to its own completed run before publishing idle to the next caller.
+        return includeProgress && kind === 'script' ? { ...result, runId: run.id, progress: { ...run.steps } } : result;
+      } catch (error) {
+        run.status = 'unknown'; run.error = error instanceof Error ? error.message : String(error);
+        throw error;
+      } finally {
+        this.state.mode = 'idle'; this.publish();
+      }
+    });
+  }
+
+  private async preClickScene(step: Step): Promise<{ shot?: string; error?: string }> {
+    try {
+      const capture = this.adapter.captureClickScene;
+      const locator = step.locator;
+      if (!capture || !locator) throw new Error('适配器无法确认本轮点击对象配图');
+      const png = await withStepTarget(this.adapter, step.target, true,
+        () => capture.call(this.adapter, locator, step.target));
+      return { shot: png.toString('base64') };
+    } catch (error) {
+      return { error: `步骤 ${step.id} 截图缺失：${error instanceof Error ? error.message : String(error)}` };
+    }
+  }
+
+  /** 预览只允许拍该步骤实际绑定的界面。截图失败不改变动作或条件的执行结果。 */
+  private async previewScene(step: Step, preview: RunSceneOptions): Promise<string | undefined> {
+    if (preview.target !== undefined && preview.target !== step.target) return;
+    try {
+      const png = await withStepTarget(this.adapter, step.target, true,
+        () => this.captureRunScene({ target: step.target, highlight: preview.highlight }));
+      return Buffer.isBuffer(png) ? png.toString('base64') : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private captureRunScene(opts?: RunSceneOptions): Promise<Buffer> {
+    return this.adapter.captureRunScene ? this.adapter.captureRunScene(opts) : this.adapter.screenshot(opts);
+  }
+
+  private async failureScene(script: Script, stepId: string, subject?: FailureSubject): Promise<NonNullable<SharedRun['failure']>> {
+    const stack = [...script.steps];
+    let step: Step | undefined;
+    while (stack.length) { const candidate = stack.pop()!; if (candidate.id === stepId) { step = candidate; break; } stack.push(...(candidate.children ?? [])); }
+    const confirmed = subject?.stepId === stepId ? subject : undefined;
+    const target = confirmed ? confirmed.target : step?.target;
+    const scene: NonNullable<SharedRun['failure']> = { stepId, target };
+    if (confirmed?.phase === 'target') {
+      // The selected renderer never became trustworthy; photographing the previous page would invent evidence.
+      scene.error = '目标选择失败，无法确认失败界面；未采集截图或高亮区域';
+      return scene;
+    }
+    const unconfirmed = (subject !== undefined && !confirmed)
+      || (!confirmed && step !== undefined && isLeafStep(step) && step.type !== 'assert' && step.expect !== undefined);
+    // The shared operation remains busy until evidence is acquired, so the next run cannot change the scene.
+    try {
+      // The run's frozen index resolves to the original entry, even if observation selected another interface.
+      await withStepTarget(this.adapter, target, true, async () => {
+        if (target) await this.adapter.selectTarget(target);
+        scene.pngBase64 = (await this.captureRunScene(target ? { target } : undefined)).toString('base64');
+        if (unconfirmed) {
+          scene.error = '失败阶段未确认，无法确定高亮对象；已保留失败截图';
+          return;
+        }
+        let locator = confirmed?.locator;
+        if (!confirmed && step) {
+          // Legacy adapters still use the actual observer's scope, never a redundant locator on a page-wide condition.
+          if (step.control?.kind === 'if') locator = assertionFailureLocator(step.control.condition);
+          else if (step.type === 'assert' || step.type === 'waitUntil') locator = assertionFailureLocator(stepAssertion(step));
+          else locator = step.locator;
+        }
+        if (locator) {
+          const rect = await this.adapter.locateVisual(locator);
+          if (rect.visible) scene.rect = rect;
+          else scene.error = '定位目标未找到或不可见；已保留失败截图，高亮区域不可用';
+        } else {
+          // Whole-page conditions have real screenshots but no element region to outline.
+          scene.error = '此步骤未提供元素定位（例如整页条件）；已保留失败截图，高亮区域不适用';
+        }
+      });
+    } catch (error) { scene.error = error instanceof Error ? error.message : String(error); }
+    return scene;
+  }
+}

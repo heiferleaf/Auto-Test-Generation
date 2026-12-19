@@ -2,12 +2,16 @@
 // 每个 case 入口 `args = args ?? {}`；targetId 的 null 当缺省。
 
 import { readFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import type { CdpAdapter, ScreenshotOptions, TargetInfo } from '../cdp/adapter';
+import { readTargetSnapshot } from '../cdp/adapter';
 import type { Assertion, Locator, Script, Step, StepType } from '../types/step';
-import { SCRIPT_SCHEMA } from '../types/step';
+import type { RunProgress, RunResult, RunResultWithProgress } from '../types/run';
+import { DEFAULT_WAIT_UNTIL_TIMEOUT_MS, SCRIPT_SCHEMA } from '../types/step';
 import { runCli } from '../cli';
 import { runAssertion } from '../executor/assert';
 import { importScript, exportScript } from '../script/io';
+import { validateRunnableAssertion } from '../script/validate';
 import { parseLoadScriptArg } from '../ui/bridge-server';
 import { Recorder, type InteractionEvent } from '../recorder/recorder';
 import { resolveHostJudge } from '../vision/host';
@@ -17,7 +21,7 @@ import { TOOL_NAMES } from './tool-catalog';
 export type McpAdapter = CdpAdapter & {
   refreshTargets?: () => Promise<TargetInfo[]>;
   screenshot?: (opts?: ScreenshotOptions) => Promise<Buffer>;
-  startRecording?: (onEvent?: (e: InteractionEvent) => void) => void;
+  startRecording?: (onEvent?: (e: InteractionEvent) => void) => void | Promise<void>;
   stopRecording?: () => Promise<InteractionEvent[]>;
 };
 
@@ -37,6 +41,11 @@ export type McpDeps = {
   stopWorkbench: () => Promise<{ stopped: boolean; url?: string; reused?: boolean }>;
   /** 最近一次录制事件，供 record.get_steps；可选。 */
   recorded?: InteractionEvent[];
+  /** IDs for the completed batch only; keep identity without retaining another copy of recorded values. */
+  recordedStepIds?: string[];
+  /** Only a successful start in this MCP session authorizes collecting a shared backend result. */
+  recordingStarted?: boolean;
+  executeScript?: (script: Script, fromStepId?: string, kind?: 'script' | 'probe', includeProgress?: boolean) => Promise<RunResult | RunResultWithProgress>;
 };
 
 export type ToolOk = { ok: true; data: unknown };
@@ -52,7 +61,10 @@ function ok(data: unknown): ToolOk {
 }
 
 function targetIdOf(args: Record<string, unknown>): string | undefined {
-  return asOptionalString(args.targetId) ?? asOptionalString(args.target);
+  const id = args.targetId ?? args.target;
+  if (omitted(id)) return undefined;
+  if (typeof id !== 'string' || !id.trim()) throw new Error('目标界面 ID 必须是非空字符串');
+  return id;
 }
 
 function locatorOf(raw: unknown): Locator | undefined {
@@ -70,13 +82,33 @@ function withTarget(step: Step, targetId: string | undefined): Step {
 }
 
 async function runProbe(deps: McpDeps, step: Step): Promise<ToolResult> {
-  const res = await runCli({
-    adapter: deps.adapter,
-    script: probeScript(step),
-    ctx: { judge: resolveHostJudge() },
-  });
-  if (!res.ok) return fail(`步骤失败${res.failedStepId ? `（${res.failedStepId}）` : ''}`);
+  const script = probeScript(step);
+  const res = deps.executeScript
+    ? await deps.executeScript(script, undefined, 'probe')
+    : await runCli({ adapter: deps.adapter, script, ctx: { judge: resolveHostJudge() } });
+  if (!res.ok) return fail(`步骤失败${res.failedStepId ? `（${res.failedStepId}）` : ''}${res.error ? `：${res.error}` : ''}`);
   return ok({ ok: true, stepId: step.id });
+}
+
+async function executeSteps(deps: McpDeps, script: Script, fromStepId: string | undefined, includeProgress: boolean) {
+  if (deps.executeScript) {
+    // The owning workbench resolves its own judge. A function must never cross JSON-RPC.
+    if (!includeProgress) return deps.executeScript(script, fromStepId);
+    const result = await deps.executeScript(script, fromStepId, 'script', true);
+    if (!('runId' in result && 'progress' in result)) {
+      // A reused workbench may predate step receipts. Its reported business result still matters.
+      const outcome = result.ok ? '成功' : `失败（${result.failedStepId ?? '步骤未知'}）：${result.error ?? '原因未知'}`;
+      throw new Error(`脚本已返回${outcome}，工作台未提供该次运行的步骤回执。请先核对软件中的业务记录。`);
+    }
+    return result;
+  }
+  const options = { script, fromStepId, adapter: deps.adapter, ctx: { judge: resolveHostJudge() } };
+  if (!includeProgress) return runCli(options);
+  // An injected adapter has no shared workbench. Collect events from the same runCli call.
+  const runId = randomUUID();
+  const progress: RunProgress = Object.create(null);
+  const result = await runCli({ ...options, onStep: (id, status) => { progress[id] = status; } });
+  return { ...result, runId, progress };
 }
 
 function readScriptArg(args: Record<string, unknown>): Script {
@@ -91,19 +123,17 @@ function readScriptArg(args: Record<string, unknown>): Script {
 }
 
 function asAssertion(args: Record<string, unknown>): Assertion {
-  if (!omitted(args.assertion) && typeof args.assertion === 'object') {
-    return args.assertion as Assertion;
+  let condition = args.assertion;
+  if (omitted(condition)) {
+    if (omitted(args.kind)) throw new Error('需要 assertion 或 kind');
+    const flat: Record<string, unknown> = { kind: args.kind };
+    for (const key of ['locator', 'value', 'waitMs']) {
+      if (!omitted(args[key])) flat[key] = args[key];
+    }
+    condition = flat;
   }
-  const kind = asOptionalString(args.kind);
-  if (!kind) throw new Error('需要 assertion 或 kind');
-  const a: Assertion = { kind: kind as Assertion['kind'] };
-  const loc = locatorOf(args.locator);
-  if (loc) a.locator = loc;
-  const value = asOptionalString(args.value);
-  if (value !== undefined) a.value = value;
-  const waitMs = asOptionalNumber(args.waitMs);
-  if (waitMs !== undefined) a.waitMs = waitMs;
-  return a;
+  validateRunnableAssertion(condition);
+  return condition;
 }
 
 let seq = 0;
@@ -140,8 +170,9 @@ export async function dispatchTool(name: string, rawArgs: unknown, deps: McpDeps
           port: asOptionalNumber(args.port),
           appPath: asOptionalString(args.appPath),
         });
-        const port = asOptionalNumber(args.port);
-        return ok({ connected: true, ...(port !== undefined ? { port } : {}) });
+        const connection = deps.adapter.getConnectionState?.();
+        const port = connection?.connectedPort;
+        return ok({ connected: connection?.connected ?? true, ...(port !== undefined ? { port } : {}) });
       }
       case 'app.disconnect': {
         await deps.adapter.disconnect();
@@ -159,7 +190,7 @@ export async function dispatchTool(name: string, rawArgs: unknown, deps: McpDeps
         if (typeof deps.adapter.refreshTargets === 'function') {
           await deps.adapter.refreshTargets();
         }
-        if (tid) deps.adapter.selectTarget(tid);
+        if (tid) return ok(await readTargetSnapshot(deps.adapter, tid));
         return ok(await deps.adapter.snapshot());
       }
       case 'page.click': {
@@ -171,23 +202,25 @@ export async function dispatchTool(name: string, rawArgs: unknown, deps: McpDeps
           source: 'agent',
           locator,
         }, targetIdOf(args));
-        return runProbe(deps, step);
+        return await runProbe(deps, step);
       }
       case 'page.fill': {
         const locator = locatorOf(args.locator);
         if (!locator) return fail('page.fill 需要 locator');
+        if (typeof args.value !== 'string') return fail('page.fill 需要显式的字符串 value，清空请传空串');
         const step: Step = withTarget({
           id: probeId('fill'),
           type: 'fill',
           source: 'agent',
           locator,
-          params: { value: omitted(args.value) ? '' : String(args.value) },
+          params: { value: args.value },
         }, targetIdOf(args));
-        return runProbe(deps, step);
+        return await runProbe(deps, step);
       }
       case 'page.wait': {
         const durationMs = asOptionalNumber(args.durationMs);
-        const text = asOptionalString(args.text);
+        // Preserve the exact user-visible text, including meaningful surrounding spaces.
+        const text = omitted(args.text) ? undefined : String(args.text);
         if (durationMs === undefined && text === undefined) {
           return fail('page.wait 需要 durationMs 或 text');
         }
@@ -197,7 +230,7 @@ export async function dispatchTool(name: string, rawArgs: unknown, deps: McpDeps
           source: 'agent',
           params: { durationMs, key: text },
         }, targetIdOf(args));
-        return runProbe(deps, step);
+        return await runProbe(deps, step);
       }
       case 'page.waitUntil': {
         const assertion = asAssertion(args);
@@ -207,10 +240,10 @@ export async function dispatchTool(name: string, rawArgs: unknown, deps: McpDeps
           source: 'agent',
           params: {
             assertion,
-            timeoutMs: asOptionalNumber(args.timeoutMs) ?? 10_000,
+            timeoutMs: asOptionalNumber(args.timeoutMs) ?? DEFAULT_WAIT_UNTIL_TIMEOUT_MS,
           },
         }, targetIdOf(args));
-        return runProbe(deps, step);
+        return await runProbe(deps, step);
       }
       case 'page.screenshot': {
         const shot = deps.adapter.screenshot;
@@ -231,15 +264,14 @@ export async function dispatchTool(name: string, rawArgs: unknown, deps: McpDeps
         });
       }
       case 'actions.execute_steps': {
-        const script = readScriptArg(args);
-        const fromStepId = asOptionalString(args.fromStepId);
-        const res = await runCli({
-          adapter: deps.adapter,
-          script,
-          fromStepId,
-          ctx: { judge: resolveHostJudge() },
-        });
-        return ok(res);
+        // Flat calls mix Script fields with tool options. Only authored fields belong in the workbench's draft.
+        const { fromStepId: requestedStart, includeProgress, ...scriptArgs } = args;
+        const fromStepId = requestedStart ?? undefined;
+        if (fromStepId !== undefined && (typeof fromStepId !== 'string' || !fromStepId.trim())) {
+          return fail('fromStepId 必须是脚本中存在的非空步骤 ID');
+        }
+        if (includeProgress !== undefined && typeof includeProgress !== 'boolean') return fail('includeProgress 必须为布尔值');
+        return ok(await executeSteps(deps, readScriptArg(scriptArgs), fromStepId, includeProgress === true));
       }
       case 'script.import': {
         const json = asOptionalString(args.json);
@@ -272,24 +304,38 @@ export async function dispatchTool(name: string, rawArgs: unknown, deps: McpDeps
         if (typeof deps.adapter.startRecording !== 'function') {
           return fail('当前适配器不支持录制');
         }
-        deps.adapter.startRecording();
+        await deps.adapter.startRecording();
+        deps.recordingStarted = true;
         return ok({ recording: true });
       }
       case 'record.stop': {
         if (typeof deps.adapter.stopRecording !== 'function') {
           return fail('当前适配器不支持录制');
         }
+        // An idle stop reads this session's archive, never another client's last backend recording.
+        if (!deps.recordingStarted) return ok({ events: deps.recorded?.slice() ?? [] });
         const events = await deps.adapter.stopRecording();
         if (deps.recorded) {
-          deps.recorded.length = 0;
-          deps.recorded.push(...events);
+          if (deps.recorded !== events) {
+            deps.recorded.length = 0;
+            deps.recorded.push(...events);
+          }
+          deps.recordedStepIds = [];
         }
+        deps.recordingStarted = false;
         return ok({ events });
       }
       case 'record.get_steps': {
+        if (!deps.recorded) return ok({ steps: [] });
         const rec = new Recorder();
-        for (const ev of deps.recorded ?? []) rec.record(ev);
-        return ok({ steps: rec.toSteps() });
+        const ids = deps.recordedStepIds ?? (deps.recordedStepIds = []);
+        const steps = deps.recorded.map((event, index) => {
+          const step = rec.toSingleStep(event, ids[index]);
+          ids[index] = step.id;
+          return step;
+        });
+        ids.length = steps.length;
+        return ok({ steps });
       }
       default:
         if (!TOOL_NAMES.includes(name)) {

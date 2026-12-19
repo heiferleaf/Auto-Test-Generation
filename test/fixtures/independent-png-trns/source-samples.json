@@ -1,0 +1,193 @@
+{
+  "contract": "Full non-premultiplied RGBA sample equality; 8-bit v equals 16-bit v*257; alpha-zero source RGB is retained",
+  "fixtures": [
+    {
+      "name": "rgba8-transparent-red.png",
+      "bitDepth": 8,
+      "colorType": 6,
+      "rawSourceSamples": [
+        255,
+        0,
+        0,
+        0
+      ],
+      "transparentKey": null,
+      "expectedFullRgbaSamples": [
+        255,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "name": "rgb8-trns-red.png",
+      "bitDepth": 8,
+      "colorType": 2,
+      "rawSourceSamples": [
+        255,
+        0,
+        0
+      ],
+      "transparentKey": [
+        255,
+        0,
+        0
+      ],
+      "expectedFullRgbaSamples": [
+        255,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "name": "rgba8-transparent-blue.png",
+      "bitDepth": 8,
+      "colorType": 6,
+      "rawSourceSamples": [
+        0,
+        0,
+        255,
+        0
+      ],
+      "transparentKey": null,
+      "expectedFullRgbaSamples": [
+        0,
+        0,
+        255,
+        0
+      ]
+    },
+    {
+      "name": "gray8-trns127.png",
+      "bitDepth": 8,
+      "colorType": 0,
+      "rawSourceSamples": [
+        127
+      ],
+      "transparentKey": [
+        127
+      ],
+      "expectedFullRgbaSamples": [
+        127,
+        127,
+        127,
+        0
+      ]
+    },
+    {
+      "name": "rgba8-transparent-gray127.png",
+      "bitDepth": 8,
+      "colorType": 6,
+      "rawSourceSamples": [
+        127,
+        127,
+        127,
+        0
+      ],
+      "transparentKey": null,
+      "expectedFullRgbaSamples": [
+        127,
+        127,
+        127,
+        0
+      ]
+    },
+    {
+      "name": "rgba16-transparent-red257.png",
+      "bitDepth": 16,
+      "colorType": 6,
+      "rawSourceSamples": [
+        257,
+        0,
+        0,
+        0
+      ],
+      "transparentKey": null,
+      "expectedFullRgbaSamples": [
+        257,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "name": "rgb16-trns-red257.png",
+      "bitDepth": 16,
+      "colorType": 2,
+      "rawSourceSamples": [
+        257,
+        0,
+        0
+      ],
+      "transparentKey": [
+        257,
+        0,
+        0
+      ],
+      "expectedFullRgbaSamples": [
+        257,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "name": "rgba8-transparent-red1.png",
+      "bitDepth": 8,
+      "colorType": 6,
+      "rawSourceSamples": [
+        1,
+        0,
+        0,
+        0
+      ],
+      "transparentKey": null,
+      "expectedFullRgbaSamples": [
+        1,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "name": "rgb16-key256-pixel257.png",
+      "bitDepth": 16,
+      "colorType": 2,
+      "rawSourceSamples": [
+        257,
+        0,
+        0
+      ],
+      "transparentKey": [
+        256,
+        0,
+        0
+      ],
+      "expectedFullRgbaSamples": [
+        257,
+        0,
+        0,
+        65535
+      ]
+    },
+    {
+      "name": "rgba16-opaque-red257.png",
+      "bitDepth": 16,
+      "colorType": 6,
+      "rawSourceSamples": [
+        257,
+        0,
+        0,
+        65535
+      ],
+      "transparentKey": null,
+      "expectedFullRgbaSamples": [
+        257,
+        0,
+        0,
+        65535
+      ]
+    }
+  ]
+}

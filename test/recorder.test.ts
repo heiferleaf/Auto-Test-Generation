@@ -81,19 +81,20 @@ describe('emitRecordingEvent：stop 与增量 drain 竞态', () => {
   });
 });
 
-describe('录制噪声过滤：空 fill / presentation', () => {
-  it('空 fill 丢弃；连续 fill 只留最新非空值', () => {
+describe('录制值保真与装饰节点过滤', () => {
+  it('连续 fill 保留最终值，空串表示真实清空', () => {
     const loc = { role: 'textbox', css: 'textarea' };
-    expect(shouldKeepRecordingEvent({ type: 'fill', locator: loc, params: { value: '' } })).toBe(false);
+    expect(shouldKeepRecordingEvent({ type: 'fill', locator: loc, params: { value: '' } })).toBe(true);
     const merged = mergeRecordingEvent(
       [{ type: 'fill', locator: loc, params: { value: '你' } }],
       { type: 'fill', locator: loc, params: { value: '你好' } },
     );
     expect(merged).toHaveLength(1);
     expect(merged[0].params?.value).toBe('你好');
-    const dropped = mergeRecordingEvent(merged, { type: 'fill', locator: loc, params: { value: '' } });
-    expect(dropped).toBe(merged);
-    expect(dropped[0].params?.value).toBe('你好');
+    const cleared = mergeRecordingEvent(merged, { type: 'fill', locator: loc, params: { value: '' } });
+    expect(cleared).toHaveLength(1);
+    expect(cleared[0].params?.value).toBe('');
+    expect(merged[0].params?.value).toBe('你好');
   });
 
   it('role=presentation 的点击不进列表', () => {

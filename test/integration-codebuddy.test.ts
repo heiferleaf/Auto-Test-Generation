@@ -13,6 +13,8 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { readFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { PlaywrightCdpAdapter } from '../src/cdp/adapter';
 import type { CdpAdapter, VisualCapable } from '../src/cdp/adapter';
+import { randomUUID } from 'node:crypto';
+import { expectWindowScreenshot } from './helpers/live-window-screenshot';
 import { resolveAssetPath } from '../src/util/path';
 
 // 靶机连接同时具备基础 CDP 能力与可视化能力（PlaywrightCdpAdapter 实现两者）。
@@ -24,8 +26,7 @@ function resolvePath(rel: string): string {
 }
 
 const LIVE = process.env.CODEBUDDY_LIVE === '1';
-const EXE = 'C:\\Users\\harveyhfye\\AppData\\Local\\Programs\\CodeBuddy CN\\CodeBuddy CN.exe';
-const PORT = 9222;
+const PORT = Number(process.env.CDP_PORT ?? 9222);
 
 // 读取"预期结果说明文件"（测试先行：预期以文件形式声明）。
 const expectedPath = resolvePath('./fixtures/codebuddy-expected.md');
@@ -74,12 +75,14 @@ live('CodeBuddy 真实靶机集成测试', () => {
     report.push(`  - page: ${pages.length}, webview: ${webviews.length}`);
     // 预期：至少 1 个 page + 若干 webview（IDE 多面板）
     expect(pages.length).toBeGreaterThanOrEqual(1);
+    expect(webviews.length).toBeGreaterThan(0);
   });
 
   it('步骤2：快照主窗口可交互元素非空', async () => {
     const nodes = await adapter.snapshot();
     report.push(`- 主窗口 snapshot 节点数: ${nodes.length}`);
     expect(nodes.length).toBeGreaterThan(0);
+    expect(nodes.some(node => node.role === 'button' || node.role === 'textbox')).toBe(true);
   });
 
   it('步骤6：文本断言 - 标题包含 CodeBuddy', async () => {
@@ -94,11 +97,12 @@ live('CodeBuddy 真实靶机集成测试', () => {
 const liveVisual = LIVE ? describe : describe.skip;
 liveVisual('CodeBuddy 可视化测试（M2 实现）', () => {
   it('步骤4：截图主窗口非空白且落盘可验证', async () => {
-    const savePath = resolvePath('./reports/codebuddy-main.png');
+    const savePath = resolvePath(`./reports/codebuddy-main-${randomUUID()}.png`);
     const buf = await adapter.screenshot({ savePath });
     report.push(`- 主窗口截图字节数: ${buf.length}, 落盘: ${savePath}`);
     expect(buf.length).toBeGreaterThan(0);
     expect(existsSync(savePath)).toBe(true);
+    expectWindowScreenshot(buf, savePath);
   });
   it('步骤5：侧栏可见且在视口内', async () => {
     const box = await adapter.locateVisual({ name: '侧栏' });

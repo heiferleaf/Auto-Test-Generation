@@ -7,11 +7,11 @@ import { ScriptEditor } from '../src/editor/editor';
 import { buildCfgGraph } from '../src/ui/cfg-view';
 import { runScript, AssertionError } from '../src/executor/executor';
 import type { Script, Step } from '../src/types/step';
-import type { CdpAdapter } from '../src/cdp/adapter';
+import { PlaywrightCdpAdapter, type CdpAdapter } from '../src/cdp/adapter';
 import { RECORD_INJECT } from '../src/recorder/inject';
-import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
-import { dirname, join } from 'node:path';
+import { chromium, type Browser } from 'playwright';
+import * as targetDiscovery from '../src/cdp/targets';
+import { independentDom } from './helpers/independent-dom';
 
 type AnyKernel = any;
 
@@ -216,7 +216,9 @@ describe('选择/断言/循环可执行', () => {
       async wait() { calls.push('wait'); },
       async eval() { return true; },
       async snapshot() { return []; },
-      async query() { return { visible: true, exists: true, text: 'ok' }; },
+      async query(locator: { name?: string }) {
+        return locator.name === 'Nope' ? null : { visible: true, exists: true, text: 'ok' };
+      },
       async pageText() { return null; },
     } as unknown as CdpAdapter;
 
@@ -226,7 +228,7 @@ describe('选择/断言/循环可执行', () => {
       steps: [
         {
           id: 'g-if', type: 'assert', source: 'manual',
-          control: { kind: 'if' },
+          control: { kind: 'if', condition: { kind: 'exists', locator: { name: 'Open Folder' } } },
           children: [{
             id: 'true', type: 'wait', source: 'manual', control: { kind: 'sequence' },
             children: [{ id: 't1', type: 'click', source: 'manual', locator: { name: 'Open Folder' } }],
@@ -270,10 +272,61 @@ describe('录制注入覆盖 contenteditable / iframe / shadow', () => {
     expect(RECORD_INJECT).toMatch(/composedPath/);
   });
 
-  it('webview 注入失败不得写入 injectedTargets（iframe 要能重试）', () => {
-    const here = dirname(fileURLToPath(import.meta.url));
-    const src = readFileSync(join(here, '../src/cdp/adapter.ts'), 'utf8');
-    expect(src).toMatch(/\.then\(\(\) => \{\s*this\.injectedTargets\.add\(t\.info\.id\)/);
-    expect(src).toMatch(/injectRecorderIntoTargets\(\)/);
-  });
+  it('webview 注入失败可重试、成功不重复，旧轮迟到不能阻止新轮重试', async () => {
+    const view = independentDom('<input aria-label="Controlled webview input" data-testid="injected-input">');
+    const browser = { on: vi.fn(), isConnected: () => true, close: vi.fn(async () => {}) } as unknown as Browser;
+    let injections = 0;
+    let phase: 'initial' | 'hold-old' | 'new-fails' | 'new-succeeds' = 'initial';
+    let releaseOld: (() => void) | undefined;
+    const controlledTarget = {
+      evaluate: async (source: string): Promise<any> => {
+        if (source === RECORD_INJECT) {
+          injections++;
+          if ((phase === 'initial' && injections === 1) || phase === 'new-fails') throw new Error('WEBVIEW_NO_CONTEXT: controlled target not ready');
+          if (phase === 'hold-old') return new Promise(resolve => { releaseOld = () => { view.window.eval(source); resolve(true); }; });
+        }
+        return view.window.eval(source);
+      },
+      dispose: vi.fn(),
+    };
+    const connect = vi.spyOn(chromium, 'connectOverCDP').mockResolvedValue(browser);
+    const enumerate = vi.spyOn(targetDiscovery, 'enumerateTargets').mockResolvedValue([
+      { info: { id: 'controlled-webview', type: 'webview', title: 'Controlled webview', isMain: true }, target: controlledTarget as any },
+    ]);
+    const oldFetch = globalThis.fetch;
+    vi.stubGlobal('fetch', vi.fn(async (address: string | URL | Request) => ({ ok: true, json: async () => String(address).endsWith('/json/version') ? {} : [] })));
+    const adapter = new PlaywrightCdpAdapter();
+    const input = view.window.document.querySelector('input') as HTMLInputElement;
+    const typeInTarget = (value: string) => { input.value = value; input.dispatchEvent(new view.window.Event('input', { bubbles: true })); };
+    try {
+      await adapter.connect({ port: 9213 });
+      expect(adapter.listTargets()).toEqual([{ id: 'controlled-webview', type: 'webview', title: 'Controlled webview', isMain: true }]);
+      const first: any[] = []; adapter.startRecording(event => first.push(event));
+      await vi.waitFor(() => expect(injections).toBe(2), { timeout: 2_000 });
+      typeInTarget('captured after retry');
+      await vi.waitFor(() => expect(first).toHaveLength(1), { timeout: 2_000 });
+      expect(first[0]).toMatchObject({ target: 'controlled-webview', type: 'fill', params: { value: 'captured after retry' } });
+      await new Promise(resolve => setTimeout(resolve, 550));
+      expect(injections).toBe(2);
+      expect(await adapter.stopRecording()).toHaveLength(1);
+
+      phase = 'hold-old'; adapter.startRecording(() => {});
+      await vi.waitFor(() => expect(releaseOld).toBeTypeOf('function'));
+      expect(injections).toBe(3); await adapter.stopRecording();
+      phase = 'new-fails'; const fresh: any[] = []; adapter.startRecording(event => fresh.push(event));
+      expect(injections).toBe(4);
+      releaseOld!(); await Promise.resolve(); await Promise.resolve();
+      phase = 'new-succeeds';
+      await vi.waitFor(() => expect(injections).toBe(5), { timeout: 2_000 });
+      typeInTarget('fresh recording after old completion');
+      await vi.waitFor(() => expect(fresh).toHaveLength(1), { timeout: 2_000 });
+      expect(fresh[0]).toMatchObject({ target: 'controlled-webview', type: 'fill', params: { value: 'fresh recording after old completion' } });
+      await new Promise(resolve => setTimeout(resolve, 550));
+      expect(injections).toBe(5);
+      expect(await adapter.stopRecording()).toHaveLength(1);
+    } finally {
+      releaseOld?.(); await adapter.disconnect(); view.window.close();
+      connect.mockRestore(); enumerate.mockRestore(); vi.stubGlobal('fetch', oldFetch);
+    }
+  }, 10_000);
 });

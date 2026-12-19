@@ -1,0 +1,175 @@
+{
+  "schema": "electron-auto-test/step/v2",
+  "app": {
+    "name": "WorkBuddy",
+    "version": "5.11.3"
+  },
+  "steps": [
+    {
+      "id": "search-scheduled-tasks",
+      "type": "wait",
+      "source": "agent",
+      "control": {
+        "kind": "sequence",
+        "name": "在定时任务中搜索，清除筛选并返回新建任务"
+      },
+      "meta": {
+        "note": "起点为新建任务页，当前中文定时任务列表显示“已暂停”状态分组。用预期无匹配的测试词检查搜索结果，清除后恢复列表。"
+      },
+      "children": [
+        {
+          "id": "require-task-home",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "role": "button",
+                "name": "创作文档"
+              }
+            },
+            "timeoutMs": 8000
+          },
+          "meta": {
+            "note": "确认起点为新建任务页"
+          }
+        },
+        {
+          "id": "open-schedules",
+          "type": "click",
+          "source": "agent",
+          "locator": {
+            "role": "tab",
+            "name": "定时任务"
+          },
+          "meta": {
+            "note": "打开定时任务"
+          }
+        },
+        {
+          "id": "require-schedule-list",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "textContains",
+              "locator": {
+                "testId": "automation-workspace"
+              },
+              "value": "已暂停"
+            },
+            "timeoutMs": 8000
+          },
+          "meta": {
+            "note": "确认已经显示任务状态分组"
+          }
+        },
+        {
+          "id": "open-search",
+          "type": "click",
+          "source": "agent",
+          "locator": {
+            "role": "button",
+            "name": "搜索定时任务/记录"
+          },
+          "meta": {
+            "note": "展开定时任务的搜索框"
+          }
+        },
+        {
+          "id": "enter-unmatched-query",
+          "type": "fill",
+          "source": "agent",
+          "locator": {
+            "role": "textbox"
+          },
+          "params": {
+            "value": "atg-no-scheduled-task-41738"
+          },
+          "meta": {
+            "note": "输入测试查询词"
+          }
+        },
+        {
+          "id": "verify-no-match",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "textContains",
+              "locator": {
+                "testId": "automation-workspace"
+              },
+              "value": "没有匹配的定时任务"
+            },
+            "timeoutMs": 8000
+          },
+          "meta": {
+            "note": "确认定时任务结果区显示无匹配"
+          }
+        },
+        {
+          "id": "clear-search",
+          "type": "click",
+          "source": "agent",
+          "locator": {
+            "role": "button",
+            "name": "清除"
+          },
+          "meta": {
+            "note": "清除查询词"
+          }
+        },
+        {
+          "id": "verify-list-restored",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "textContains",
+              "locator": {
+                "testId": "automation-workspace"
+              },
+              "value": "已暂停"
+            },
+            "timeoutMs": 8000
+          },
+          "meta": {
+            "note": "核对任务状态分组重新出现"
+          }
+        },
+        {
+          "id": "back-to-new-task",
+          "type": "click",
+          "source": "agent",
+          "locator": {
+            "role": "tab",
+            "name": "新建任务"
+          },
+          "meta": {
+            "note": "返回新建任务"
+          }
+        },
+        {
+          "id": "verify-home",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "role": "button",
+                "name": "创作文档"
+              }
+            },
+            "timeoutMs": 8000
+          },
+          "meta": {
+            "note": "核对新建任务页恢复"
+          }
+        }
+      ]
+    }
+  ]
+}

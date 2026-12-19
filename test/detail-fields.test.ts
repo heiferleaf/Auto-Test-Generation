@@ -113,7 +113,8 @@ describe('B6 详情区字段补全 + 失败高亮（§2.3/§2.7）', () => {
     const kernel = makeMockKernel({ ok: false, failedStepId: 'b' });
     const { shell, mount } = boot(kernel, s);
     // jsdom 的 Element.prototype 可能没有 scrollIntoView，直接挂一个 mock 上去。
-    const spy = vi.fn();
+    const scrolled: Element[] = [];
+    const spy = vi.fn(function (this: Element) { scrolled.push(this); });
     (Element.prototype as any).scrollIntoView = spy;
     try {
       await shell.runAll();
@@ -122,7 +123,7 @@ describe('B6 详情区字段补全 + 失败高亮（§2.3/§2.7）', () => {
       expect(cfgNode.getAttribute('data-cfg-status')).toBe('fail');
       expect(cfgNode.classList.contains('is-fail')).toBe(true);
       // 失败步被滚入视口
-      expect(spy).toHaveBeenCalled();
+      expect(scrolled.map(element => element.getAttribute('data-cfg-node'))).toContain('b');
     } finally {
       delete (Element.prototype as any).scrollIntoView;
     }

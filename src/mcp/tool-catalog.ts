@@ -48,17 +48,15 @@ export const TOOL_DEFS: ToolDef[] = [
   {
     name: 'launch-target',
     description:
-      '按当前平台拉起 scripts/targets.json 里登记的被测软件，返回实际调试端口。不要假设 9222。'
-      + 'name 取 targets.json 的登记名（当前预置 vscode / codebuddy / workbuddy，可自行增补任意 Electron 软件）；'
-      + '要测的软件不在目录里、或装在非默认位置时，改用 app.connect 的 appPath 直接给可执行文件路径。',
+      '按当前平台启动已登记的 Electron 桌面应用并返回本次实例的实际调试端口。目录外应用可使用 app.connect 的 appPath，或直接连接已授权调试端口。',
     inputSchema: obj({
-      name: { type: 'string', description: 'targets.json 中的 name（当前预置：vscode / codebuddy / workbuddy）' },
-      port: { type: 'number', description: '覆盖启动脚本端口；省略则用该靶机目录默认值' },
+      name: { type: 'string', description: '项目启动目录 scripts/targets.json 中登记的应用 name' },
+      port: { type: 'number', description: '显式指定调试端口；占用则拒绝。省略按应用默认端口选择可用端口' },
     }),
   },
   {
     name: 'target.stop',
-    description: '停止本会话 launch-target 拉起的被测进程（按调试端口杀监听进程）。',
+    description: '仅停止本会话 launch-target 保存句柄的被测实例。端口只用于索引该句柄，拒绝停止外部连接的实例。',
     inputSchema: obj({
       port: { type: 'number', description: '省略则用本会话上次 launch-target 返回的端口' },
     }),
@@ -79,7 +77,7 @@ export const TOOL_DEFS: ToolDef[] = [
   {
     name: 'app.connect',
     description:
-      'CDP connectOverCDP，连上带调试端口的 Chromium 内核进程（Electron 软件或 Chrome）。'
+      '通过 CDP 连接已授权调试端口的 Chromium 内核进程（Electron 软件或 Chrome）。'
       + 'port 用 launch-target 的返回值；省略则走内核探测，不要口播 9222。'
       + 'appPath 给可执行文件完整路径时由本平台拉起它并自动加 --remote-debugging-port（跨平台首选）。',
     inputSchema: obj({
@@ -95,13 +93,13 @@ export const TOOL_DEFS: ToolDef[] = [
   {
     name: 'app.list_targets',
     description:
-      '列出外层 page 与嵌套 webview。写脚本前先调本工具，把返回的 id 写入步骤的 target 字段；观察用 page.snapshot({ targetId })。',
+      '列出当前连接的 page 和 webview。用 page.snapshot({ targetId }) 观察相关界面。脚本在唯一可信主界面执行的步骤可省略 target；内嵌界面的步骤使用本次识别的 id。新会话重新识别显式绑定。',
     inputSchema: obj(),
   },
   {
     name: 'page.snapshot',
     description:
-      '可交互节点快照。可选 targetId（默认当前目标）。JSON 里的 null 视为缺省，不会当成 id。',
+      '当前已挂载的候选控件。text 是至多 200 个 UTF-16 码元的预览；同前缀条目可能相同。可用 page.screenshot 核实可见差异，在软件显示下批条目后再次观察。可选 targetId，省略或 null 使用当前目标。',
     inputSchema: obj({
       targetId: { type: ['string', 'null'], description: 'list_targets 的 id；省略/null=当前页' },
     }),
@@ -118,7 +116,7 @@ export const TOOL_DEFS: ToolDef[] = [
   {
     name: 'page.fill',
     description:
-      '可选单步探针：在指定 target 上填一次。整条测试请写成 Script JSON 后走 actions.execute_steps。',
+      '可选单步探针：在指定 target 上填一次，value 需显式传字符串，传空串清空。整条测试请写成 Script JSON 后走 actions.execute_steps。',
     inputSchema: obj({
       locator: locatorProp,
       value: { type: 'string' },
@@ -137,8 +135,7 @@ export const TOOL_DEFS: ToolDef[] = [
   {
     name: 'page.waitUntil',
     description:
-      '轮询直到断言成立。支持 kind=textContains（搜快照控件文本，未命中时自动回落到整页文本，' +
-      '故无 role 的 div/p/span 里的提示语也断言得到；带 locator 时只在该范围内找）。可带 targetId。',
+      '轮询直到断言成立。textContains 读取指定目标的真实整页文本或 locator 元素文本。可带 targetId；不重发先前动作。',
     inputSchema: obj({
       kind: { type: 'string', description: '如 textContains / exists / visible' },
       value: { type: 'string' },
@@ -160,10 +157,11 @@ export const TOOL_DEFS: ToolDef[] = [
   },
   {
     name: 'actions.execute_steps',
-    description: '执行整份 Script（内核 runCli）。步骤已有 target 字段会被执行器遵守。' + SCRIPT_JSON_RULES,
+    description: '执行整份 Script，遵守步骤的 target，可按需返回本次运行的步骤状态。' + SCRIPT_JSON_RULES,
     inputSchema: obj({
       script: { description: 'Script 对象或 JSON 字符串' },
-      fromStepId: { type: ['string', 'null'] },
+      fromStepId: { type: ['string', 'null'], description: '精确匹配步骤 ID。省略或 null 表示从头执行。' },
+      includeProgress: { type: 'boolean', description: '为 true 时另返回 runId 和 progress。progress 按步骤 ID 记录本次最后实际报告的 running、pass 或 fail。' },
     }),
   },
   {

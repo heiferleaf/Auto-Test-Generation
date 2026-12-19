@@ -1,36 +1,48 @@
 // CDP 适配层：基于 Playwright connectOverCDP 控制 Electron 应用。
 // 设计依据：docs/design/design.md §5；错误需带明确错误码，不静默崩溃（§8-5）。
 
-import { spawn, type ChildProcess } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { chromium, type Browser, type Frame, type Page } from 'playwright';
 import WebSocket from 'ws';
 import type { Locator, Script } from '../types/step';
+import { DEFAULT_WAIT_UNTIL_TIMEOUT_MS } from '../types/step';
+import type { RunResult } from '../types/run';
 import { runCli } from '../cli';
 export type { Locator } from '../types/step';
 import type { InteractionEvent } from '../recorder/recorder';
 import { mergeRecordingEvent, emitRecordingEvent } from '../recorder/recorder';
 import {
   RECORD_INJECT, RECORD_DRAIN, REC_STATS_DRAIN, PICK_INJECT, PICK_DRAIN, PICK_STOP,
-  REC_ACTIVE_ON, REC_ACTIVE_OFF, highlightPaintSource, HIGHLIGHT_CLEAR, sanitizeLocator,
+  REC_ACTIVE_ON, REC_ACTIVE_OFF, highlightPaintSource, CLICK_HIGHLIGHT_PAINT, HIGHLIGHT_CLEAR, sanitizeLocator,
   normalizeHighlightResult, type HighlightPaintResult,
 } from '../recorder/inject';
 import { buildCoverage, normalizeStats, type RecordingCoverage, type TargetCoverage } from '../recorder/coverage';
 import {
   enumerateTargets,
+  type RawCdpTarget,
   findTarget,
   mainTarget,
   resolveLocator,
   locatorToSelector,
   clickOnPage,
+  withClickOnPage,
   fillOnPage,
   type TargetEntry,
   type TargetInfo,
 } from './targets.js';
-import { WebviewCdpTarget } from './webview-session';
+import { WebviewCdpTarget, type CdpTarget } from './webview-session';
+import { hasLongExactCaption } from './long-caption';
+import { hasExactClickSubject, hasRecordedButtonPosition, READ_PAGE_TEXT_SOURCE, readElementSource } from './dom-query';
+import { nativeClickPointReader, nativeClickSubjectSource } from './native-click';
+import { captureFrameViewport } from './frame-screenshot';
+import { nativeSelectSource } from './native-select';
+import { acquireActivity, assertIdle } from '../session/activity';
+import { currentRunTarget, insideRootRun, registerRunTargets, selectRunTarget } from '../session/run-context';
 import { probeLiveCdpPort, parseCdpProbeList } from '../ui/cdp-port';
 import { resolveHostJudge } from '../vision/host';
+import { chooseFreePort, ownedBrowserEndpoint, requireRunningLauncher, spawnTargetProcess, TargetReadinessTimeout, waitForTargetReady } from './launch-process';
 
 export type { TargetInfo, TargetType } from './targets.js';
 
@@ -41,13 +53,9 @@ function errMsg(err: unknown): string {
   return err instanceof Error ? (err.message || err.name) : String(err);
 }
 
-/**
- * 高亮层与截图层是否不一致：webview 目标（无 Playwright page）能把框画进它的内层 context，
- * 但 Playwright 拍不到这一层，screenshot 会回退主窗口 —— 框在图上看不到。
- * 抽成纯函数，好让「层不匹配」这条规则被单测钉住，而不是埋在 catch 里。
- */
-export function highlightLayerMismatch(entry: { page?: unknown } | undefined): boolean {
-  return !!entry && !entry.page;
+/** A native guest captures its own viewport. An unknown surface must never fall back to the host. */
+export function highlightLayerMismatch(entry: { page?: unknown; target?: unknown } | undefined): boolean {
+  return !!entry && !entry.page && !(entry.target instanceof WebviewCdpTarget);
 }
 
 /** 快照节点：可交互元素清单（UC-02 雏形）。 */
@@ -128,7 +136,7 @@ export interface Recordable {
  */
 export interface Pickable {
   /** 进入点选态：注入一次性监听，用户在靶机点击元素后回调 onPick 并自动停止。 */
-  startPick(onPick: (locator: Locator) => void): void;
+  startPick(onPick: (locator: Locator, targetId?: string) => void): void;
   /** 取消点选：移除监听，丢弃未命中的会话。 */
   cancelPick(): void;
 }
@@ -138,20 +146,28 @@ export type ConnectOptions = {
   appPath?: string;
   launchArgs?: string[];
 };
+export type SelectOptions = { by?: 'value' | 'label' };
+
+/** Runtime identity of the committed CDP connection, independent of launch requests. */
+export type CdpConnectionState = { connected: boolean; connectedPort?: number };
 
 export interface CdpAdapter {
   // opts 可选：默认端口 9222（测试契约 test/cdp.test.ts 以无参形式调用）。
   connect(opts?: ConnectOptions): Promise<void>;
   disconnect(): Promise<void>;
+  getConnectionState?(): CdpConnectionState;
+  onConnectionChanged?(listener: (state: CdpConnectionState) => void): () => void;
   listTargets(): TargetInfo[];
   selectTarget(id: string): void;
   click(loc: Locator): Promise<void>;
   fill(loc: Locator, value: string): Promise<void>;
-  select(loc: Locator, option: string): Promise<void>;
+  select(loc: Locator, option: string, options?: SelectOptions): Promise<void>;
   hover(loc: Locator): Promise<void>;
   wait(opts: { text?: string; durationMs?: number }): Promise<void>;
   eval(code: string): Promise<unknown>;
   snapshot(): Promise<SerializedNode[]>;
+  /** Remote adapters select and capture on the process that owns the renderer. */
+  snapshotTarget?(id: string): Promise<SerializedNode[]>;
   query(loc: Locator): Promise<unknown>;
   /**
    * 整页可读文本（含非交互元素，如无 role 的 div/p/span 里的状态提示）。
@@ -163,7 +179,26 @@ export interface CdpAdapter {
    * selector 给出时只取该子树；底层取不到（如 webview context 未就绪）返回 null，
    * 由调用方决定降级，不抛。
    */
-  pageText(selector?: string): Promise<string | null>;
+  pageText?(selector?: string): Promise<string | null>;
+}
+
+const pendingSnapshotReads = new WeakMap<CdpAdapter, Promise<void>>();
+
+/** Legacy injected adapters may consult their selected target after an asynchronous operation. */
+export async function readTargetSnapshot(adapter: CdpAdapter, id: unknown): Promise<SerializedNode[]> {
+  if (typeof id !== 'string' || !id.trim()) throw new Error('目标界面 ID 必须是非空字符串');
+  if (adapter.snapshotTarget) return adapter.snapshotTarget(id);
+  const previous = pendingSnapshotReads.get(adapter) ?? Promise.resolve();
+  const read = previous.then(async () => {
+    await adapter.selectTarget(id);
+    return adapter.snapshot();
+  });
+  const settled = read.then(() => {}, () => {});
+  pendingSnapshotReads.set(adapter, settled);
+  try { return await read; }
+  finally {
+    if (pendingSnapshotReads.get(adapter) === settled) pendingSnapshotReads.delete(adapter);
+  }
 }
 
 /** 带错误码的适配层异常，便于上层区分处理（design.md §8-5）。 */
@@ -178,6 +213,37 @@ export class CdpError extends Error {
   }
 }
 
+type RecordingCycle = {
+  history: InteractionEvent[];
+  interrupted: Promise<void>;
+  interrupt: () => void;
+};
+
+type PickTarget = {
+  target: CdpTarget;
+  injected: boolean;
+  pending?: Promise<unknown>;
+};
+
+type PickCycle = {
+  active: boolean;
+  listener: ((locator: Locator, targetId?: string) => void) | null;
+  release: () => void;
+  targets: Map<string, PickTarget>;
+  timer?: ReturnType<typeof setInterval>;
+  stopping?: Promise<void>;
+};
+
+/** Raw guest connections belong to the published list; repeated enumeration can retain the same handle. */
+function releaseTargets(entries: TargetEntry[], keep: TargetEntry[] = []): void {
+  const retained = new Set(keep.map(entry => entry.target));
+  for (const { target } of entries) {
+    if (!retained.has(target)) {
+      try { target.dispose?.(); } catch { /* A retired transport can already be closed. */ }
+    }
+  }
+}
+
 export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordable, Pickable {
   private browser?: Browser;
   private child?: ChildProcess;
@@ -185,6 +251,71 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
   private current?: TargetEntry;
   private port = DEFAULT_CDP_PORT;
   private lastSuccessfulPort?: number;
+  private connectionGeneration = 0;
+  private refreshing?: { generation: number; task: Promise<TargetInfo[]> };
+  private connectionListeners = new Set<(state: CdpConnectionState) => void>();
+  /** 同一连接的宿主可能合成内嵌页的画面。所有截图依次完成绘框、捕获和清理。 */
+  private screenshotTail?: Promise<void>;
+
+  constructor() {
+    registerRunTargets(this, () => {
+      const browser = this.browser;
+      const generation = this.connectionGeneration;
+      const entries = new Map(this.targets.map(entry => [entry.info.id, entry]));
+      const pages = this.targets.filter(entry => entry.info.type === 'page' && entry.page);
+      const defaultEntry = pages.length === 1 ? pages[0] : undefined;
+      const liveEntry = (entry: TargetEntry): TargetEntry => {
+        if (entry.page?.isClosed()) throw new CdpError('CDP_TARGET_CLOSED', `运行目标 ${entry.info.id} 已关闭`);
+        return entry;
+      };
+      return {
+        validate: () => {
+          if (this.browser !== browser || this.connectionGeneration !== generation) {
+            throw new CdpError('CDP_RUN_CONNECTION_CHANGED', '运行期间连接已改变，不能继续操作旧界面');
+          }
+        },
+        defaultTarget: () => {
+          if (!defaultEntry) throw new CdpError('CDP_DEFAULT_TARGET_UNAVAILABLE', '无法确认唯一默认软件界面，请由Agent绑定此步骤的实际界面');
+          return liveEntry(defaultEntry);
+        },
+        resolveTarget: (id) => {
+          const entry = entries.get(id);
+          if (!entry) throw new CdpError('CDP_TARGET_NOT_FOUND', `本次运行未找到目标 ${id}`);
+          return liveEntry(entry);
+        },
+      };
+    });
+  }
+
+  getConnectionState(): CdpConnectionState {
+    return this.browser ? { connected: true, connectedPort: this.port } : { connected: false };
+  }
+
+  onConnectionChanged(listener: (state: CdpConnectionState) => void): () => void {
+    this.connectionListeners.add(listener);
+    return () => { this.connectionListeners.delete(listener); };
+  }
+
+  private publishConnection(): void {
+    const state = this.getConnectionState();
+    for (const listener of this.connectionListeners) {
+      try { listener(state); } catch { /* A subscriber must not undo a committed connection. */ }
+    }
+  }
+
+  private browserDisconnected(browser: Browser): void {
+    // A retired browser can close after its replacement is already serving requests.
+    if (this.browser !== browser) return;
+    this.connectionGeneration += 1;
+    this.browser = undefined;
+    const targets = this.targets;
+    this.targets = [];
+    this.current = undefined;
+    this.interruptRecording();
+    void this.clearPickResources();
+    releaseTargets(targets);
+    this.publishConnection();
+  }
 
   // M3 录制：累积当前 target 捕获的交互事件（仅在 startRecording 后生效）。
   private recording = false;
@@ -193,6 +324,13 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
   private recordingListener: ((e: InteractionEvent) => void) | null = null;
   /** 增量 drain 定时器句柄。 */
   private recordingTimer: number | null = null;
+  /** Serialize buffer reads so stop cannot overtake an incremental drain. */
+  private recordingDrain: Promise<void> | null = null;
+  private recordingCycle?: RecordingCycle;
+  private targetWatchGeneration = 0;
+  private targetWatchAbort?: AbortController;
+  private targetWatchRetries = new Set<ReturnType<typeof setTimeout>>();
+  private recordingLease?: () => void;
   /** 浏览器级 CDP 会话（监听 Target.targetCreated，捕捉录制中途动态新增的 webview）。 */
   private recordBrowserWs?: WebSocket;
   /** 本轮录制已注入监听器的 target id 集合，避免重复注入。 */
@@ -201,89 +339,119 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
   private lastCoverage: RecordingCoverage | null = null;
   /** 上一次 screenshot 的高亮绘制结果（画没画上、为什么没画上）。 */
   private lastHighlight: HighlightPaintResult | null = null;
-  /** drain 重入锁：drainIncremental 由 250ms 定时器触发，若上次还没结束又到点，直接跳过，
-   * 不叠加——否则挂死的 target 会让计时器不断地堆积 pending evaluate。 */
-  private drainBusy = false;
   /** 单个 target drain 的硬超时：evaluate 既不 resolve 也不 reject（注入层卡死/上下文失效）
    * 时，.catch 捕获不到，必须靠 race 一个定时器把它判死，否则整体串行 await 会卡死。 */
-  private readonly drainTimeoutMs = 3000;
+  private static readonly drainTimeoutMs = 3000;
 
   async connect(opts?: ConnectOptions): Promise<void> {
     // WS 边界：opts 可能是 null；已连接时 playback/runCli 会再调 connect() 且不带 port，
     // 不得回落到默认 9222 把用户刚连上的活口冲掉。
     const o = opts ?? {};
     const port = o.port ?? (this.browser ? this.port : DEFAULT_CDP_PORT);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new CdpError('CDP_INVALID_PORT', `非法调试端口：${port}`);
+    }
     if (this.browser && !o.appPath && port === this.port) {
       // 已连同一端口：runCli/playback 会再调 connect() 且不带 port。
       // 录制过程中 refreshTargets 可能把 current 冲掉，这里补回主目标，避免回放 CDP_NO_TARGET。
-      if (!this.current) {
+      if (!this.current && !insideRootRun(this)) {
+        assertIdle(this);
         await this.refreshTargets();
         this.current = mainTarget(this.targets);
       }
       return;
     }
-    this.port = port;
-
-    if (o.appPath) {
-      this.child = this.launchApp(o.appPath, port, o.launchArgs);
-      await this.waitForPort(port);
-    }
-
-    const endpoint = `http://127.0.0.1:${port}`;
+    const release = acquireActivity(this, 'connecting');
+    const previous = { browser: this.browser, child: this.child };
+    let nextBrowser: Browser | undefined;
+    let nextChild: ChildProcess | undefined;
+    let nextTargets: TargetEntry[] = [];
+    let nextDisconnected = false;
+    let committed = false;
     try {
-      this.browser = await chromium.connectOverCDP(endpoint);
-    } catch (err) {
-      const extra = parseCdpProbeList(process.env.CDP_PROBE_PORTS);
-      const live = await probeLiveCdpPort({
-        skip: port,
-        preferred: port,
-        lastSuccessful: this.lastSuccessfulPort,
-        extra,
-      });
-      if (live !== undefined) {
-        this.port = live;
-        try {
-          this.browser = await chromium.connectOverCDP(`http://127.0.0.1:${live}`);
-        } catch (err2) {
-          await this.killChild();
-          throw new CdpError(
-            'CDP_CONNECT_FAILED',
-            `无法连接 ${endpoint}，自动探测到 ${live} 也无法 connectOverCDP`,
-            err2,
-          );
-        }
-      } else {
-        await this.killChild();
-        throw new CdpError(
-          'CDP_CONNECT_FAILED',
-          `无法连接 ${endpoint}；已探测本机调试端口号段与 CDP_PROBE_PORTS 的 /json，均无 DevTools`,
-          err,
-        );
+      let selectedPort = port;
+      let endpoint = `http://127.0.0.1:${port}`;
+      if (o.appPath) {
+        nextChild = await this.launchApp(o.appPath, port, o.launchArgs);
+        await waitForTargetReady(nextChild, port, 15_000);
+        const verified = nextChild.pid && await ownedBrowserEndpoint(nextChild.pid, port);
+        requireRunningLauncher(nextChild);
+        if (!verified) throw new Error(`CDP 端口 ${port} 不属于本次启动的进程`);
+        endpoint = verified;
       }
-    }
-
-    await this.refreshTargets();
-    this.current = mainTarget(this.targets);
-    if (!this.current) {
-      throw new CdpError('CDP_NO_TARGET', `连接成功但未发现任何 page/webview 目标（${endpoint}）`);
-    }
-    this.lastSuccessfulPort = this.port;
+      try {
+        // Existing Electron contexts own their download, focus and media settings.
+        nextBrowser = await chromium.connectOverCDP(endpoint, { noDefaults: true });
+      } catch (err) {
+        // 显式端口与本次启动的应用都有确定身份，不能用其他应用的活口掩盖失败。
+        const live = o.port !== undefined || o.appPath ? undefined : await probeLiveCdpPort({
+          skip: port, preferred: port, lastSuccessful: this.lastSuccessfulPort,
+          extra: parseCdpProbeList(process.env.CDP_PROBE_PORTS),
+        });
+        if (live === undefined) throw new CdpError('CDP_CONNECT_FAILED', `无法连接 ${endpoint}`, err);
+        selectedPort = live;
+        try {
+          nextBrowser = await chromium.connectOverCDP(`http://127.0.0.1:${live}`, { noDefaults: true });
+        } catch (cause) {
+          throw new CdpError('CDP_CONNECT_FAILED', `无法连接 ${endpoint}，探测端口 ${live} 也无法连接`, cause);
+        }
+      }
+      const candidate = nextBrowser;
+      candidate.on('disconnected', () => { nextDisconnected = true; this.browserDisconnected(candidate); });
+      // Enumerate the candidate locally so concurrent read-only requests still see the old identity.
+      const raw = await this.fetchRawTargets(selectedPort).catch(() => undefined);
+      nextTargets = await enumerateTargets(candidate, raw);
+      const nextCurrent = mainTarget(nextTargets);
+      if (nextChild) requireRunningLauncher(nextChild);
+      if (nextDisconnected || !candidate.isConnected()) throw new CdpError('CDP_CONNECT_FAILED', `调试连接在准备目标期间断开（${selectedPort}）`);
+      if (!nextCurrent) throw new CdpError('CDP_NO_TARGET', `连接成功但未发现任何 page/webview 目标（${selectedPort}）`);
+      // The old browser may have acquired different guest connections during this preparation.
+      const retiredTargets = this.targets;
+      this.connectionGeneration += 1;
+      this.browser = candidate;
+      this.port = selectedPort;
+      this.targets = nextTargets;
+      this.current = nextCurrent;
+      this.child = nextChild;
+      this.lastSuccessfulPort = selectedPort;
+      committed = true;
+      this.publishConnection();
+      releaseTargets(retiredTargets);
+      if (previous.browser !== candidate) await previous.browser?.close().catch(() => {});
+      try { if (previous.child && !previous.child.killed) previous.child.kill(); } catch { /* Already exited. */ }
+    } catch (error) {
+      if (!committed) {
+        releaseTargets(nextTargets);
+        await nextBrowser?.close().catch(() => {});
+        try { if (nextChild && !nextChild.killed) nextChild.kill(); } catch { /* Already exited. */ }
+      }
+      if (o.appPath && !(error instanceof CdpError)) {
+        const code = error instanceof TargetReadinessTimeout ? 'CDP_PORT_TIMEOUT' : 'CDP_LAUNCH_FAILED';
+        throw new CdpError(code, `启动应用失败：${o.appPath}（${error instanceof Error ? error.message : String(error)}）`, error);
+      }
+      throw error;
+    } finally { release(); }
   }
 
   async disconnect(): Promise<void> {
+    if (this.recordingLease) await this.stopRecording();
+    await this.clearPickResources();
+    assertIdle(this);
     try {
       await this.browser?.close();
     } catch {
       // 关闭失败不应掩盖主流程结果。
     }
     this.recording = false;
-    this.recorded = [];
     this.stopTargetWatch();
     this.cancelPick();
-    for (const t of this.targets) t.target.dispose?.();
+    releaseTargets(this.targets);
+    const wasConnected = this.browser !== undefined;
+    this.connectionGeneration += 1;
     this.browser = undefined;
     this.targets = [];
     this.current = undefined;
+    if (wasConnected) this.publishConnection();
     await this.killChild();
   }
 
@@ -295,7 +463,7 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
     script: Script,
     onStep?: import('../executor/executor').StepProgress,
     fromStepId?: string,
-  ): Promise<{ ok: boolean; failedStepId?: string }> {
+  ): Promise<RunResult> {
     // onStep 仅在同进程内调用（bridge-server 传入以转推给浏览器端）；
     // 跨 WS 的 WsKernel 不传此参数——函数不可序列化，详见 CODEBUDDY.md §4.1。
     // ctx 同理只在服务端进程内构造：apikey 从不出服务端，更不会进 Script JSON。
@@ -307,6 +475,7 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
   }
 
   selectTarget(id: string): void {
+    if (selectRunTarget(this, id)) return;
     const found = findTarget(this.targets, id);
     if (!found) {
       throw new CdpError(
@@ -320,9 +489,38 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
   /** 重新枚举目标（窗口/webview 可能动态增减）。 */
   async refreshTargets(): Promise<TargetInfo[]> {
     const browser = this.requireBrowser();
-    const raw = await this.fetchRawTargets().catch(() => undefined);
+    const generation = this.connectionGeneration;
+    const refresh = () => this.refreshBrowserTargets(browser, generation);
+    // Preserve the ordering of explicit refresh requests without blocking a replacement browser.
+    const pending = this.refreshing;
+    const task = pending?.generation === generation ? pending.task.then(refresh, refresh) : refresh();
+    this.refreshing = { generation, task };
+    try { return await task; }
+    finally { if (this.refreshing?.task === task) this.refreshing = undefined; }
+  }
+
+  private async refreshBrowserTargets(browser: Browser, generation: number): Promise<TargetInfo[]> {
+    const stillCurrent = () => this.browser === browser && generation === this.connectionGeneration;
+    if (!stillCurrent()) return this.listTargets();
+    let raw: RawCdpTarget[] | undefined;
+    try {
+      raw = await this.fetchRawTargets(this.port);
+    } catch (error) {
+      if (!stillCurrent()) return this.listTargets();
+      // A failed discovery request proves nothing about availability of an existing native renderer.
+      if (this.targets.some(entry => entry.target instanceof WebviewCdpTarget)) throw error;
+      raw = undefined;
+    }
+    if (!stillCurrent()) return this.listTargets();
+    const previous = this.targets;
+    const targets = await enumerateTargets(browser, raw, undefined, previous);
+    // A delayed refresh must not repopulate targets after disconnect or a successful switch.
+    if (!stillCurrent()) {
+      releaseTargets(targets, previous);
+      return this.listTargets();
+    }
     const prevId = this.current?.info.id;
-    this.targets = await enumerateTargets(browser, raw);
+    this.targets = targets;
     // 重新枚举会产生全新的 TargetEntry 对象；把 this.current 重新指向同 id 的新条目，
     // 避免其悬空在旧列表上（录制中途 refresh 若悬空，后续 fill/click 会作用于失效目标）。
     if (prevId) {
@@ -331,63 +529,57 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
     } else {
       this.current = mainTarget(this.targets);
     }
+    releaseTargets(previous, targets);
     return this.listTargets();
   }
 
   /** 从 CDP /json 拉取原始 target 列表（保留 iframe 等真实类型）。 */
-  private async fetchRawTargets(): Promise<import('./targets.js').RawCdpTarget[]> {
-    const port = this.port;
-    if (!port) return [];
-    const res = await fetch(`http://127.0.0.1:${port}/json`);
-    if (!res.ok) return [];
-    const list = (await res.json()) as import('./targets.js').RawCdpTarget[];
-    return Array.isArray(list) ? list : [];
+  private async fetchRawTargets(port = this.port): Promise<RawCdpTarget[]> {
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/json`);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const list: unknown = await res.json();
+      if (!Array.isArray(list)) throw new Error('返回值不是界面列表');
+      return list;
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      throw new CdpError('CDP_TARGET_DISCOVERY_FAILED', `无法读取调试端口 ${port} 上的界面列表：${reason}`, error);
+    }
   }
 
   async click(loc: Locator): Promise<void> {
-    const entry = this.current ?? mainTarget(this.targets);
-    if (!entry) {
-      throw new CdpError('CDP_NO_TARGET', '无当前目标，请先 connect()/selectTarget()');
-    }
+    const entry = this.operationEntry();
     // 主窗口：Playwright 真实指针。许多 Electron 壳只认鼠标，DOM e.click() 会「调用成功、界面不动」。
     if (entry.page) {
-      await clickOnPage(entry.page, loc);
+      await clickOnPage(entry.frame || entry.page, loc);
+      return;
+    }
+    if (entry.target instanceof WebviewCdpTarget) {
+      await entry.target.clickWithPointReader(nativeClickPointReader(loc), hasRecordedButtonPosition(loc));
       return;
     }
     const sel = locatorToSelector(loc);
-    const box = await this.currentTarget().evaluate<{ x: number; y: number } | null>(
-      `(() => { const e = ${this.queryExpr(sel)}; if(!e) return null; const r = e.getBoundingClientRect(); return { x: r.left + r.width/2, y: r.top + r.height/2 }; })()`,
-    ).catch(() => null);
-    if (box && entry.target instanceof WebviewCdpTarget) {
-      await entry.target.mouseClick(box.x, box.y);
-      return;
-    }
     await this.currentTarget().evaluate(
       `(() => { const e = ${this.queryExpr(sel)}; if(!e) throw new Error('CLICK: 未找到元素'); e.click(); })()`,
     );
   }
 
   async fill(loc: Locator, value: string): Promise<void> {
-    const entry = this.current ?? mainTarget(this.targets);
-    if (entry?.page) {
-      await fillOnPage(entry.page, loc, value);
+    const entry = this.operationEntry();
+    if (entry.page) {
+      await fillOnPage(entry.frame || entry.page, loc, value);
+      return;
+    }
+    if (entry.target instanceof WebviewCdpTarget) {
+      await entry.target.fill(loc, value);
       return;
     }
     const sel = locatorToSelector(loc);
-    await this.currentTarget().fill(this.selectorString(sel), value);
+    await entry.target.fill(this.selectorString(sel), value);
   }
 
-  async select(loc: Locator, option: string): Promise<void> {
-    const sel = locatorToSelector(loc);
-    await this.currentTarget().evaluate(
-      `(() => {
-        const e = ${this.queryExpr(sel)};
-        if(!e) throw new Error('SELECT: 未找到元素');
-        const setter = Object.getOwnPropertyDescriptor(e.constructor.prototype,'value').set;
-        setter.call(e, ${JSON.stringify(option)});
-        e.dispatchEvent(new Event('change',{bubbles:true}));
-      })()`,
-    );
+  async select(loc: Locator, option: string, options?: SelectOptions): Promise<void> {
+    await this.currentTarget().evaluate(nativeSelectSource(loc, option, options ?? undefined));
   }
 
   async hover(loc: Locator): Promise<void> {
@@ -400,15 +592,19 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
   async wait(opts: { text?: string; durationMs?: number }): Promise<void> {
     if (opts.text !== undefined) {
       const target = this.currentTarget();
-      const deadline = Date.now() + (opts.durationMs ?? 10_000);
-      for (;;) {
-        const found = await target.evaluate<boolean>(
-          `(() => { const els=[...document.querySelectorAll('*')]; return els.some(e=>(e.innerText||'').includes(${JSON.stringify(opts.text)})); })()`,
-        ).catch(() => false);
-        if (found) return;
-        if (Date.now() > deadline) throw new CdpError('CDP_WAIT_TIMEOUT', `等待文本「${opts.text}」超时`);
-        await new Promise((r) => setTimeout(r, 200));
-      }
+      const timeout = opts.durationMs ?? DEFAULT_WAIT_UNTIL_TIMEOUT_MS;
+      const deadline = Date.now() + timeout;
+      // Observe rendered page text once per poll. Hidden elements can expose their raw text through innerText.
+      const check = `(() => { const text = ${READ_PAGE_TEXT_SOURCE}; return typeof text === 'string' && text.includes(${JSON.stringify(opts.text)}); })()`;
+      const interval = Math.min(200, Math.max(1, Math.floor(timeout / 2)));
+      do {
+        const found = await target.evaluate<boolean>(check).catch(() => false);
+        const remaining = deadline - Date.now();
+        if (found && (timeout === 0 || remaining >= 0)) return;
+        if (remaining <= 0) break;
+        await new Promise(resolve => setTimeout(resolve, Math.min(interval, remaining)));
+      } while (Date.now() <= deadline);
+      throw new CdpError('CDP_WAIT_TIMEOUT', `等待文本「${opts.text}」超时`);
     }
     if (opts.durationMs !== undefined) {
       await new Promise((r) => setTimeout(r, opts.durationMs));
@@ -433,25 +629,15 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
     return target.pageText(selector);
   }
 
-  /** 返回首个匹配的 ElementHandle，未命中返回 null。 */
+  snapshotTarget(id: string): Promise<SerializedNode[]> {
+    this.selectTarget(id);
+    // Capture the renderer synchronously, before another client can move the observation cursor.
+    return this.currentTarget().snapshot();
+  }
+
+  /** Return serializable current element state; both page and webview use the same DOM query. */
   async query(loc: Locator): Promise<unknown> {
-    const entry = this.current ?? mainTarget(this.targets);
-    if (entry?.page) {
-      try {
-        if (await resolveLocator(entry.page, loc).count() > 0) return { hit: true };
-      } catch { /* 字段不全时 resolveLocator 会抛，改走文本 */ }
-      const text = loc.text ?? loc.name;
-      if (text) {
-        try {
-          if (await entry.page.getByText(text, { exact: false }).count() > 0) return { hit: true };
-        } catch { /* ignore */ }
-      }
-    }
-    const sel = locatorToSelector(loc);
-    const found = await this.currentTarget().evaluate<boolean>(
-      `(() => !!${this.queryExpr(sel)})()`,
-    );
-    return found ? { selector: this.selectorString(sel) } : null;
+    return this.currentTarget().evaluate(readElementSource(loc));
   }
 
   /**
@@ -462,10 +648,16 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
    * @param onEvent 可选实时回调：录制中每捕获一个增量事件即调用（支撑"边操作边长步骤"）。
    */
   startRecording(onEvent?: (e: InteractionEvent) => void): void {
+    this.recordingLease = acquireActivity(this, 'recording');
+    let interrupt!: () => void;
+    const interrupted = new Promise<void>(resolve => { interrupt = resolve; });
+    const cycle: RecordingCycle = { history: [], interrupted, interrupt };
+    this.recordingCycle = cycle;
     // 先清理可能残留的监听 ws（防止连续两次 startRecording 未 stop 时句柄泄漏）。
     this.stopTargetWatch();
     this.recording = true;
-    this.recorded = [];
+    this.lastCoverage = null;
+    this.recorded = cycle.history;
     this.injectedTargets.clear();
     this.recordingListener = onEvent ?? null;
     this.recordingTimer = null;
@@ -484,105 +676,130 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
     // 同时重试尚未注入成功的 webview（聊天面板 iframe 常比 startRecording 更晚才有 UI context）。
     if (this.recordingListener) {
       this.recordingTimer = setInterval(() => {
+        if (!this.recording || this.recordingCycle !== cycle) return;
         this.injectRecorderIntoTargets();
         void this.drainIncremental();
       }, 250) as unknown as number;
     }
   }
 
-  /** 带硬超时的 evaluate：注入层卡死时 evaluate 会既不 resolve 也不 reject，
-   * .catch 捕获不到这种挂起，必须用 Promise.race 一个定时器把它判死，返回 null。 */
-  private withDrainTimeout<T>(target: import('./webview-session').CdpTarget, expr: string): Promise<T | null> {
-    return Promise.race<T | null>([
-      target.evaluate<T>(expr).catch(() => null),
-      new Promise<T | null>((resolve) => setTimeout(() => resolve(null), this.drainTimeoutMs)),
-    ]);
+  /** Invalidate local recording work synchronously; a closed CDP request need not settle first. */
+  private interruptRecording(): void {
+    this.recordingCycle?.interrupt();
+    this.recordingCycle = undefined;
+    this.recording = false;
+    this.recordingListener = null;
+    if (this.recordingTimer !== null) clearInterval(this.recordingTimer);
+    this.recordingTimer = null;
+    this.recordingDrain = null;
+    this.recordingLease?.();
+    this.recordingLease = undefined;
+    this.stopTargetWatch();
   }
 
-  /** 增量取回：drain 每个 target 缓冲，新增事件追加到 recorded 并推给 onEvent。 */
+  /** Serialize drains within one recording; an interrupted older drain cannot own a newer slot. */
   private async drainIncremental(): Promise<void> {
-    if (!this.recording || !this.recordingListener) return;
-    if (this.drainBusy) return;
-    this.drainBusy = true;
+    if (this.recordingDrain) return this.recordingDrain;
+    const cycle = this.recordingCycle;
+    if (!cycle || !this.recording || !this.recordingListener) return;
+    const drain = this.drainRecordingTargets(cycle);
+    this.recordingDrain = drain;
+    try { await drain; }
+    finally { if (this.recordingDrain === drain) this.recordingDrain = null; }
+  }
+
+  /** Bound each remote read independently. A settled read must not leave its timer running. */
+  private async withDrainTimeout<T>(target: CdpTarget, source: string): Promise<T | null> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      // 并行 drain 全部 target：任一 target 卡死靠 withDrainTimeout 判死，不拖垮其它。
-      await Promise.allSettled(
-        this.targets.map(async (t) => {
-          const buf = await this.withDrainTimeout<any[]>(t.target, RECORD_DRAIN);
-          if (!Array.isArray(buf)) return;
-          for (const e of buf) {
-            const ev: InteractionEvent = { ...(e as InteractionEvent), target: t.info.id };
-            // 跨 250ms drain 窗口合并同一输入框的 fill（spec §2.2.2）。
-            const prevLast = this.recorded[this.recorded.length - 1];
-            const prevLen = this.recorded.length;
-            this.recorded = mergeRecordingEvent(this.recorded, ev);
-            if (this.recorded.length === prevLen && this.recorded[this.recorded.length - 1] === prevLast) {
-              continue;
-            }
-            const last = this.recorded[this.recorded.length - 1];
-            emitRecordingEvent(this.recordingListener!, last);
-          }
+      return await Promise.race([
+        target.evaluate<T>(source),
+        new Promise<null>(resolve => {
+          timer = setTimeout(() => resolve(null), PlaywrightCdpAdapter.drainTimeoutMs);
         }),
-      );
+      ]);
+    } catch {
+      return null;
     } finally {
-      this.drainBusy = false;
+      clearTimeout(timer);
     }
   }
 
-  /** M3 录制：停止监听并异步取回所有 target 累积的 InteractionEvent[]（按 target 标注）。 */
+  /** Read targets in parallel. Each event belongs to the same recording even if stop is already waiting. */
+  private async drainRecordingTargets(cycle: RecordingCycle, targets = this.targets): Promise<void> {
+    await Promise.all(targets.map(async t => {
+      const buf = await this.withDrainTimeout<InteractionEvent[]>(t.target, RECORD_DRAIN);
+      if (!Array.isArray(buf)) return;
+      for (const e of buf) {
+        if (this.recordingCycle !== cycle) return;
+        if (!e || typeof e !== 'object') continue;
+        const ev: InteractionEvent = { ...e, target: t.info.id };
+        const prevLast = cycle.history[cycle.history.length - 1];
+        const prevLen = cycle.history.length;
+        cycle.history = mergeRecordingEvent(cycle.history, ev);
+        this.recorded = cycle.history;
+        if (cycle.history.length === prevLen && cycle.history[cycle.history.length - 1] === prevLast) continue;
+        emitRecordingEvent(this.recordingListener, cycle.history[cycle.history.length - 1]);
+      }
+    }));
+  }
+
+  /** Collect the undrained tail on normal stop, but return received history immediately on CDP loss. */
   async stopRecording(): Promise<InteractionEvent[]> {
-    // 对账必须先于 stopTargetWatch：后者会清掉本轮的注入记账，
-    // 而「哪些 target 注入过」正是覆盖率结论的关键一半（没注入的窗口成片丢失）。
-    this.lastCoverage = await this.collectRecordingCoverage();
+    const cycle = this.recordingCycle;
+    const lease = this.recordingLease;
+    const targets = [...this.targets];
+    const drain = this.recordingDrain;
+    // Snapshot attribution before stopping discovery clears the live set.
+    const injected = new Set(this.injectedTargets);
     this.recording = false;
     this.stopTargetWatch();
-    if (this.recordingTimer !== null) {
-      clearInterval(this.recordingTimer);
-      this.recordingTimer = null;
-    }
+    if (this.recordingTimer !== null) clearInterval(this.recordingTimer);
+    this.recordingTimer = null;
     this.recordingListener = null;
-    for (const t of this.targets) {
-      void t.target.evaluate(REC_ACTIVE_OFF).catch(() => undefined);
-    }
-    const out: InteractionEvent[] = [];
-    // 并行取回全部 target 缓冲：任一 target 卡死靠 withDrainTimeout 判死，不拖垮停止流程。
-    const settled = await Promise.allSettled(
-      this.targets.map(async (t) => {
-        const buf = await this.withDrainTimeout<any[]>(t.target, RECORD_DRAIN);
-        return { id: t.info.id, buf: Array.isArray(buf) ? buf : [] };
-      }),
-    );
-    for (const r of settled) {
-      if (r.status !== 'fulfilled') continue;
-      for (const e of r.value.buf) {
-        out.push({
-          ...(e as InteractionEvent),
-          target: r.value.id,
-          locator: sanitizeLocator((e as InteractionEvent).locator) ?? (e as InteractionEvent).locator,
-        });
+    try {
+      const collect = async () => {
+        await drain;
+        if (this.recordingCycle !== cycle) return;
+        await Promise.all(targets.map(t => this.withDrainTimeout(t.target, REC_ACTIVE_OFF)));
+        if (this.recordingCycle !== cycle) return;
+        // Deactivation flushes pending edits. Read stats after this flush so the final fill is counted.
+        const [coverage] = await Promise.all([
+          this.readRecordingCoverage(targets, injected),
+          cycle && this.drainRecordingTargets(cycle, targets),
+        ]);
+        if (this.recordingCycle === cycle) this.lastCoverage = coverage;
+      };
+      if (cycle) await Promise.race([collect(), cycle.interrupted]);
+      else await collect();
+      return cycle?.history ?? this.recorded ?? [];
+    } finally {
+      lease?.();
+      if (this.recordingLease === lease) this.recordingLease = undefined;
+      if (cycle && this.recordingCycle === cycle) {
+        cycle.interrupt();
+        this.recordingCycle = undefined;
+        this.recordingDrain = null;
       }
     }
-    this.recorded = out;
-    return out;
   }
 
-  /**
-   * 录制覆盖率对账：逐个 target 拉注入层统计（REC_STATS_DRAIN），与宿主的注入记账对齐。
-   * 只在录制结束时（或宿主主动调用）跑，不在录制过程中打断用户。
-   * 单个 target 拉统计失败不得影响其它 target：它的 stats 记为 null，结论里归到 noStats。
-   */
-  async collectRecordingCoverage(): Promise<RecordingCoverage> {
-    const list: TargetCoverage[] = [];
-    for (const t of this.targets) {
-      const raw = await t.target.evaluate<unknown>(REC_STATS_DRAIN).catch(() => null);
-      list.push({
+  collectRecordingCoverage(): Promise<RecordingCoverage> {
+    return this.readRecordingCoverage(this.targets, this.injectedTargets);
+  }
+
+  /** A failed or unresponsive guest contributes no stats, while all other windows remain accountable. */
+  private async readRecordingCoverage(targets: TargetEntry[], injected: Set<string>): Promise<RecordingCoverage> {
+    const list = await Promise.all(targets.map(async t => {
+      const raw = await this.withDrainTimeout(t.target, REC_STATS_DRAIN);
+      return {
         id: t.info.id,
         title: t.info.title,
         type: t.info.type,
-        injected: this.injectedTargets.has(t.info.id),
+        injected: injected.has(t.info.id),
         stats: raw ? normalizeStats(raw) : null,
-      });
-    }
+      } satisfies TargetCoverage;
+    }));
     return buildCoverage(list);
   }
 
@@ -592,67 +809,97 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
   }
 
   // ---- 点选（spec §2.3）----
-  /** 点选态：一次性会话，命中即停。与录制会话互斥（UI 侧保证不并发）。 */
-  private picking = false;
-  private pickListener: ((locator: Locator) => void) | null = null;
-  private pickTimer: number | null = null;
-  /** 本轮点选已注入的 target id，失败不写入，轮询里重试（WEBVIEW_NO_CONTEXT）。 */
-  private pickInjected = new Set<string>();
+  /** 目标引用与在途读取归本轮所有，清理结束前保留租约，不让旧 STOP 影响下一轮。 */
+  private pickCycle?: PickCycle;
 
   /**
    * 进入点选态：向**全部**已枚举 target 注入一次性 click 监听，命中后构造完整 locator。
    * 不必先在工作台切「当前窗口」再去软件里点；哪个窗口收到点击就用哪个。
    * 手动 snapshot() 仍看当前下拉（多 webview 点选快照才需要切窗口）。
    */
-  startPick(onPick: (locator: Locator) => void): void {
-    this.cancelPick();
-    this.picking = true;
-    this.pickListener = onPick;
-    this.pickInjected.clear();
-    for (const t of this.targets) {
-      void t.target.evaluate(PICK_INJECT)
-        .then(() => { this.pickInjected.add(t.info.id); })
-        .catch(() => undefined);
-    }
-    this.pickTimer = setInterval(() => {
-      if (!this.picking) return;
-      for (const t of this.targets) {
-        if (!this.pickInjected.has(t.info.id)) {
-          void t.target.evaluate(PICK_INJECT)
-            .then(() => { this.pickInjected.add(t.info.id); })
-            .catch(() => undefined);
-        }
-        void t.target
-          .evaluate<any>(PICK_DRAIN)
-          .catch(() => null)
-          .then((r) => {
-            if (!this.picking || !r) return;
-            this.picking = false;
-            this.stopPickTimer();
-            const loc = sanitizePickLocator(r);
-            this.pickListener?.(loc);
-            this.pickListener = null;
-          });
-      }
-    }, 200) as unknown as number;
+  startPick(onPick: (locator: Locator, targetId?: string) => void): void {
+    const cycle: PickCycle = {
+      active: true,
+      listener: onPick,
+      release: acquireActivity(this, 'picking'),
+      targets: new Map(),
+    };
+    this.pickCycle = cycle;
+    this.pollPickTargets(cycle);
+    cycle.timer = setInterval(() => { this.pollPickTargets(cycle); }, 200);
   }
 
-  /** 取消点选：移除监听、清缓冲、停轮询。已回调的会话不受影响（picking 已 false）。 */
+  /** 取消立即作废本轮；远端监听异步清理，清理完成前新操作仍会收到忙状态。 */
   cancelPick(): void {
-    this.picking = false;
-    this.stopPickTimer();
-    this.pickListener = null;
-    this.pickInjected.clear();
-    for (const t of this.targets) {
-      void t.target.evaluate(PICK_STOP).catch(() => undefined);
+    void this.clearPickResources();
+  }
+
+  private pollPickTargets(cycle: PickCycle): void {
+    if (!cycle.active || this.pickCycle !== cycle) return;
+    for (const entry of this.targets) {
+      let state = cycle.targets.get(entry.info.id);
+      if (!state) {
+        // Keep the exact handle that this session uses; a later target refresh cannot redirect STOP.
+        state = { target: entry.target, injected: false };
+        cycle.targets.set(entry.info.id, state);
+      }
+      if (state.pending) continue;
+      const bound = state;
+      // One scan per target bounds work and orders its inject/drain before the final STOP.
+      const pending = (async () => {
+        if (!cycle.active) return null;
+        if (!bound.injected) {
+          await bound.target.evaluate(PICK_INJECT);
+          bound.injected = true;
+        }
+        if (!cycle.active) return null;
+        return bound.target.evaluate<unknown>(PICK_DRAIN);
+      })();
+      bound.pending = pending;
+      void pending.then((result) => {
+        if (bound.pending === pending) bound.pending = undefined;
+        if (!cycle.active || this.pickCycle !== cycle || !result) return;
+        void this.finishPickCycle(cycle, { locator: sanitizePickLocator(result), targetId: entry.info.id });
+      }, () => {
+        // Failed injection stays retryable while this cycle is active; cancelled cycles never rearm.
+        if (bound.pending === pending) bound.pending = undefined;
+      });
     }
   }
 
-  private stopPickTimer(): void {
-    if (this.pickTimer !== null) {
-      clearInterval(this.pickTimer);
-      this.pickTimer = null;
+  private clearPickResources(): Promise<void> {
+    const cycle = this.pickCycle;
+    if (!cycle) return Promise.resolve();
+    cycle.listener = null;
+    return this.finishPickCycle(cycle);
+  }
+
+  private finishPickCycle(cycle: PickCycle, hit?: { locator: Locator; targetId: string }): Promise<void> {
+    if (cycle.stopping) return cycle.stopping;
+    cycle.active = false;
+    if (cycle.timer !== undefined) clearInterval(cycle.timer);
+    cycle.timer = undefined;
+    const complete = () => {
+      const listener = cycle.listener;
+      cycle.listener = null;
+      cycle.targets.clear();
+      if (this.pickCycle === cycle) this.pickCycle = undefined;
+      cycle.release();
+      if (hit && listener) {
+        try { listener(hit.locator, hit.targetId); } catch { /* A subscriber cannot restore a finished session. */ }
+      }
+    };
+    if (cycle.targets.size === 0) {
+      complete();
+      cycle.stopping = Promise.resolve();
+      return cycle.stopping;
     }
+    cycle.stopping = Promise.all([...cycle.targets.values()].map(async (state) => {
+      // Wait even for a late inject/drain result, then stop this bound renderer before releasing ownership.
+      try { await state.pending; } catch { /* Other bound targets still need cleanup. */ }
+      try { await state.target.evaluate(PICK_STOP); } catch { /* An unreachable renderer is not another window. */ }
+    })).then(() => { complete(); });
+    return cycle.stopping;
   }
 
   /**
@@ -662,15 +909,18 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
    * 仅依赖 CdpTarget.evaluate（保持抽象一致，不引入 exposeFunction）。
    */
   private injectRecorderIntoTargets(): void {
+    const cycle = this.recordingCycle;
+    if (!cycle || !this.recording) return;
     for (const t of this.targets) {
       if (this.injectedTargets.has(t.info.id)) continue;
       void t.target.evaluate(RECORD_INJECT)
         .then(() => {
-          this.injectedTargets.add(t.info.id);
+          if (this.recording && this.recordingCycle === cycle) this.injectedTargets.add(t.info.id);
         })
         .catch((err) => {
           // 失败不得写入 injectedTargets：VS Code 右侧聊天常是 iframe webview，
           // 第一次 evaluate 会 WEBVIEW_NO_CONTEXT，250ms 后再试才能装上监听。
+          if (!this.recording || this.recordingCycle !== cycle) return;
           console.warn('[adapter] 录制注入失败', t.info.id, err instanceof Error ? err.message : err);
         });
     }
@@ -682,79 +932,70 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
    * 仅监听事件、不改动核心录制逻辑（OCP）。静默容错：建连/订阅失败不影响既有录制。
    */
   private startTargetWatch(): void {
-    // 先清理可能残留的监听 ws（防止连续两次 startRecording 未 stop 时句柄泄漏）。
     this.stopTargetWatch();
-    const port = this.port;
-    if (!port) return;
-    try {
-      // 浏览器级 CDP 端点不在根路径，需从 /json/version 取 webSocketDebuggerUrl。
-      void fetch(`http://127.0.0.1:${port}/json/version`)
-        .then((r) => (r.ok ? r.json() : null))
-        .then((v: any) => {
-          const wsUrl: string | undefined = v?.webSocketDebuggerUrl;
-          if (!wsUrl) return; // 取不到则不开启动态监听，降级为仅录制已枚举 target。
-          this.openTargetWatch(wsUrl);
-        })
-        .catch(() => undefined);
-    } catch {
-      // 取端点失败：降级为仅录制已枚举 target，不阻断录制。
-    }
+    const cycle = this.recordingCycle;
+    if (!this.recording || !cycle || !this.browser) return;
+    const generation = this.targetWatchGeneration;
+    const connection = this.connectionGeneration;
+    const abort = new AbortController();
+    this.targetWatchAbort = abort;
+    void fetch(`http://127.0.0.1:${this.port}/json/version`, { signal: abort.signal })
+      .then(response => response.ok ? response.json() : null)
+      .then((version: { webSocketDebuggerUrl?: string } | null) => {
+        if (!version?.webSocketDebuggerUrl || !this.isWatchCurrent(cycle, generation, connection)) return;
+        this.openTargetWatch(version.webSocketDebuggerUrl, cycle, generation, connection);
+      })
+      .catch(() => undefined);
   }
 
-  /** 用浏览器级 webSocketDebuggerUrl 建立 CDP 会话并监听 Target.targetCreated。 */
-  private openTargetWatch(wsUrl: string): void {
+  private isWatchCurrent(cycle: RecordingCycle, generation: number, connection: number): boolean {
+    return this.recording && this.recordingCycle === cycle && this.targetWatchGeneration === generation && this.connectionGeneration === connection;
+  }
+
+  /** Bind discovery and retries to the recording and connection that created this owned WebSocket. */
+  private openTargetWatch(wsUrl: string, cycle: RecordingCycle, generation: number, connection: number): void {
+    if (!this.isWatchCurrent(cycle, generation, connection)) return;
     try {
       const ws = new WebSocket(wsUrl, { perMessageDeflate: false });
       this.recordBrowserWs = ws;
       ws.on('open', () => {
-        // 启用 Target 域以接收 targetCreated 事件。
+        if (!this.isWatchCurrent(cycle, generation, connection) || this.recordBrowserWs !== ws) { ws.terminate(); return; }
         ws.send(JSON.stringify({ id: 1, method: 'Target.setDiscoverTargets', params: { discover: true } }));
       });
       ws.on('message', (data: WebSocket.RawData) => {
-        let m: any;
-        try {
-          m = JSON.parse(data.toString());
-        } catch {
-          return;
-        }
-        // 仅关心新 target 创建事件；其余（含自身响应）忽略。
-        if (m.method !== 'Target.targetCreated') return;
-        const info = m.params?.targetInfo;
-        if (!info || (info.type !== 'page' && info.type !== 'iframe' && info.type !== 'webview')) {
-          return;
-        }
-        // 重新枚举（新 target 此刻通常已出现在 /json，含 webSocketDebuggerUrl）。
-        // 注入可能短暂失败（ws 未就绪），用几次重试兜底。
-        void this.refreshTargets()
-          .then(() => this.injectRecorderIntoTargets())
-          .catch(() => undefined);
-        // 若首次刷新时 ws url 尚未就绪，稍后重试补齐（最多 5 次，间隔 300ms）。
+        if (!this.isWatchCurrent(cycle, generation, connection) || this.recordBrowserWs !== ws) return;
+        let message: any;
+        try { message = JSON.parse(data.toString()); } catch { return; }
+        const info = message.params?.targetInfo;
+        if (message.method !== 'Target.targetCreated' || !info || !['page', 'iframe', 'webview'].includes(info.type)) return;
+        void this.refreshTargets().then(() => {
+          if (this.isWatchCurrent(cycle, generation, connection)) this.injectRecorderIntoTargets();
+        }).catch(() => undefined);
         const newId = info.targetId as string;
         for (let i = 1; i <= 5; i++) {
-          setTimeout(() => {
-            if (!this.recording) return;
-            if (this.injectedTargets.has(newId)) return;
-            void this.refreshTargets()
-              .then(() => this.injectRecorderIntoTargets())
-              .catch(() => undefined);
+          const timer = setTimeout(() => {
+            this.targetWatchRetries.delete(timer);
+            if (!this.isWatchCurrent(cycle, generation, connection) || this.recordBrowserWs !== ws || this.injectedTargets.has(newId)) return;
+            void this.refreshTargets().then(() => {
+              if (this.isWatchCurrent(cycle, generation, connection)) this.injectRecorderIntoTargets();
+            }).catch(() => undefined);
           }, i * 300);
+          this.targetWatchRetries.add(timer);
         }
       });
-      ws.on('error', () => {
-        // 浏览器级监听不可用：既有录制不受影响，仅失去动态 webview 自动注入能力。
-      });
-    } catch {
-      // 创建 ws 失败：降级为「仅录制已枚举 target」，不阻断录制。
-    }
+      ws.on('close', () => { if (this.recordBrowserWs === ws) this.recordBrowserWs = undefined; });
+      ws.on('error', () => { /* Discovery may degrade while the primary connection still records existing targets. */ });
+    } catch { /* Discovery is optional; the existing-target recording timer remains available. */ }
   }
 
-  /** 关闭浏览器级 Target 监听（停止录制 / 断开时调用）。 */
+  /** Stop owned discovery resources immediately and invalidate fetches or callbacks already in flight. */
   private stopTargetWatch(): void {
-    try {
-      this.recordBrowserWs?.close();
-    } catch {
-      /* 已关闭 */
-    }
+    this.targetWatchGeneration += 1;
+    this.targetWatchAbort?.abort();
+    this.targetWatchAbort = undefined;
+    for (const timer of this.targetWatchRetries ?? []) clearTimeout(timer);
+    this.targetWatchRetries?.clear();
+    try { this.recordBrowserWs?.terminate(); } catch { /* Already closed. */ }
     this.recordBrowserWs = undefined;
     this.injectedTargets.clear();
   }
@@ -778,81 +1019,71 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
   async screenshot(opts?: ScreenshotOptions): Promise<Buffer> {
     // 注意：经 WS 桥调用时，undefined 参数会被 JSON 序列化为 null，导致默认参数 = {} 失效。
     // 故不能用默认参数，而要在函数体内兜底（opts 可能为 null/undefined）。
-    const o = opts ?? {};
-    let buf: Buffer;
-    const entry = o.target ? findTarget(this.targets, o.target) : undefined;
-    const paintTarget = entry?.target ?? this.currentTarget();
-    // 层不匹配：框画得进 webview 的内层 context，但 Playwright 拍不到这一层（scopeFor 会抛
-    // CDP_SCREENSHOT_WEBVIEW_UNSUPPORTED 并回退主窗口）—— 存档图上看不到框。
-    // 但录制回显 / 执行实时高亮看的是软件窗口本身，框画进 webview 用户直接就看到，
-    // 与「截图能否拍到」是两件事。所以**始终画框**（用户看得到），层不匹配只作为
-    // 存档图无框的诊断原因留痕，不再因截图层问题连实时框都不画。
-    const layerMismatch = !!o.highlight && highlightLayerMismatch(entry);
-    let painted = false;
-    if (o.highlight) {
-      if (layerMismatch) {
-        // 框照画（用户看软件窗口可见），仅记录原因：若本次截图回退主窗口，图里会无框。
-        this.noteHighlight({
-          ok: false,
-          reason: 'layer-mismatch',
-          detail: `高亮目标 ${o.target} 是 webview：框已画进软件窗口（用户可见），但截图只能拍主窗口，存档图可能无框`,
-        });
-      }
-      painted = await this.paintHighlight(paintTarget, o.highlight);
-    }
-    try {
-    let scope: Page;
-    try {
-      scope = this.scopeFor(o.target) as Page;
-    } catch (err) {
-      // 回退不是免费的：截图粒度已经和请求的 target 不一致，必须留痕，不再静默。
-      if (o.target) {
-        const why = errMsg(err);
-        console.warn(`[screenshot] 目标 ${o.target} 无法按请求粒度截图，已回退主窗口：${why}`);
-        // 框画在指定 target 层、图却拍了主窗口：等于没画。（target 不存在时画的是主窗口，两层一致，不误报。）
-        if (painted && entry) {
-          this.noteHighlight({ ok: false, reason: 'layer-mismatch', detail: `截图层已回退主窗口：${why}` });
-        }
-      }
-      scope = this.page();
-    }
-    if (o.element) {
-      const handle = resolveLocator(scope, o.element).first();
-      try {
-        buf = (await handle.screenshot()) as Buffer;
-      } catch (err) {
-        throw new CdpError('CDP_SCREENSHOT_ELEMENT', '元素截图失败（可能不可见或不在 DOM）', err);
-      }
-    } else {
-      try {
-        buf = (await scope.screenshot(o.fullPage ? { fullPage: true } : {})) as Buffer;
-      } catch (err) {
-        throw new CdpError('CDP_SCREENSHOT_FAILED', '整窗/视口截图失败', err);
-      }
-    }
+    return this.captureScreenshot(opts ?? {}, 'requested');
+  }
 
-    // 落盘（可选）：让截图可被人工打开验证（test/reports/ 已被 gitignore）。
-    if (o.savePath) {
-      const dir = dirname(o.savePath);
-      if (dir) mkdirSync(dir, { recursive: true });
-      writeFileSync(o.savePath, buf);
+  /** Bound automatic step and failure evidence separately from an explicitly requested screenshot. */
+  async captureRunScene(opts?: Pick<ScreenshotOptions, 'target' | 'highlight'>): Promise<Buffer> {
+    return this.captureScreenshot(opts ?? {}, 'step');
+  }
+
+  /** Server-local evidence capability; ordinary screenshot callers retain best-effort highlighting. */
+  async captureClickScene(locator: Locator, target?: string): Promise<Buffer> {
+    return this.captureScreenshot({ target, highlight: locator }, 'click');
+  }
+
+  private async captureScreenshot(o: ScreenshotOptions, purpose: 'requested' | 'step' | 'click'): Promise<Buffer> {
+    const requireHighlight = purpose === 'click';
+    if (!o.target) this.requireBrowser();
+    const entry = this.operationEntry(o.target);
+    const page = entry.page;
+    const guest = entry.target instanceof WebviewCdpTarget ? entry.target : undefined;
+    if (highlightLayerMismatch(entry)) {
+      if (o.highlight) this.noteHighlight({ ok: false, reason: 'layer-mismatch' });
+      throw new CdpError('CDP_SCREENSHOT_WEBVIEW_UNSUPPORTED', '当前界面没有可确认的截图来源');
     }
-    return buf;
-    } finally {
-      if (painted) {
-        await paintTarget.evaluate(HIGHLIGHT_CLEAR).catch(() => undefined);
+    // A host capture contains its embedded surfaces, including temporary paint inside native guests.
+    return this.withScreenshotTransaction(async () => {
+      try {
+        if (o.highlight) {
+          const loc = o.highlight;
+          const clickSubject = requireHighlight || hasLongExactCaption(loc) || hasRecordedButtonPosition(loc);
+          const painted = await this.paintHighlight(entry.target, loc, clickSubject ? async () => {
+            if (page) {
+              return withClickOnPage(entry.frame ?? page, loc, el => el.evaluate(
+                (element, source) => (0, eval)(source)(element), CLICK_HIGHLIGHT_PAINT,
+              ), requireHighlight);
+            }
+            return entry.target.evaluate<boolean>(nativeClickSubjectSource(loc, `return (${CLICK_HIGHLIGHT_PAINT})(el);`));
+          } : undefined);
+          if (requireHighlight && painted !== true) {
+            throw new CdpError('CDP_SCREENSHOT_HIGHLIGHT_MISSING', '点击对象未能确认绘框，未采集本步配图');
+          }
+        }
+        const png = page ? await this.pagePixels(page, entry.frame, o, purpose !== 'requested') : await guest!.captureViewport(o);
+        if (o.savePath) {
+          mkdirSync(dirname(o.savePath), { recursive: true });
+          writeFileSync(o.savePath, png);
+        }
+        return png;
+      } finally {
+        if (o.highlight) await entry.target.evaluate(HIGHLIGHT_CLEAR).catch(() => undefined);
       }
-    }
+    });
   }
 
   /**
    * 画高亮框并记住结果。原来这里是 `.catch(() => false)`：evaluate 的异常与「没找到元素」
    * 被吞成同一个 false，宿主侧既不知道画没画上，也不知道为什么。
    */
-  private async paintHighlight(paintTarget: TargetEntry['target'], loc: Locator): Promise<boolean> {
+  private async paintHighlight(paintTarget: CdpTarget, loc: Locator, paintClick?: () => Promise<boolean>): Promise<boolean> {
     let res: HighlightPaintResult;
     try {
-      res = normalizeHighlightResult(await paintTarget.evaluate<unknown>(highlightPaintSource(loc)));
+      if (paintClick) {
+        res = await paintClick() === true ? { ok: true, via: 'click' } : { ok: false, reason: 'no-match' };
+      } else {
+        res = normalizeHighlightResult(await paintTarget.evaluate<unknown>(highlightPaintSource(loc)));
+      }
     } catch (err) {
       res = { ok: false, reason: 'evaluate-failed', detail: errMsg(err) };
     }
@@ -875,56 +1106,70 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
     return this.lastHighlight;
   }
 
-  /** 视觉定位：取元素 bounding box + 视口内判定（M2 §3.2，作用于 Playwright Page）。 */
+  private async pagePixels(page: Page, frame: Frame | undefined, o: ScreenshotOptions, runEvidence: boolean): Promise<Buffer> {
+    if (frame) {
+      if (!o.element) return captureFrameViewport(frame, o.fullPage);
+      return hasExactClickSubject(o.element)
+        ? withClickOnPage(frame, o.element, el => captureFrameViewport(frame, false, el))
+        : captureFrameViewport(frame, false, resolveLocator(frame, o.element).first());
+    }
+    if (o.element) {
+      try {
+        return hasExactClickSubject(o.element)
+          ? await withClickOnPage(page, o.element, el => el.screenshot())
+          : await resolveLocator(page, o.element).first().screenshot();
+      } catch (err) {
+        throw new CdpError('CDP_SCREENSHOT_ELEMENT', '元素截图失败（可能不可见或不在 DOM）', err);
+      }
+    }
+    try {
+      // An Electron window can stop painting while its renderer still reports visible.
+      // Bound run evidence so a stalled image cannot hold the operation or its failure reply.
+      if (runEvidence) return await page.screenshot({ timeout: 4_000 });
+      return await page.screenshot(o.fullPage ? { fullPage: true } : {});
+    } catch (err) {
+      throw new CdpError('CDP_SCREENSHOT_FAILED', '整窗/视口截图失败', err);
+    }
+  }
+
+  /** 只保留活跃队列的尾门；失败不传给后继，且清理结束后才放行下一次捕获。 */
+  private async withScreenshotTransaction<T>(capture: () => Promise<T>): Promise<T> {
+    const previous = this.screenshotTail;
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    this.screenshotTail = pending;
+    try {
+      await previous;
+      return await capture();
+    } finally {
+      release();
+      if (this.screenshotTail === pending) this.screenshotTail = undefined;
+    }
+  }
+
+  /** 视觉定位：从当前 renderer 读取实际 rect/可见性与视口，和条件查询共用定位语义。 */
   async locateVisual(loc: Locator): Promise<VisualRect> {
-    const scope = this.page();
-    const box = await resolveLocator(scope, loc)
-      .first()
-      .boundingBox()
-      .catch(() => null);
+    // Use the same read-only locator semantics as assertions, including the recorder's CSS fallback.
+    const state = await this.currentTarget().evaluate<{
+      node: SerializedNode | null; w: number; h: number; dpr: number;
+    }>(`(() => ({ node: (${readElementSource(loc)}), w: window.innerWidth, h: window.innerHeight, dpr: window.devicePixelRatio || 1 }))()`);
+    const box = state.node?.rect;
     if (!box) {
       return { x: 0, y: 0, width: 0, height: 0, visible: false, inViewport: false };
     }
     // 视口判定：元素四角均落在 window 视口范围内。
-    const vp = await scope
-      .evaluate(() => ({
-        w: window.innerWidth,
-        h: window.innerHeight,
-        dpr: window.devicePixelRatio || 1,
-      }))
-      .catch(() => ({ w: 0, h: 0, dpr: 1 }));
+    const vp = state;
     const inViewport =
       box.x >= 0 &&
       box.y >= 0 &&
       box.x + box.width <= vp.w &&
       box.y + box.height <= vp.h;
-    const visible = box.width > 0 && box.height > 0;
+    const visible = state.node?.visible === true && box.width > 0 && box.height > 0;
     return {
       x: box.x, y: box.y, width: box.width, height: box.height,
       visible, inViewport,
       viewportWidth: vp.w, viewportHeight: vp.h, devicePixelRatio: vp.dpr,
     };
-  }
-
-  /** 按 target 选作用域：截图/locateVisual 作用于 Playwright Page（主窗口路径）。 */
-  private scopeFor(target?: string): Page | Frame {
-    if (target) {
-      const found = findTarget(this.targets, target);
-      if (!found) {
-        throw new CdpError(
-          'CDP_TARGET_NOT_FOUND',
-          `截图指定目标 ${target} 未找到；可用：${this.targets.map((t) => t.info.id).join(', ') || '(空)'}`,
-        );
-      }
-      if (!found.page) {
-        throw new CdpError(
-          'CDP_SCREENSHOT_WEBVIEW_UNSUPPORTED',
-          `webview 目标 ${target} 暂不支持 Playwright 截图（方案 C 下截图走 CDP，后续扩展）`,
-        );
-      }
-      return found.page;
-    }
-    return this.page();
   }
 
   // ---- 内部辅助 ----
@@ -938,56 +1183,26 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
 
   /** 当前操作的统一 CdpTarget（page 或 webview）。 */
   private currentTarget(): import('./webview-session').CdpTarget {
-    const target = this.current ?? mainTarget(this.targets);
+    return this.operationEntry().target;
+  }
+
+  /** Run lookups use the captured entry; ordinary observations use the existing selection cursor. */
+  private operationEntry(id?: string): TargetEntry {
+    const bound = currentRunTarget<TargetEntry>(this);
+    if (bound) {
+      if (id && id !== bound.info.id) throw new CdpError('CDP_RUN_TARGET_MISMATCH', '取证对象与本次操作界面不一致');
+      return bound;
+    }
+    const target = id ? findTarget(this.targets, id) : this.current ?? mainTarget(this.targets);
     if (!target) {
-      throw new CdpError('CDP_NO_TARGET', '无当前目标，请先 connect()/selectTarget()');
+      throw new CdpError(id ? 'CDP_TARGET_NOT_FOUND' : 'CDP_NO_TARGET', id ? `未找到目标 ${id}` : '无当前目标，请先 connect()/selectTarget()');
     }
-    return target.target;
+    return target;
   }
 
-  private page(): Page {
-    this.requireBrowser();
-    const target = this.current ?? mainTarget(this.targets);
-    if (!target) {
-      throw new CdpError('CDP_NO_TARGET', '无当前目标，请先 connect()/selectTarget()');
-    }
-    if (!target.page) {
-      throw new CdpError('CDP_PAGE_ONLY', '该操作仅适用于 page 目标（webview 走 CdpTarget）');
-    }
-    return target.page;
-  }
-
-  private launchApp(appPath: string, port: number, launchArgs?: string[]): ChildProcess {
-    try {
-      return spawn(appPath, [`--remote-debugging-port=${port}`, ...(launchArgs ?? [])], {
-        stdio: 'ignore',
-        detached: false,
-      });
-    } catch (err) {
-      throw new CdpError('CDP_LAUNCH_FAILED', `启动应用失败：${appPath}`, err);
-    }
-  }
-
-  /** 轮询 /json/version 直到调试端口就绪，超时报明确错误。 */
-  private async waitForPort(port: number, timeoutMs = 15_000): Promise<void> {
-    const deadline = Date.now() + timeoutMs;
-    let lastErr: unknown;
-    while (Date.now() < deadline) {
-      try {
-        const res = await fetch(`http://127.0.0.1:${port}/json/version`);
-        if (res.ok) return;
-        lastErr = new Error(`HTTP ${res.status}`);
-      } catch (err) {
-        lastErr = err;
-      }
-      await new Promise((r) => setTimeout(r, 250));
-    }
-    await this.killChild();
-    throw new CdpError(
-      'CDP_PORT_TIMEOUT',
-      `等待调试端口 ${port} 就绪超时（${timeoutMs}ms）`,
-      lastErr,
-    );
+  private async launchApp(appPath: string, port: number, launchArgs?: string[]): Promise<ChildProcess> {
+    await chooseFreePort(port, true);
+    return spawnTargetProcess(appPath, [`--remote-debugging-port=${port}`, ...(launchArgs ?? [])]);
   }
 
   private async killChild(): Promise<void> {

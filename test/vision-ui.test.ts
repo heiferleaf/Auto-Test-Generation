@@ -6,8 +6,9 @@
 //  - 选中后出现多行提示词输入（提示词是一段话，单行 input 不够用）
 //  - 提示词存回 assertion.value（零 schema 变更，决策 2）
 //  - 给了引导用户提供 apikey 的入口（决策 4：密钥不进脚本，但要告诉用户去哪配）
-//  - 切回其它 kind 时提示词框消失，不残留
+//  - 切回文本断言后不残留视觉专属引导，多行期望值仍可编辑
 
+import './helpers/isolated-vision';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { UiShell } from '../src/ui/shell';
 import type { Script, Step } from '../src/types/step';
@@ -93,11 +94,13 @@ describe('详情面板：visionPrompt 断言', () => {
     openEdit(mount, 'a');
     setSelect(mount.querySelector('[data-edit-field="assertion.kind"]') as HTMLSelectElement, 'visionPrompt');
     const ta = mount.querySelector('[data-edit-field="assertion.value"]') as HTMLTextAreaElement;
-    ta.value = '截图里是否出现了红色的错误提示？';
+    const prompt = '截图里是否出现了红色的错误提示？\n请检查右上角。';
+    ta.value = prompt;
+    ta.dispatchEvent(new Event('input', { bubbles: true }));
     click(mount.querySelector('[data-action="save-edit"]'));
     const step = shell.getScript().steps[0] as Step;
     expect(step.params?.assertion?.kind).toBe('visionPrompt');
-    expect(step.params?.assertion?.value).toBe('截图里是否出现了红色的错误提示？');
+    expect(step.params?.assertion?.value).toBe(prompt);
   });
 
   it('visionPrompt 不显示点选块（它判定的是截图，不是某个元素）', () => {
@@ -107,13 +110,20 @@ describe('详情面板：visionPrompt 断言', () => {
     expect(mount.querySelector('[data-assert-slot="pick"]')).toBeFalsy();
   });
 
-  it('切回 textContains 时提示词框变回普通输入（不残留 textarea）', () => {
-    const { mount } = boot(assertScript());
+  it('切回 textContains 后移除视觉引导，保留多行文本编辑和保存能力', () => {
+    const { shell, mount } = boot(assertScript());
     openEdit(mount, 'a');
     setSelect(mount.querySelector('[data-edit-field="assertion.kind"]') as HTMLSelectElement, 'visionPrompt');
+    expect(mount.querySelector('[data-vision-key-hint]')).toBeTruthy();
     setSelect(mount.querySelector('[data-edit-field="assertion.kind"]') as HTMLSelectElement, 'textContains');
-    const el = mount.querySelector('[data-edit-field="assertion.value"]');
-    expect(el?.tagName.toLowerCase()).toBe('input');
+    expect(mount.querySelector('[data-vision-key-hint]')).toBeNull();
+    const el = mount.querySelector<HTMLTextAreaElement>('[data-edit-field="assertion.value"]')!;
+    expect(el.tagName.toLowerCase()).toBe('textarea');
+    const text = '  第一行\n第二行  ';
+    el.value = text;
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    click(mount.querySelector('[data-action="save-edit"]'));
+    expect(shell.getScript().steps[0].params?.assertion).toMatchObject({ kind: 'textContains', value: text });
   });
 
   it('visionPrompt 显示配置 apikey 的引导入口', () => {

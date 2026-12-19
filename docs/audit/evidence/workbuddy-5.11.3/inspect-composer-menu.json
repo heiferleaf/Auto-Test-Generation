@@ -1,0 +1,188 @@
+{
+  "schema": "electron-auto-test/step/v2",
+  "app": {
+    "name": "WorkBuddy",
+    "version": "5.11.3"
+  },
+  "steps": [
+    {
+      "id": "inspect-composer-menu",
+      "type": "wait",
+      "source": "agent",
+      "control": {
+        "kind": "sequence",
+        "name": "查看新建任务的更多操作并收起菜单"
+      },
+      "meta": {
+        "note": "从空白新建任务页进入，查看编辑框可以添加的内容和工具，再次点击更多操作返回。"
+      },
+      "children": [
+        {
+          "id": "new-task-composer",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "role": "textbox",
+                "name": "今天帮你做些什么？@ 添加上下文，/调用技能与指令"
+              }
+            },
+            "timeoutMs": 5000
+          }
+        },
+        {
+          "id": "menu-initially-absent",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "exists",
+              "locator": {
+                "xpath": "//body[not(.//*[@role='menu'][.//*[@role='menuitem' and normalize-space(.)='添加文件']])]"
+              }
+            },
+            "timeoutMs": 5000
+          }
+        },
+        {
+          "id": "open-more-actions",
+          "type": "click",
+          "source": "agent",
+          "locator": {
+            "role": "button",
+            "name": "更多操作"
+          }
+        },
+        {
+          "id": "more-actions-menu-visible",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "xpath": "//*[@role='menu'][.//*[@role='menuitem' and normalize-space(.)='添加文件']]"
+              }
+            },
+            "timeoutMs": 5000
+          }
+        },
+        {
+          "id": "see-attach",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "role": "menuitem",
+                "name": "添加文件"
+              }
+            },
+            "timeoutMs": 5000
+          }
+        },
+        {
+          "id": "see-mode",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "role": "menuitem",
+                "name": "模式"
+              }
+            },
+            "timeoutMs": 5000
+          }
+        },
+        {
+          "id": "see-expert",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "role": "menuitem",
+                "name": "专家"
+              }
+            },
+            "timeoutMs": 5000
+          }
+        },
+        {
+          "id": "see-skill",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "role": "menuitem",
+                "name": "技能"
+              }
+            },
+            "timeoutMs": 5000
+          }
+        },
+        {
+          "id": "see-connector",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "role": "menuitem",
+                "name": "连接器"
+              }
+            },
+            "timeoutMs": 5000
+          }
+        },
+        {
+          "id": "collapse-more-actions",
+          "type": "click",
+          "source": "agent",
+          "locator": {
+            "role": "button",
+            "name": "更多操作"
+          }
+        },
+        {
+          "id": "more-actions-menu-gone",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "exists",
+              "locator": {
+                "xpath": "//body[not(.//*[@role='menu'][.//*[@role='menuitem' and normalize-space(.)='添加文件']])]"
+              }
+            },
+            "timeoutMs": 5000
+          }
+        },
+        {
+          "id": "back-at-composer",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "role": "textbox",
+                "name": "今天帮你做些什么？@ 添加上下文，/调用技能与指令"
+              }
+            },
+            "timeoutMs": 5000
+          }
+        }
+      ]
+    }
+  ]
+}

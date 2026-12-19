@@ -1,5 +1,5 @@
 // 本地宿主 server（M3.3）：托管可视化蒙版面板页面（index.html + 转译后的 app.js），
-// 并挂载真机桥（/kernel-ws），让浏览器页面经 WebSocket 驱动真实 Electron 应用（CODEBUDDY）。
+// 挂载 /kernel-ws，使工作台可以经 WebSocket 操作所连接的 Electron 应用。
 //
 // 运行：`npm run ui`（见 package.json scripts）。访问 http://localhost:5173/ 为演示模式（DemoKernel），
 // 访问 http://localhost:5173/?live=1 即真机模式（WsKernel ↔ bridge-server ↔ PlaywrightCdpAdapter）。
@@ -40,6 +40,11 @@ const server = createServer(async (req, res) => {
     // 否则浏览器会缓存旧版 app.js（尤其 UI 高频迭代时），表现为「代码已改、测试已绿，
     // 但浏览器里交互依旧坏的」——正是用户撞到的「点开始录制没反应」最可能的诱因之一。
     const noCache = { 'Cache-Control': 'no-cache, no-store, must-revalidate' };
+    if (url === '/health') {
+      res.writeHead(200, { 'Content-Type': 'application/json', ...noCache });
+      res.end(JSON.stringify({ service: 'electron-auto-test', protocol: 1, sessionId: bridge.getState().sessionId }));
+      return;
+    }
     if (url === '/' || url === '/index.html') {
       const html = await readFile(join(UI_DIR, 'index.html'), 'utf-8');
       // 把宿主 CDP_PORT 注入页面：无 ?cdp= 时工作台仍连 VS Code 的 9244，而不是写死 9222。
@@ -76,19 +81,19 @@ let actualPort = PORT;
 server.on('error', (err: NodeJS.ErrnoException) => {
   if (err.code === 'EADDRINUSE' && actualPort < PORT + 10) {
     actualPort += 1;
-    server.listen(actualPort);
+    server.listen(actualPort, '127.0.0.1');
     return;
   }
   throw err;
 });
 
-server.listen(actualPort, () => {
+server.listen(actualPort, '127.0.0.1', () => {
   // eslint-disable-next-line no-console
   if (actualPort !== PORT) {
     console.warn(`端口 ${PORT} 被占用，已自动改用 ${actualPort}`);
   }
   console.log(`可视化蒙版面板已启动: http://localhost:${actualPort}  (Ctrl+C 退出)`);
-  console.log(`真机桥已挂载: ws://localhost:${actualPort}/kernel-ws  (CODEBUDDY 调试端口 ${CDP_PORT})`);
+  console.log(`真机桥已挂载: ws://localhost:${actualPort}/kernel-ws  (目标应用调试端口 ${CDP_PORT})`);
 });
 
 process.on('SIGINT', () => {

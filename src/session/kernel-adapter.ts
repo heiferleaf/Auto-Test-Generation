@@ -1,0 +1,21 @@
+import type { CdpAdapter, TargetInfo, VisualRect } from '../cdp/adapter';
+import type { Locator, Script } from '../types/step';
+import type { StepProgress } from '../executor/executor';
+import type { RunResult } from '../types/run';
+
+export type RunSceneOptions = { target?: string; highlight?: Locator };
+
+/** The session depends on capabilities, without importing a UI bridge or a concrete CDP client. */
+export type KernelAdapter = CdpAdapter & {
+  refreshTargets?: () => Promise<TargetInfo[]>;
+  screenshot(opts?: unknown): Promise<Buffer>;
+  /** Internal run evidence only; this method is not exposed through the public bridge. */
+  captureClickScene?(locator: Locator, target?: string): Promise<Buffer>;
+  captureRunScene?(opts?: RunSceneOptions): Promise<Buffer>;
+  locateVisual(locator: Locator): Promise<VisualRect>;
+  startRecording(onEvent?: (event: unknown) => void): void;
+  stopRecording(): Promise<unknown[]>;
+  startPick(onPick: (locator: Locator, targetId?: string) => void): void;
+  cancelPick(): void;
+  playback(script: Script, onStep?: StepProgress, fromStepId?: string): Promise<RunResult>;
+};

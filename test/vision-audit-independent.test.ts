@@ -9,7 +9,8 @@
 //
 // 纪律：不打真实模型 API，全部 mock。
 
-import { describe, it, expect, afterEach } from 'vitest';
+import './helpers/isolated-vision';
+import { describe, it, expect, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { runAssertion, assertionHandlers } from '../src/executor/assert';
@@ -22,11 +23,6 @@ import type { CdpAdapter, VisualCapable } from '../src/cdp/adapter';
 import type { VisionJudge } from '../src/vision/judge';
 
 const SECRET = 'sk-independent-audit-Zx9Qw7';
-const ENV_KEYS = ['VISION_API_KEY', 'VISION_API_BASE', 'VISION_MODEL', 'VISION_NO_API_KEY'] as const;
-
-afterEach(() => {
-  for (const k of ENV_KEYS) delete process.env[k];
-});
 
 function makeAdapter(over: Partial<VisualCapable> = {}): CdpAdapter {
   return {
@@ -103,17 +99,20 @@ describe('密钥泄漏面：导出产物的每种形态都搜不到', () => {
 
   it('control 条件里带 visionPrompt 时导出也不含密钥', () => {
     process.env.VISION_API_KEY = SECRET;
-    const step = {
-      id: 'g', type: 'control', source: 'manual',
+    const step: Step = {
+      id: 'g', type: 'assert', source: 'manual',
       control: { kind: 'if', condition: { kind: 'visionPrompt', value: '有弹窗吗' } },
-      children: [],
-    } as unknown as Step;
+      children: [{ id: 't', type: 'wait', source: 'manual', params: { durationMs: 1 } }],
+    };
     const json = exportScript({ schema: 'electron-auto-test/step/v2', app: { name: 'd' }, steps: [step] });
+    expect(JSON.parse(json).steps[0].control).toEqual(step.control);
     expect(json).not.toContain(SECRET);
   });
 
   it('脚本执行失败后，抛出的错误信息里不含密钥（会流向 UI/日志）', async () => {
     process.env.VISION_API_KEY = SECRET;
+    const rejectKey = vi.fn(async () => new Response(`Invalid key ${SECRET}`, { status: 401 }));
+    vi.stubGlobal('fetch', rejectKey);
     let msg = '';
     try {
       await runScript(makeAdapter(), {
@@ -124,8 +123,9 @@ describe('密钥泄漏面：导出产物的每种形态都搜不到', () => {
     } catch (err) {
       msg = (err as Error).message;
     }
+    expect(rejectKey).toHaveBeenCalledTimes(1);
     expect(msg).not.toContain(SECRET);
-    expect(msg.length).toBeGreaterThan(0);
+    expect(msg).toContain('401');
   });
 
   it('模型端点返回 200 但内容异常时，结果里也不含密钥', async () => {
@@ -166,18 +166,23 @@ describe('注入 judge 不反向污染旧路径（向后兼容的另一半）', 
       schema: 'electron-auto-test/step/v2',
       app: { name: 'd' },
       steps: [{
-        id: 'g', type: 'control', source: 'manual',
+        id: 'g', type: 'assert', source: 'manual',
         control: { kind: 'if', condition: { kind: 'textContains', value: 'YES' } },
         children: [
           { id: 't', type: 'assert', source: 'manual', params: { assertion: { kind: 'textContains', value: 'YES' } } },
           { id: 'e', type: 'assert', source: 'manual', params: { assertion: { kind: 'textContains', value: 'NOPE' } } },
         ],
-      } as unknown as Step],
+      }],
     };
     const adapter = makeAdapter({ snapshot: async () => [{ text: 'YES 命中' }] as never } as Partial<VisualCapable>);
-    // 走 then 分支（含 YES）应当通过
-    await expect(runScript(adapter, script, undefined, undefined, { judge: alwaysTrue }))
+    // 验证实际执行了 then 断言，不能靠漏跑整组来得到成功结果。
+    const passed: string[] = [];
+    await expect(runScript(adapter, script, (id, status) => {
+      if (status === 'pass') passed.push(id);
+    }, undefined, { judge: alwaysTrue }))
       .resolves.toBeUndefined();
+    // The condition group reports its own successful evaluation before the selected child.
+    expect(passed).toEqual(['g', 't']);
   });
 });
 

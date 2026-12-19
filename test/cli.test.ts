@@ -1,7 +1,7 @@
 // 测试先行：先于 src/cli.ts 实现存在。
 // 目标：CLI 跑通 demo 脚本全流程，失败路径输出结构化错误（M1 验收 §8-3,§8-5）。
 
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import type { CdpAdapter } from '../src/cdp/adapter';
 import type { Script } from '../src/types/step';
 import { runCli } from '../src/cli';
@@ -29,8 +29,13 @@ const demoScript: Script = {
 
 describe('CLI 入口', () => {
   it('成功路径返回 ok', async () => {
-    const res = await runCli({ adapter: stubAdapter(), script: demoScript });
+    const adapter = stubAdapter();
+    const calls: string[] = [];
+    vi.spyOn(adapter, 'fill').mockImplementation(async (locator, value) => { calls.push(`fill ${locator.name} ${value}`); });
+    vi.spyOn(adapter, 'click').mockImplementation(async locator => { calls.push(`click ${locator.name}`); });
+    const res = await runCli({ adapter, script: demoScript });
     expect(res.ok).toBe(true);
+    expect(calls).toEqual(['fill Username admin', 'click Login']);
   });
 
   it('失败路径返回结构化错误（含 stepId）', async () => {

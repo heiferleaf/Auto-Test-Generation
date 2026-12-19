@@ -6,6 +6,11 @@ import { describe, it, expect } from 'vitest';
 import type { Script, Step } from '../src/types/step';
 import { importScript, exportScript } from '../src/script/io';
 
+function throughScriptIO(step: Step): Step {
+  const script: Script = { schema: 'electron-auto-test/step/v1', app: { name: 'model' }, steps: [step] };
+  return importScript(exportScript(script)).steps[0];
+}
+
 describe('步骤模型 (Step / Locator / Assertion)', () => {
   it('一个合法 click 步骤应包含 id/type/locator/source', () => {
     const step: Step = {
@@ -14,6 +19,7 @@ describe('步骤模型 (Step / Locator / Assertion)', () => {
       locator: { role: 'button', name: 'Submit' },
       source: 'manual',
     };
+    expect(throughScriptIO(step)).toEqual(step);
     expect(step.id).toBe('s1');
     expect(step.type).toBe('click');
     expect(step.locator?.name).toBe('Submit');
@@ -26,6 +32,7 @@ describe('步骤模型 (Step / Locator / Assertion)', () => {
       expect: { kind: 'textContains', value: 'Welcome' },
       source: 'manual',
     };
+    expect(throughScriptIO(step)).toEqual(step);
     expect(step.expect?.kind).toBe('textContains');
     expect(step.expect?.value).toBe('Welcome');
   });
@@ -39,6 +46,7 @@ describe('步骤模型 (Step / Locator / Assertion)', () => {
       params: { value: 'abc' },
       source: 'recorded',
     };
+    expect(throughScriptIO(step)).toEqual(step);
     expect(step.target).toBe('webview-settings');
   });
 });

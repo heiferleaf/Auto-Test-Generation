@@ -116,7 +116,7 @@ describe('工作台对照原型（CFG 唯一主视图）', () => {
     expect(mount.querySelector('[data-cfg]')?.textContent).not.toContain('= n');
   });
 
-  it('点选态下的点击不写入录制步骤', async () => {
+  it('录制与点选互斥，结束录制后的点选点击不写入步骤', async () => {
     const { shell, mount } = boot(kernel, { ...seed, steps: [] });
     await shell.connect();
     click(mount.querySelector('[data-action="insert"]'));
@@ -125,7 +125,12 @@ describe('工作台对照原型（CFG 唯一主视图）', () => {
     click(mount.querySelector(`[data-cfg-node="${assertId}"]`));
     click(mount.querySelector('[data-action="edit"]'));
     await shell.startRecording();
-    click(mount.querySelector('[data-action="pick"]'));
+    const lockedPick = mount.querySelector('[data-action="pick"]') as HTMLButtonElement;
+    expect(lockedPick.disabled).toBe(true);
+    lockedPick.click();
+    expect(kernel.startPick).not.toHaveBeenCalled();
+    await shell.stopRecording();
+    (mount.querySelector('[data-action="pick"]') as HTMLButtonElement).click();
     expect(mount.querySelector('[data-pick-mode]')).toBeTruthy();
     const before = shell.getScript().steps.length;
     kernel.emit('recording', { type: 'click', locator: { name: '提交' } });
@@ -139,16 +144,22 @@ describe('工作台对照原型（CFG 唯一主视图）', () => {
     click(mount.querySelector('[data-insert-type="assert"]'));
     click(mount.querySelector(`[data-cfg-node="${shell.getScript().steps[0].id}"]`));
     click(mount.querySelector('[data-action="edit"]'));
+    const beforePick = structuredClone(shell.getScript().steps[0]);
     click(mount.querySelector('[data-action="pick"]'));
     expect(mount.querySelector('[data-pick-mode]')?.textContent).toMatch(/真实软件|靶机/);
     kernel.emit('pick', { locator: { name: '提交按钮', css: 'button.submit' } });
-    expect(shell.getScript().steps[0].params?.assertion?.locator?.name).toBe('提交按钮');
     expect(mount.querySelector('[data-detail]')?.textContent).toContain('提交按钮');
+    expect((mount.querySelector('[data-edit-field="assertion.locator.css"]') as HTMLInputElement).value).toBe('button.submit');
+    expect(shell.getScript().steps[0]).toEqual(beforePick);
+    click(mount.querySelector('[data-action="save-edit"]'));
+    expect(shell.getScript().steps[0].params?.assertion?.locator?.name).toBe('提交按钮');
+    expect(shell.getScript().steps[0].params?.assertion?.locator?.css).toBe('button.submit');
   });
 
   it('仅打包：多选两个原子组 → 顺序组显示组名；拆包恢复', async () => {
     vi.stubGlobal('prompt', () => '登录流程');
     const { shell, mount } = boot(kernel);
+    const originalSteps = structuredClone(shell.getScript().steps);
     click(mount.querySelector('[data-cfg-node="a"]'));
     click(mount.querySelector('[data-cfg-node="b"]'), { ctrl: true });
     click(mount.querySelector('[data-action="wrap-sequence"]'));
@@ -164,7 +175,8 @@ describe('工作台对照原型（CFG 唯一主视图）', () => {
     expect(mount.querySelector('.ui-shell-cfg-tree')?.textContent).toContain('登录流程');
     expect(mount.querySelector('.ui-shell-cfg-tree')?.textContent).not.toContain('等待');
     click(mount.querySelector('[data-action="unpack"]'));
-    expect(shell.getScript().steps.map((s) => s.id).sort()).toEqual(['a', 'b']);
+    expect(shell.getScript().steps).toEqual(originalSteps);
+    expect([...mount.querySelectorAll('[data-cfg-node]')].map(node => node.getAttribute('data-cfg-node'))).toEqual(['a', 'b']);
     vi.unstubAllGlobals();
   });
 
@@ -204,12 +216,21 @@ describe('工作台对照原型（CFG 唯一主视图）', () => {
     });
   });
 
-  it('清空前弹出确认；取消则步骤仍在', () => {
-    vi.stubGlobal('confirm', () => false);
+  it('清空先询问；取消时保留整稿，再确认后清空步骤和流图', () => {
     const { shell, mount } = boot(kernel);
-    click(mount.querySelector('[data-action="clear"]'));
-    expect(shell.getScript().steps).toHaveLength(2);
-    vi.unstubAllGlobals();
+    const originalSteps = structuredClone(shell.getScript().steps);
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValueOnce(true);
+    try {
+      mount.querySelector<HTMLButtonElement>('[data-action="clear"]')!.click();
+      expect(confirm).toHaveBeenCalledTimes(1);
+      expect(confirm.mock.calls[0][0]).toContain('清空');
+      expect(shell.getScript().steps).toEqual(originalSteps);
+      expect(mount.querySelectorAll('[data-cfg-node]')).toHaveLength(2);
+      mount.querySelector<HTMLButtonElement>('[data-action="clear"]')!.click();
+      expect(confirm).toHaveBeenCalledTimes(2);
+      expect(shell.getScript().steps).toEqual([]);
+      expect(mount.querySelectorAll('[data-cfg-node]')).toHaveLength(0);
+    } finally { confirm.mockRestore(); }
   });
 
   it('CFG 节点可拖拽（组内调序走拖放，不是上下箭头）', () => {

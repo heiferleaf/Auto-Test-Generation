@@ -1,10 +1,14 @@
 // 目标（window/webview）枚举与选择，以及 Locator → Playwright 定位解析。
 // 设计依据：docs/design/design.md §5（target 选择、Locator 优先级）。
 
-import type { Browser, Frame, Locator as PwLocator, Page } from 'playwright';
+import type { Browser, CDPSession, Frame, Locator as PwLocator, Mouse, Page } from 'playwright';
 import type { WebSocket as WsType } from 'ws';
 import type { Locator } from '../types/step';
 import { isNonActionableName, isNonActionableRole } from '../recorder/inject';
+import { acquireClickSubject, CARD_CLICK_POINT_SOURCE, CLICK_HANDLER_SOURCE, DISCLOSURE_OWNER, ELEMENT_CLICK_POINT_SOURCE, hoverOwnedPoint, UnconfirmedClickError, type ClickPoint } from './click-handler';
+import { elementOperationSource, exactClickOperationSource, hasExactClickSubject, hasRecordedButtonPosition } from './dom-query';
+import { fillPinnedDraft } from './draft-fill';
+import { topLevelHitPoint } from './frame-hit-point';
 import { PlaywrightPageTarget, PlaywrightFrameTarget, WebviewCdpTarget, type CdpTarget } from './webview-session';
 
 /** CDP 目标类型：page / webview 为 M1 关注对象，保留字符串以兼容其它 CDP 类型。 */
@@ -49,6 +53,73 @@ export type TargetEntry = {
   frame?: Frame;
 };
 
+/** Read the attached Page's actual identity; display metadata cannot identify an operation target. */
+async function nativePageId(page: Page): Promise<string | undefined> {
+  let session: CDPSession | undefined;
+  let detaching: Promise<void> | undefined;
+  let expired = false;
+  const detachOnce = (): Promise<void> => {
+    if (!session) return Promise.resolve();
+    if (!detaching) {
+      const attached = session;
+      detaching = Promise.resolve().then(async () => {
+        try { await attached.detach(); }
+        catch { console.warn('[targets] Page identity session cleanup was not confirmed'); }
+      });
+    }
+    return detaching;
+  };
+  // Attach, identity read and cleanup share one caller budget; late work must never populate the index.
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<undefined>((resolve) => {
+    timer = setTimeout(() => {
+      expired = true;
+      void detachOnce();
+      console.warn('[targets] Page identity or cleanup exceeded 5000ms; target not bound');
+      resolve(undefined);
+    }, 5000);
+  });
+  const probe = async (): Promise<string | undefined> => {
+    try {
+      if (page.isClosed()) return undefined;
+      session = await page.context().newCDPSession(page);
+      if (expired) return undefined;
+      const result = await session.send('Target.getTargetInfo');
+      const id = result?.targetInfo?.targetId;
+      if (expired || page.isClosed() || typeof id !== 'string' || id.trim().length === 0) return undefined;
+      return id;
+    } catch {
+      // A disappearing/unreadable Page is unavailable, never a reason to borrow another Page.
+      return undefined;
+    } finally {
+      await detachOnce();
+    }
+  };
+  try {
+    return await Promise.race([probe(), deadline]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+/** Probe once per Page and exclude conflicting identities instead of choosing a first match. */
+async function indexNativePages(pages: Page[]): Promise<Map<string, Page>> {
+  const byId = new Map<string, Page>();
+  const ambiguous = new Set<string>();
+  // Probe sequentially with a deadline per Page; timed-out remote cleanup remains unconfirmed.
+  for (const page of new Set(pages)) {
+    const id = await nativePageId(page);
+    if (!id || ambiguous.has(id)) continue;
+    if (byId.has(id)) {
+      byId.delete(id);
+      ambiguous.add(id);
+    } else {
+      byId.set(id, page);
+    }
+  }
+  return byId;
+}
+
 /**
  * 枚举浏览器中的 page 与 webview（工厂：OCP）。
  * 优先使用 CDP /json 原始 target 列表（rawTargets），因为它能保留真实类型
@@ -63,20 +134,33 @@ export async function enumerateTargets(
   browser: Browser,
   rawTargets?: RawCdpTarget[],
   wsCtor?: new (url: string, opts?: any) => WsType,
+  previous: TargetEntry[] = [],
 ): Promise<TargetEntry[]> {
   const entries: TargetEntry[] = [];
 
   // 路径 A：有原始 CDP target 列表（真机推荐路径，能识别 iframe→webview）。
   if (rawTargets && rawTargets.length > 0) {
-    // page 目标需要 Playwright Page 句柄；webview 不需要（走 native CDP）。
-    const pages = browser ? browser.contexts().flatMap((c) => c.pages()) : [];
+    const rawIdCounts = new Map<string, number>();
+    let hasRawPage = false;
+    for (const raw of rawTargets) {
+      const type = classifyTargetType(raw);
+      if (type === 'page') hasRawPage = true;
+      if (type === 'page' || type === 'webview') rawIdCounts.set(raw.id, (rawIdCounts.get(raw.id) ?? 0) + 1);
+    }
+    // Native webviews need no Playwright Page identity and must not wait on unrelated Pages.
+    const pages = hasRawPage && browser ? browser.contexts().flatMap((c) => c.pages()) : [];
+    const pagesById = await indexNativePages(pages);
+    const previousById = new Map(previous.map(entry => [entry.info.id, entry.target]));
+    const opened: WebviewCdpTarget[] = [];
     for (const raw of rawTargets) {
       const type = classifyTargetType(raw);
       // 跳过非 UI 目标（如 worker），避免污染操作目标列表。
       if (type !== 'page' && type !== 'webview') continue;
+      // An ambiguous raw identity must not be exposed twice or consumed by different target types.
+      if (rawIdCounts.get(raw.id) !== 1) continue;
 
       if (type === 'page') {
-        const page = pages.find((p) => p.url() === raw.url) ?? pages[entries.length] ?? pages[0];
+        const page = pagesById.get(raw.id);
         if (!page) continue;
         entries.push({
           info: {
@@ -91,6 +175,18 @@ export async function enumerateTargets(
       } else {
         // webview：必须带 webSocketDebuggerUrl 才能建独立会话。
         if (!raw.webSocketDebuggerUrl) continue;
+        let target = previousById.get(raw.id);
+        if (!(target instanceof WebviewCdpTarget && target.canReuse(raw.webSocketDebuggerUrl))) {
+          try {
+            const guest = new WebviewCdpTarget(raw.id, raw.webSocketDebuggerUrl, wsCtor);
+            opened.push(guest);
+            target = guest;
+          } catch (error) {
+            // A later malformed endpoint must not orphan new sockets, or close a borrowed socket.
+            for (const guest of opened) guest.dispose();
+            throw error;
+          }
+        }
         entries.push({
           info: {
             id: raw.id,
@@ -98,7 +194,7 @@ export async function enumerateTargets(
             title: raw.title ?? raw.url ?? '',
             isMain: false,
           },
-          target: new WebviewCdpTarget(raw.id, raw.webSocketDebuggerUrl, wsCtor),
+          target,
         });
       }
     }
@@ -203,6 +299,70 @@ export function resolveLocator(scope: Page | Frame, loc: Locator): PwLocator {
  * 候选顺序：可见文本 / label / css。count() 为 0 立即换下一路，避免每路卡 3s。
  */
 export async function clickOnPage(page: Page | Frame, loc: Locator): Promise<void> {
+  await withClickOnPage(page, loc, async (chosen, disclosure) => {
+    if (!disclosure && !hasExactClickSubject(loc)) return clickLocatedSubject(page, chosen);
+    const inspect = disclosure ? `pinned => {
+      if ((${DISCLOSURE_OWNER})(pinned) !== pinned) throw new Error('CLICK: 展开控件已变化');
+      return (${ELEMENT_CLICK_POINT_SOURCE})(pinned);
+    }` : `pinned => ${exactClickOperationSource(loc, `
+      if (!el || el !== pinned) throw new Error('CLICK: 精确定位对象已变化');
+      if (Element.prototype.matches.call(el, ':disabled,[aria-disabled="true"]')) throw new Error('CLICK: 目标已禁用');
+      return (${ELEMENT_CLICK_POINT_SOURCE})(el);
+    `)}`;
+    await pressOwnedPoint(page, chosen, inspect);
+  }, true);
+}
+
+type ClickRecipient = Pick<PwLocator, 'evaluate' | 'evaluateHandle' | 'click' | 'hover' | 'scrollIntoViewIfNeeded' | 'screenshot'>;
+
+/** Keep the selected object until the operation ends, even if neighboring rows are reordered. */
+export async function withClickOnPage<T>(page: Page | Frame, loc: Locator, use: (el: ClickRecipient, disclosure?: boolean) => Promise<T>, waitForAppearance = false): Promise<T> {
+  if (!hasExactClickSubject(loc)) {
+    const { locator, disclosure } = await resolveClickOnPage(page, loc);
+    if (!disclosure) return use(locator);
+    const summary = await locator.evaluateHandle((node, source) => {
+      const owner = (0, eval)(source)(node) as HTMLElement | null;
+      if (!owner) throw new Error('CLICK: 展开控件已变化');
+      return owner;
+    }, DISCLOSURE_OWNER);
+    try { return await use(summary, true); }
+    finally { await summary.dispose().catch(() => {}); }
+  }
+  const source = exactClickOperationSource(loc, 'return el;');
+  const element = await acquireClickSubject(async () => {
+    const handle = await page.evaluateHandle<HTMLElement | SVGElement | null>(source);
+    const subject = handle.asElement();
+    if (!subject) await handle.dispose();
+    return subject;
+  }, waitForAppearance && hasRecordedButtonPosition(loc));
+  try { return await use(element); }
+  finally { await element.dispose().catch(() => {}); }
+}
+
+/** Only wrap calls that can press or release the pointer. Read-only checks keep their original errors. */
+async function confirmClickInput(command: Promise<void>): Promise<void> {
+  try { await command; }
+  catch (cause) { throw new UnconfirmedClickError(cause); }
+}
+
+/** Send one ordered press/release pair. A late press acknowledgement must not schedule another input. */
+async function clickAtPointer(mouse: Mouse): Promise<void> {
+  const timeoutMs = 4000;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`Timeout ${timeoutMs}ms exceeded waiting for click acknowledgement`)), timeoutMs);
+  });
+  try {
+    await Promise.race([Promise.all([mouse.down(), mouse.up()]), deadline]);
+  } catch (cause) {
+    throw new UnconfirmedClickError(cause);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Preserve the established fallback order for scripts without a scoped exact text requirement. */
+async function resolveClickOnPage(page: Page | Frame, loc: Locator): Promise<{ locator: PwLocator; disclosure: boolean }> {
   const l = loc ?? {};
   const text = isNonActionableName(l.text ?? l.name) ? undefined : (l.text ?? l.name);
   const roleOk = !!l.role && !isNonActionableRole(l.role) && (l.role || '').toLowerCase() !== 'generic';
@@ -234,271 +394,335 @@ export async function clickOnPage(page: Page | Frame, loc: Locator): Promise<voi
   }
 
   let lastErr: unknown;
+  let chosen: { locator: PwLocator; disclosure: boolean } | undefined;
   for (const cand of candidates) {
     try {
       const n = await cand.count();
       if (n === 0) continue;
       for (let i = 0; i < n; i++) {
         const el = cand.nth(i);
-        const blocked = await el.evaluate((node) => {
-          const e = node as HTMLElement;
-          return e.getAttribute('aria-hidden') === 'true' || e.hasAttribute('inert');
-        }).catch(() => false);
-        if (blocked) continue;
+        const subject = await el.evaluate((node, disclosureOwner) => {
+          if (node.getAttribute('aria-hidden') === 'true' || node.hasAttribute('inert')) return 'blocked';
+          // Native controls keep their own action. A text descendant may reach a disclosure through a projected ancestor.
+          if (/^(BUTTON|INPUT|SELECT|TEXTAREA)$/.test(node.tagName)) return 'element';
+          return (0, eval)(disclosureOwner)(node) ? 'disclosure' : 'element';
+        }, DISCLOSURE_OWNER).catch(() => 'element');
+        if (subject === 'blocked') continue;
         const vis = await el.isVisible().catch(() => false);
         if (!vis) continue;
-        try {
-          await clickNearestInteractive(page, el);
-          return;
-        } catch (err) {
-          lastErr = err;
-          const mouse = (page as Page).mouse;
-          if (mouse) {
-            const box = await boxOfInteractiveAncestor(el);
-            if (box) {
-              await mouse.click(box.x, box.y);
-              return;
-            }
-          }
-        }
+        chosen = { locator: el, disclosure: subject === 'disclosure' };
+        break;
       }
     } catch (err) {
       lastErr = err;
     }
+    if (chosen) break;
   }
-  throw lastErr instanceof Error ? lastErr : new Error('CLICK: 未找到元素');
+  if (!chosen) throw lastErr instanceof Error ? lastErr : new Error('CLICK: 未找到元素');
+  return chosen;
 }
 
-/** 命中装饰内层时点最近的 button/link/input/textbox 祖先，避免 getByRole(presentation)。 */
-async function clickNearestInteractive(page: Page | Frame, el: PwLocator): Promise<void> {
-  const walked = await el.evaluate((node) => {
-    const interactive = (n: Element | null): boolean => {
-      if (!n || n.nodeType !== 1) return false;
-      const e = n as HTMLElement;
-      const t = e.tagName;
-      if (t === 'BUTTON' || t === 'A' || t === 'INPUT' || t === 'SELECT' || t === 'TEXTAREA') return true;
-      if (e.isContentEditable) return true;
-      const role = (e.getAttribute('role') || '').toLowerCase();
-      if (role === 'presentation' || role === 'none' || role === 'generic') return false;
-      return /^(button|link|menuitem|menuitemcheckbox|menuitemradio|option|radio|checkbox|switch|tab|treeitem|textbox|searchbox|combobox|slider|spinbutton)$/.test(role);
-    };
-    let n: HTMLElement | null = node as HTMLElement;
-    while (n && !interactive(n)) n = n.parentElement;
-    if (!n) return false;
-    return true;
-  }).catch(() => false);
-  if (walked) {
-    await el.click({ timeout: 4000 });
+/** Hover can reveal a different action. Dispatch only at the offset that still belongs to this subject. */
+async function pressOwnedPoint(page: Page | Frame, el: ClickRecipient, source: string, verifySelection?: () => Promise<void>): Promise<void> {
+  await el.scrollIntoViewIfNeeded({ timeout: 4000 });
+  const mouse = 'mouse' in page ? page.mouse : page.page().mouse;
+  await hoverOwnedPoint(
+    async () => {
+      await verifySelection?.();
+      const local = await el.evaluate((node, expression) => (0, eval)(expression)(node) as ClickPoint, source);
+      if ('mouse' in page) return local;
+      return { ...local, ...await topLevelHitPoint(page, local) };
+    },
+    point => mouse.move(point.x, point.y),
+  );
+  // A second move can reveal another action after our last hit test.
+  await clickAtPointer(mouse);
+}
+
+/** Delegated rows and cards can contain other actions, even when the row itself has a button role. */
+async function clickLocatedSubject(page: Page | Frame, el: ClickRecipient): Promise<void> {
+  const route = await el.evaluate((node, nativeHandlerSource) => {
+    if (/^(INPUT|SELECT|TEXTAREA)$/.test(node.tagName)) return 'native';
+    if ((0, eval)(nativeHandlerSource)(node)) return 'card';
+    return 'surface';
+  }, `el => { ${CLICK_HANDLER_SOURCE} return hasClickHandler(el); }`);
+  if (route === 'native') {
+    await confirmClickInput(el.click({ timeout: 4000 }));
     return;
   }
-  const mouse = (page as Page).mouse;
-  const box = await boxOfInteractiveAncestor(el);
-  if (mouse && box) {
-    await mouse.click(box.x, box.y);
-    return;
-  }
-  await el.click({ timeout: 4000 });
-}
-
-async function boxOfInteractiveAncestor(el: PwLocator): Promise<{ x: number; y: number } | null> {
-  return el.evaluate((node) => {
-    const interactive = (n: Element | null): boolean => {
-      if (!n || n.nodeType !== 1) return false;
-      const e = n as HTMLElement;
-      const t = e.tagName;
-      if (t === 'BUTTON' || t === 'A' || t === 'INPUT' || t === 'SELECT' || t === 'TEXTAREA') return true;
-      if (e.isContentEditable) return true;
-      const role = (e.getAttribute('role') || '').toLowerCase();
-      if (role === 'presentation' || role === 'none' || role === 'generic') return false;
-      return /^(button|link|menuitem|option|radio|checkbox|switch|tab|treeitem|textbox|searchbox|combobox|slider|spinbutton)$/.test(role);
+  const pinned = await el.evaluateHandle(node => node);
+  try {
+    await pinned.waitForElementState('enabled', { timeout: 4000 });
+    const verifySelection = async () => {
+      const same = await el.evaluate((current, expected) => current === expected, pinned, { timeout: 4000 });
+      if (!same) throw new Error('CLICK: 定位所指的对象已变化');
     };
-    let n: HTMLElement | null = node as HTMLElement;
-    while (n && !interactive(n)) n = n.parentElement;
-    const t = n ?? (node as HTMLElement);
-    const hidden = t.getAttribute('aria-hidden') === 'true' || t.hasAttribute('inert');
-    const r = t.getBoundingClientRect();
-    if (hidden || r.width < 1 || r.height < 1) return null;
-    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
-  }).catch(() => null);
+    await pressOwnedPoint(page, pinned, route === 'card' ? CARD_CLICK_POINT_SOURCE : ELEMENT_CLICK_POINT_SOURCE, verifySelection);
+  } finally { await pinned.dispose(); }
 }
 
-/** 真机填充：可见 input/textarea/contenteditable 走 fill；否则点看得见的节点再 insertText。 */
-export async function fillOnPage(page: Page, loc: Locator, value: string): Promise<void> {
+/** Replace the located native/contenteditable or EditContext buffer without retrying a dispatched action. */
+export async function fillOnPage(page: Page | Frame, loc: Locator, value: string): Promise<void> {
   const l = loc ?? {};
+  const identities: PwLocator[] = [];
+  if (l.testId) identities.push(page.getByTestId(l.testId));
+  const roleOk = !!l.role && !isNonActionableRole(l.role) && l.role.toLowerCase() !== 'generic';
+  const namedEditor = (l.role === 'textbox' || l.role === 'searchbox' || l.role === 'combobox')
+    && !!l.name && !l.css && !l.xpath && !l.testId && !l.text;
+  // A name copied from a draft may be long. Dropping it here would allow a different field to receive the edit.
+  const nameOk = !!l.name && (namedEditor || !isNonActionableName(l.name));
+  if (roleOk) {
+    identities.push(page.getByRole(l.role as Parameters<Page['getByRole']>[0], {
+      ...(nameOk ? { name: l.name, exact: l.textExact ?? false } : {}),
+    }));
+  } else if (nameOk) identities.push(page.getByLabel(l.name!, { exact: l.textExact ?? false }));
+  if (l.text) identities.push(page.getByText(l.text, { exact: l.textExact ?? false }));
   const candidates: PwLocator[] = [];
   if (l.css) candidates.push(page.locator(l.css));
-  if (l.xpath) {
-    const xpath = l.xpath.startsWith('xpath=') ? l.xpath : `xpath=${l.xpath}`;
-    candidates.push(page.locator(xpath));
-  }
-  if (l.testId) candidates.push(page.getByTestId(l.testId));
-  // name 不可用时不要再 getByRole(textbox)：会命中第一个 overlay，把字打进主编辑器。
-  // presentation/none 同样不得 getByRole。
-  const nameOk = !!l.name && !isNonActionableName(l.name);
-  const roleOk = !!l.role && !isNonActionableRole(l.role) && (l.role || '').toLowerCase() !== 'generic';
-  if (nameOk) {
-    try {
-      if (roleOk || l.name) {
-        candidates.push(resolveLocator(page, { ...l, css: undefined, xpath: undefined, role: roleOk ? l.role : undefined }));
-      }
-    } catch {
-      /* resolveLocator 在字段全空时抛 */
-    }
-    const text = l.text ?? l.name;
-    if (text && !isNonActionableName(text)) {
-      candidates.push(page.getByLabel(text, { exact: false }));
-    }
-  } else {
-    // 多个 textbox 时禁止 getByRole 第一个（会打进主编辑器）。css 失败后由页面内评分兜底。
-  }
+  if (l.xpath) candidates.push(page.locator(l.xpath.startsWith('xpath=') ? l.xpath : `xpath=${l.xpath}`));
+  const structuralCount = candidates.length;
+  candidates.push(...identities);
 
-  let lastErr: unknown;
-  for (const cand of candidates) {
-    try {
-      const n = await cand.count();
-      if (n === 0) continue;
-      for (let i = 0; i < n; i++) {
-        const el = cand.nth(i);
-        const visible = await el.isVisible().catch(() => false);
-        const blocked = await el.evaluate((node) => {
-          const e = node as HTMLElement;
-          return e.getAttribute('aria-hidden') === 'true' || e.hasAttribute('inert');
-        }).catch(() => false);
-        if (blocked) continue;
-        const existingLen = await el.evaluate((node) => {
-          const e = node as HTMLInputElement;
-          return String(e.value ?? e.innerText ?? e.textContent ?? '').trim().length;
-        }).catch(() => 0);
-        if (existingLen > 80 && value.trim().length < existingLen / 2) continue;
-        const tag = await el.evaluate((node) => (node as HTMLElement).tagName).catch(() => '');
-        const fillable = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
-        const editable = await el.evaluate((node) => {
-          const e = node as HTMLElement;
-          const fillableNode = (n: HTMLElement | null): boolean => {
-            if (!n) return false;
-            const t = n.tagName;
-            if (t === 'INPUT' || t === 'TEXTAREA' || t === 'SELECT') return true;
-            const ce = n.getAttribute('contenteditable');
-            if (n.isContentEditable || ce === 'true' || ce === '') return true;
-            const role = (n.getAttribute('role') || '').toLowerCase();
-            return role === 'textbox' || role === 'searchbox' || role === 'combobox';
-          };
-          if (fillableNode(e)) return true;
-          let p = e.parentElement;
-          while (p) {
-            if (fillableNode(p)) return true;
-            p = p.parentElement;
-          }
-          return false;
-        }).catch(() => false);
-        if (visible && (fillable || editable)) {
-          try {
-            if (fillable) {
-              await el.fill(value, { timeout: 1500 });
-              return;
-            }
-          } catch (err) {
-            lastErr = err;
-          }
-          try {
-            const box = await boxOfFillableAncestor(el);
-            if (box) {
-              await page.mouse.click(box.x, box.y);
-              await page.keyboard.press('Control+A').catch(() => undefined);
-              await page.keyboard.insertText(value);
-              return;
-            }
-          } catch (err) {
-            lastErr = err;
-          }
-        }
-        if (visible) {
-          try {
-            const box = await boxOfFillableAncestor(el);
-            if (box) {
-              await page.mouse.click(box.x, box.y);
-              await page.keyboard.press('Control+A').catch(() => undefined);
-              await page.keyboard.insertText(value);
-              return;
-            }
-            await el.click({ timeout: 1500 });
-            await page.keyboard.press('Control+A').catch(() => undefined);
-            await page.keyboard.insertText(value);
-            return;
-          } catch (err) {
-            lastErr = err;
-          }
-        }
-        try {
-          const box = await boxOfFillableAncestor(el);
-          if (box) {
-            await page.mouse.click(box.x, box.y);
-            await page.keyboard.press('Control+A').catch(() => undefined);
-            await page.keyboard.insertText(value);
-            return;
-          }
-        } catch (err) {
-          lastErr = err;
-        }
-      }
-    } catch (err) {
-      lastErr = err;
-    }
-  }
-  // css/name 都没命中时：在页面里挑一个看得见、空的、较宽的可填节点（聊天框通常比离屏镜像 textarea 宽）。
-  // 不 getByRole('textbox') 第一个，避免打进主编辑器。
+  // The renderer bag pins actual subjects during resolution without putting state on the application.
+  const retained: import('playwright').JSHandle[] = [];
   try {
-    const box = await page.evaluate((want) => {
-      const sel = 'textarea, input:not([type="hidden"]), [contenteditable="true"], [contenteditable=""], [role="textbox"], [role="searchbox"]';
-      const scored = [];
-      for (const e of document.querySelectorAll(sel)) {
-        const h = e as HTMLInputElement;
-        if (h.getAttribute('aria-hidden') === 'true' || h.hasAttribute('inert')) continue;
-        const r = h.getBoundingClientRect();
-        if (r.width < 60 || r.height < 10) continue;
-        const val = String(h.value ?? h.innerText ?? h.textContent ?? '').trim();
-        if (val.length > 80 && want.trim().length < val.length / 2) continue;
-        scored.push({
-          x: r.left + r.width / 2,
-          y: r.top + r.height / 2,
-          w: r.width,
-          empty: val.length === 0 ? 1 : 0,
-        });
+    const references = await page.evaluateHandle(() => ({ targets: [] as FillReference[] }));
+    retained.push(references);
+    if (namedEditor) {
+      // A rich textbox can be named in the snapshot by its own rendered prompt or current draft.
+      // Pin that exact editing host; text elsewhere on the page does not identify an editor.
+      const identity = { role: l.role, name: l.name, textExact: true };
+      const source = elementOperationSource(identity, `
+        if (!el || el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el.editContext ||
+          (el instanceof HTMLLabelElement && (el.control instanceof HTMLInputElement || el.control instanceof HTMLTextAreaElement))) return null;
+        if (!el.isContentEditable || el.parentElement?.isContentEditable) throw new Error('FILL: 文本框自身不是独立的可编辑区域');
+        return el;
+      `, { requireUnique: true, visibleSemanticOnly: true, includeEditContextOwner: true });
+      const handle = await page.evaluateHandle<HTMLElement | null>(source);
+      retained.push(handle);
+      const editor = handle.asElement();
+      if (editor) {
+        // Playwright also recognizes native names the snapshot may not know (such as a field's placeholder).
+        const { targets } = await resolveFillTargets(identities[0], references);
+        if (targets.length > 1 || (targets.length === 1 &&
+          !await targets[0].element.evaluate((node, pinned) => node === pinned, editor, { timeout: 1500 }))) {
+          throw new Error('FILL: locator 无法确定唯一编辑目标，请补充名称或定位信息');
+        }
+        await fillPinnedDraft(editor, identity, value);
+        return;
       }
-      scored.sort((a, b) => (b.empty - a.empty) || (b.w - a.w));
-      return scored[0] || null;
-    }, value);
-    if (box) {
-      await page.mouse.click(box.x, box.y);
-      await page.keyboard.press('Control+A').catch(() => undefined);
-      await page.keyboard.insertText(value);
+    }
+    let lastErr: unknown;
+    let chosen: FillTarget | undefined;
+    for (const [candidateIndex, candidate] of candidates.entries()) {
+      let resolution: FillResolution;
+      try {
+        resolution = await resolveFillTargets(candidate, references);
+      } catch (error) {
+        // A known structural EditContext must not become a different input when an app unmounts it.
+        if (candidateIndex < structuralCount && error instanceof EditContextReadError) throw error;
+        // Read-only resolution may try another representation before a target is identified.
+        lastErr = error;
+        continue;
+      }
+      let targets = resolution.targets;
+      if (targets.length === 0 && candidateIndex < structuralCount && resolution.refusedZeroEditContext) {
+        // A known local input was refused; its text must never be redirected to a same-name Chat field.
+        throw new Error('FILL: 已定位的 EditContext 编辑区域不可操作，拒绝改填其它目标');
+      }
+      if (targets.length === 0) continue;
+      if (targets.length > 1) {
+        // A unique structural locator remains compatible. Duplicated ids across shadow roots need identity.
+        let narrowed = candidate;
+        for (const identity of identities) narrowed = narrowed.and(identity);
+        targets = (await resolveFillTargets(narrowed, references)).targets;
+        if (targets.length !== 1) throw new Error('FILL: locator 无法确定唯一编辑目标，请补充名称或定位信息');
+      }
+      chosen = targets[0];
+      break;
+    }
+    if (!chosen) throw lastErr instanceof Error ? lastErr : new Error('FILL: 未找到可填充元素，请核实 locator');
+
+    // Commit to one located target before dispatch. A rejected action can already have changed the app.
+    if (chosen.kind === 'native') {
+      await chosen.element.fill(value, { timeout: 1500 });
       return;
     }
-  } catch (err) {
-    lastErr = err;
+    if (chosen.referenceIndex === undefined) throw new Error('FILL: 未保留原 EditContext 编辑目标');
+    const reference = await references.evaluateHandle((state, index) => state.targets[index], chosen.referenceIndex);
+    retained.push(reference);
+    const hostHandle = await reference.evaluateHandle((state) => state.host);
+    retained.push(hostHandle);
+    const host = hostHandle.asElement();
+    if (!host) throw new Error('FILL: 原 EditContext 宿主已失效');
+    const ownerRequired = chosen.renderedOwner === true;
+    const keyboard = 'keyboard' in page ? page.keyboard : page.page().keyboard;
+    let phase = '聚焦准备';
+    try {
+      if (!(await reference.evaluate(checkFillEditContext, { ownerRequired }))) throw new Error('原宿主或编辑区域已失效');
+      await host.focus();
+      phase = '交换缓冲选择';
+      if (!(await reference.evaluate(checkFillEditContext, { ownerRequired, focusRequired: true, selectBuffer: true }))) {
+        throw new Error('原宿主、EditContext、编辑区域或焦点已失效');
+      }
+      // Select the application's own model as well as the exchange buffer; neither is a full-model readback.
+      phase = '原生全选准备';
+      await keyboard.press('ControlOrMeta+A');
+      if (!(await reference.evaluate(checkFillEditContext, { ownerRequired, focusRequired: true }))) {
+        throw new Error('原宿主、EditContext、编辑区域或焦点已失效');
+      }
+      phase = '文本派发';
+      if (value === '') await keyboard.press('Backspace');
+      else await keyboard.insertText(value);
+      phase = '派发后身份确认';
+      if (!(await reference.evaluate(checkFillEditContext, { ownerRequired, identityOnly: true }))) {
+        throw new Error('原宿主、EditContext 或编辑区域已失效，执行结果未确认');
+      }
+    } catch (error) {
+      throw new Error(`FILL: ${phase}失败，未重试: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+    }
+  } finally {
+    // Releasing remote references must not replace the original preparation/action failure.
+    await Promise.allSettled(retained.map((handle) => handle.dispose()));
   }
-  throw lastErr instanceof Error ? lastErr : new Error('FILL: 未找到元素');
 }
 
-async function boxOfFillableAncestor(el: PwLocator): Promise<{ x: number; y: number } | null> {
-  return el.evaluate((node) => {
-    const fillable = (n: HTMLElement | null): boolean => {
-      if (!n || n.nodeType !== 1) return false;
-      const t = n.tagName;
-      if (t === 'INPUT' || t === 'TEXTAREA' || t === 'SELECT') return true;
-      const ce = n.getAttribute('contenteditable');
-      if (n.isContentEditable || ce === 'true' || ce === '') return true;
-      const role = (n.getAttribute('role') || '').toLowerCase();
-      return role === 'textbox' || role === 'searchbox' || role === 'combobox';
-    };
-    let n: HTMLElement | null = node as HTMLElement;
-    while (n && !fillable(n)) n = n.parentElement;
-    const t = n ?? (node as HTMLElement);
-    const hidden = t.getAttribute('aria-hidden') === 'true' || t.hasAttribute('inert');
-    const r = t.getBoundingClientRect();
-    if (hidden || r.width < 1 || r.height < 1) return null;
-    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
-  }).catch(() => null);
+type EditContextBuffer = { text: string; updateSelection(start: number, end: number): void };
+type FillReference = { host: Element; context: EditContextBuffer; owner: Element | null; document: Document };
+type FillReferences = { targets: FillReference[] };
+type FillTarget = { element: PwLocator; kind: 'native' | 'edit-context'; renderedOwner?: true; referenceIndex?: number };
+type FillResolution = { targets: FillTarget[]; refusedZeroEditContext: boolean };
+
+/** Preserve an identified EditContext's read failure across the candidate-fallback boundary. */
+class EditContextReadError extends Error {
+  constructor(cause: unknown) {
+    super(`FILL: 已定位的 EditContext 读取失败: ${cause instanceof Error ? cause.message : String(cause)}`, { cause });
+  }
+}
+
+/** Check the original editing subject and, when requested, prepare only its exchange-buffer selection. */
+function checkFillEditContext(subject: Element | FillReference, options: {
+  ownerRequired: boolean; zeroWidthOnly?: boolean; focusRequired?: boolean; selectBuffer?: boolean; identityOnly?: boolean;
+}): boolean {
+  if (!subject) return false;
+  const reference = subject instanceof Element ? undefined : subject;
+  const host = (reference ? reference.host : subject) as HTMLElement & { editContext?: EditContextBuffer };
+  const context = host.editContext;
+  if (!context || typeof context.text !== 'string' || typeof context.updateSelection !== 'function') return false;
+  if (!host.isConnected || (reference && (context !== reference.context || host.ownerDocument !== reference.document))) return false;
+  if (options.zeroWidthOnly && host.getBoundingClientRect().width !== 0) return false;
+
+  let owner: HTMLElement | null = null;
+  let localAncestors = true;
+  let current: HTMLElement | null = host;
+  while (current) {
+    // An outer visible code region cannot make a hidden, disabled or readonly input legitimate.
+    if (!options.identityOnly) {
+      if (current.hidden || current.hasAttribute('inert') || current.hasAttribute('disabled') || current.hasAttribute('readonly')) return false;
+      if ((current.getAttribute('aria-hidden') || '').toLowerCase() === 'true'
+        || (current.getAttribute('aria-disabled') || '').toLowerCase() === 'true'
+        || (current.getAttribute('aria-readonly') || '').toLowerCase() === 'true') return false;
+      const style = getComputedStyle(current);
+      if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse'
+        || style.opacity === '0' || style.getPropertyValue('content-visibility') === 'hidden') return false;
+    }
+    if (localAncestors && !owner && current !== host && (current.getAttribute('role') || '').toLowerCase() === 'code') owner = current;
+    if (current.parentElement) current = current.parentElement;
+    else {
+      // Cross a ShadowRoot only to enforce outer restrictions, never to find an unrelated owner.
+      const root = current.getRootNode();
+      current = root instanceof ShadowRoot ? root.host as HTMLElement : null;
+      localAncestors = false;
+    }
+  }
+  if (reference && owner !== reference.owner) return false;
+  if (!options.identityOnly) {
+    const rendered = options.ownerRequired ? owner : host;
+    if (!rendered) return false;
+    const rect = rendered.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return false;
+  }
+  if (options.focusRequired && (host.getRootNode() as Document | ShadowRoot).activeElement !== host) return false;
+  if (options.selectBuffer) context.updateSelection(0, context.text.length);
+  return true;
+}
+
+/** Resolve and deduplicate editing hosts in one read; several matching child spans can share one editor. */
+async function resolveFillTargets(candidate: PwLocator, references: import('playwright').JSHandle<FillReferences>): Promise<FillResolution> {
+  const resolved = await candidate.evaluateAll((nodes, state) => {
+    state.targets = [];
+    // Unnamed callbacks stay self-contained when tsx serializes this function for the renderer.
+    // A named local arrow would reference esbuild's Node-side __name helper in browser code.
+    const matches = nodes.map((node, index) => {
+      let current: HTMLElement | null = node as HTMLElement;
+      const blocked = !!current.closest('[aria-hidden="true"], [inert]');
+      let depth = 0;
+      while (current) {
+        const context = (current as HTMLElement & { editContext?: { text: string; updateSelection?: unknown } }).editContext;
+        if (context && typeof context.text === 'string' && typeof context.updateSelection === 'function') {
+          return { host: current, context, index, depth, kind: 'edit-context' as const, blocked, zeroWidth: current.getBoundingClientRect().width === 0 };
+        }
+        const tag = current.tagName;
+        if (tag === 'INPUT' || tag === 'TEXTAREA') return blocked ? null : { host: current, index, depth, kind: 'native' as const, blocked: false, zeroWidth: false };
+        // Playwright fills an associated input when the locator names its label.
+        const control = tag === 'LABEL' ? (current as HTMLLabelElement).control : null;
+        if (control?.tagName === 'INPUT' || control?.tagName === 'TEXTAREA') return blocked ? null : { host: control, index, depth, kind: 'native' as const, blocked: false, zeroWidth: false };
+        if (current.isContentEditable) {
+          while (current.parentElement?.isContentEditable) {
+            current = current.parentElement;
+            depth++;
+            const parentContext = (current as HTMLElement & { editContext?: { text: string; updateSelection?: unknown } }).editContext;
+            if (parentContext && typeof parentContext.text === 'string' && typeof parentContext.updateSelection === 'function') {
+              return { host: current, context: parentContext, index, depth, kind: 'edit-context' as const, blocked, zeroWidth: current.getBoundingClientRect().width === 0 };
+            }
+          }
+          return blocked ? null : { host: current, index, depth, kind: 'native' as const, blocked: false, zeroWidth: false };
+        }
+        current = current.parentElement;
+        depth++;
+      }
+      return null;
+    });
+    const hosts = new Set<Element>();
+    let refusedZeroEditContext = false;
+    const unique: Array<{ index: number; depth: number; kind: 'native' | 'edit-context'; zeroWidth: boolean; referenceIndex?: number }> = [];
+    for (const target of matches) {
+      if (!target) continue;
+      if (target.blocked) {
+        if (target.kind === 'edit-context' && target.zeroWidth) refusedZeroEditContext = true;
+        continue;
+      }
+      if (hosts.has(target.host)) continue;
+      hosts.add(target.host);
+      let referenceIndex: number | undefined;
+      if (target.kind === 'edit-context') {
+        let owner: HTMLElement | null = target.host.parentElement;
+        while (owner && (owner.getAttribute('role') || '').toLowerCase() !== 'code') owner = owner.parentElement;
+        referenceIndex = state.targets.length;
+        state.targets.push({ host: target.host, context: target.context as EditContextBuffer, owner, document: target.host.ownerDocument });
+      }
+      unique.push({ index: target.index, depth: target.depth, kind: target.kind, zeroWidth: target.zeroWidth, referenceIndex });
+    }
+    return { unique, refusedZeroEditContext };
+  }, references);
+  const targets: FillTarget[] = [];
+  let refusedZeroEditContext = resolved.refusedZeroEditContext;
+  for (const match of resolved.unique) {
+    const element = candidate.nth(match.index);
+    const target = match.depth === 0 ? element : element.locator(`xpath=${Array(match.depth).fill('..').join('/')}`);
+    try {
+      if (await target.isVisible()) targets.push({ element: target, kind: match.kind, referenceIndex: match.referenceIndex });
+      else if (match.kind === 'edit-context' && await target.evaluate(checkFillEditContext, { ownerRequired: true, zeroWidthOnly: true })) {
+        targets.push({ element: target, kind: match.kind, renderedOwner: true, referenceIndex: match.referenceIndex });
+      }
+      else if (match.kind === 'edit-context' && match.zeroWidth) refusedZeroEditContext = true;
+    } catch (error) {
+      // Metadata already identified this host; a failed live read is not evidence that it never existed.
+      if (match.kind === 'edit-context') throw new EditContextReadError(error);
+      throw error;
+    }
+  }
+  return { targets, refusedZeroEditContext };
 }
 
 /**

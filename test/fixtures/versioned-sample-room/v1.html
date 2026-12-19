@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>云汀样品室 · 1.0</title>
+  <link rel="stylesheet" href="room.css">
+  <script defer src="room.js"></script>
+</head>
+<body>
+  <header><strong>云汀样品室</strong><span>值班台 · 1.0</span></header>
+  <main>
+    <h1>样品室值班台</h1>
+    <section>
+      <h2>来件登记</h2>
+      <form id="receive">
+        <label for="shipment">来件编号</label>
+        <input id="shipment" name="value" type="text" required maxlength="32" autocomplete="off" spellcheck="false">
+        <button type="submit">登记来件</button>
+      </form>
+    </section>
+    <section>
+      <h2>库房事务</h2>
+      <form id="inventory">
+        <button type="submit">完成 A 架盘点</button>
+      </form>
+      <form id="handover">
+        <button type="submit">补发交接联</button>
+      </form>
+    </section>
+    <section>
+      <h2>本班次记录</h2>
+      <p id="empty">本班次暂无记录</p>
+      <ol id="entries" aria-live="polite"></ol>
+    </section>
+    <footer>
+      <button id="admin" type="button" disabled aria-describedby="identity">管理员设置</button>
+      <span id="identity">当前身份为值班员，仅管理员可调整设置。</span>
+    </footer>
+  </main>
+</body>
+</html>

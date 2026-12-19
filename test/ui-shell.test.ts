@@ -6,6 +6,8 @@
 // 因此单测可注入 MockKernel 完整驱动：连接 / 录制 / 编辑 / 回放 / 高亮 / 导入导出。
 
 import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { URL as NodeURL } from 'node:url';
 import { UiShell, assertionKindLabel } from '../src/ui/shell';
 import { SCRIPT_SCHEMA, type Script, type Step, type Locator } from '../src/types/step';
 
@@ -417,23 +419,36 @@ describe('断言友好封装', () => {
   it('断言 kind 映射到用户友好标签', () => {
     expect(assertionKindLabel('exists')).toBe('出现新元素');
     expect(assertionKindLabel('textContains')).toBe('值包含内容');
-    expect(assertionKindLabel('titleIs')).toBe('值等于特定值');
+    expect(assertionKindLabel('titleIs')).toBe('窗口标题等于');
   });
 });
 
 describe('截图流', () => {
-  it('startFrameStream 启动定时器并周期性调用 captureFrame（内核 screenshot）渲染到舞台区', async () => {
-    vi.useFakeTimers();
+  it('显式调试截图流逐帧更新舞台，停止后不再请求截图', async () => {
+    const frames = ['red-2x1-stored', 'blue-2x1-stored', 'red-1x2-stored'].map(name =>
+      readFileSync(new NodeURL(`./fixtures/independent-png/${name}.png`, import.meta.url)));
     const k = makeMockKernel();
-    let calls = 0;
-    (k.screenshot as any) = vi.fn(async () => { calls++; return Buffer.from('png'); });
+    for (const frame of frames) k.screenshot.mockResolvedValueOnce(frame);
     const mount = document.createElement('div');
     const shell = new UiShell({ kernel: k as any, mount });
-    shell.startFrameStream(100);
-    // 推进两个周期（含首帧 1 + 周期 2 = ≥3 次，至少 2 次）
-    await vi.advanceTimersByTimeAsync(250);
-    expect(calls).toBeGreaterThanOrEqual(2);
-    shell.stopFrameStream();
-    vi.useRealTimers();
+    document.body.append(mount);
+    vi.useFakeTimers();
+    try {
+      shell.render();
+      const stageImage = () => mount.querySelector('[data-stage] img')?.getAttribute('src');
+      shell.startFrameStream(100);
+      for (const [index, frame] of frames.entries()) {
+        await vi.advanceTimersByTimeAsync(index === 0 ? 0 : 100);
+        expect(stageImage()).toBe(`data:image/png;base64,${frame.toString('base64')}`);
+        expect(k.screenshot).toHaveBeenCalledTimes(index + 1);
+      }
+      shell.stopFrameStream();
+      await vi.advanceTimersByTimeAsync(300);
+      expect(k.screenshot).toHaveBeenCalledTimes(frames.length);
+    } finally {
+      shell.stopFrameStream();
+      vi.useRealTimers();
+      mount.remove();
+    }
   });
 });

@@ -1,0 +1,24 @@
+import type { Script } from '../types/step';
+import type { TargetInfo, VisualRect } from '../cdp/adapter';
+import type { RunProgress, RunResult } from '../types/run';
+
+export type SharedRun = {
+  id: string;
+  kind: 'script' | 'probe';
+  status: 'running' | 'passed' | 'failed' | 'unknown';
+  fromStepId?: string;
+  result?: RunResult;
+  error?: string;
+  steps: RunProgress;
+  failure?: { stepId: string; target?: string; pngBase64?: string; rect?: VisualRect; error?: string };
+};
+export type SessionSnapshot = {
+  sessionId: string;
+  revision: number;
+  connected: boolean;
+  connectedPort?: number;
+  targets: TargetInfo[];
+  mode: 'idle' | 'running' | 'recording' | 'picking';
+  script?: Script;
+  run?: SharedRun;
+};

@@ -3,6 +3,7 @@
 // 守的是用户 2026-08-28 拍板的决策 4：密钥只存在宿主进程侧，绝不写进脚本。
 // 脚本是要导出/分享/入库的产物，密钥一旦进去就是泄漏事故，且不可撤销。
 
+import './helpers/isolated-vision';
 import { describe, it, expect, afterEach } from 'vitest';
 import { setHostJudge, getHostJudge, resolveHostJudge } from '../src/vision/host';
 import { ASSERTION_KINDS, type Script } from '../src/types/step';

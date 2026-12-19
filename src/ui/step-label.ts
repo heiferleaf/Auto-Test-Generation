@@ -5,7 +5,10 @@
 // 属重复真相源（CODEBUDDY.md §4.1 清单 5）：改了一处另一处不跟随，
 // 同一步骤在列表与图上显示不一致。故收敛到此处，两个视图共用。
 
-import type { Locator, Step, StepType } from '../types/step';
+import type { Assertion, AssertionKind, Locator, Step, StepType } from '../types/step';
+import { DEFAULT_WAIT_UNTIL_TIMEOUT_MS, stepAssertion } from '../types/step';
+import { DEFAULT_SCREENSHOT_BASELINE } from '../script/baseline-name';
+export { stepAssertion } from '../types/step';
 
 /** step.type → 用户友好动词。键类型绑定 StepType，新增步骤类型时编译期提醒补文案。 */
 export const TYPE_LABEL: Record<StepType, string> = {
@@ -21,40 +24,93 @@ export const TYPE_LABEL: Record<StepType, string> = {
   repeat: '循环',
 };
 
-/** 把 locator 转成人类可读的简短描述：role + [name] + 截断 css。
- * 空 name 时不要只留下 `<textbox>`——那看起来像整段定位就是一个标签。
- */
+/** Selector previews keep both ends so the final control stays recognizable. */
 export function truncateCss(css: string, max = 40): string {
   if (css.length <= max) return css;
   const keep = Math.max(8, Math.floor((max - 1) / 2));
   return `${css.slice(0, keep)}…${css.slice(-keep)}`;
 }
 
-export function describeLocator(loc?: Locator): string {
+/** Shorten each free-text field separately so an input value cannot hide its target or deadline. */
+export function compactLabel(text: string): string {
+  if (text.length <= 32) return text;
+  // Keep a supplementary character whole when the prefix ends between its two UTF-16 code units.
+  return text.slice(0, 31).replace(/[\uD800-\uDBFF]$/, '') + '…';
+}
+
+type LabelText = (text: string) => string;
+
+export function describeLocator(loc?: Locator, format: LabelText = compactLabel): string {
   if (!loc) return '';
   const parts: string[] = [];
   const name = loc.name?.trim();
-  if (loc.role) parts.push(loc.role);
-  if (name) parts.push(`[${name}]`);
-  else if (loc.text?.trim()) parts.push(`文本"${loc.text.trim()}"`);
-  else if (loc.testId) parts.push(`[data-testid=${loc.testId}]`);
-  if (loc.css) parts.push(truncateCss(loc.css));
-  else if (!parts.length && loc.xpath) parts.push(loc.xpath);
+  const text = loc.text?.trim();
+  if (loc.role) parts.push(format(loc.role));
+  if (name) parts.push(`[${format(name)}]`);
+  else if (text) parts.push(`文本"${format(text)}"`);
+  else if (loc.testId) parts.push(`[data-testid=${format(loc.testId)}]`);
+  else if (loc.css) parts.push(truncateCss(loc.css));
+  else if (loc.xpath) parts.push(truncateCss(loc.xpath));
   return parts.join(' ');
+}
+
+/** 条件与步骤复用同一摘要，区分整页文本和元素内文本；期望值不做 trim。 */
+export function describeAssertion(assertion?: Assertion, format: LabelText = compactLabel): string {
+  if (!assertion) return '未设置条件';
+  const target = describeLocator(assertion.locator, format);
+  const value = assertion.value === undefined ? '（未填写）' : JSON.stringify(format(assertion.value));
+  const shotScope = assertion.locator ? `元素 ${target || '未选择元素'}` : '当前视口';
+  const baseline = assertion.value === undefined ? `默认基线 ${DEFAULT_SCREENSHOT_BASELINE}` : `基线 ${value}`;
+  const labels: Record<AssertionKind, string> = {
+    exists: `${target || '未选择元素'} 存在`,
+    visible: `${target || '未选择元素'} 可见`,
+    textContains: `${target ? `元素 ${target} 内文本` : '整页文本'} 包含 ${value}`,
+    titleIs: `窗口标题为 ${value}`,
+    urlMatches: `页面地址匹配 ${value}`,
+    expr: `表达式成立 ${value}`,
+    elementVisibleInViewport: `${target || '未选择元素'} 在视口内可见`,
+    visionPrompt: `视觉判定 ${value}`,
+    screenshotMatches: `${shotScope}截图匹配${baseline}`,
+  };
+  const summary = labels[assertion.kind] ?? `未知条件 ${String(assertion.kind)}`;
+  return assertion.waitMs ? `${summary} · 检测前等待 ${assertion.waitMs}ms` : summary;
+}
+
+/** 节点类型标签以外的正文，避免“等待条件 等待条件”的重复占位。 */
+function actionBody(step: Step, format: LabelText): string {
+  if (step.type === 'waitUntil') return `${describeAssertion(stepAssertion(step), format)} · 最长 ${step.params?.timeoutMs ?? DEFAULT_WAIT_UNTIL_TIMEOUT_MS}ms`;
+  if (step.type === 'assert') return describeAssertion(stepAssertion(step), format);
+  if (step.type === 'wait') {
+    if (step.params?.key === undefined) return `${step.params?.durationMs ?? 0}ms`;
+    return `整页文本出现 ${JSON.stringify(format(step.params.key))} · 最长 ${step.params.durationMs ?? DEFAULT_WAIT_UNTIL_TIMEOUT_MS}ms`;
+  }
+  const loc = describeLocator(step.locator, format);
+  if (step.type === 'fill' && step.params?.value !== undefined) return `${loc} = ${JSON.stringify(format(step.params.value))}`.trim();
+  if (step.type === 'select') {
+    const value = step.params?.value;
+    const option = value ?? step.params?.optionText;
+    if (option === undefined) return `${loc} · 未设置选项`.trim();
+    return `${loc} · ${value !== undefined ? '实际值' : '显示文字'} ${JSON.stringify(format(option))}`.trim();
+  }
+  return loc || format(step.control?.name?.trim() || step.id);
+}
+
+export function describeStepBody(step: Step, format: LabelText = compactLabel): string {
+  const body = actionBody(step, format);
+  return step.type !== 'assert' && step.expect
+    ? `${body} · 后置校验 ${describeAssertion(step.expect, format)}` : body;
 }
 
 /**
  * 简短描述（供 CFG 节点这类窄空间使用）：动词 + 定位目标。
  * 无定位信息时回退到 step.id，保证节点上永远有可读文字而非空白。
  */
-export function describeStepBrief(step: Step): string {
+export function describeStepBrief(step: Step, format: LabelText = compactLabel): string {
   const verb = TYPE_LABEL[step.type] ?? step.type;
-  const loc = describeLocator(step.locator);
-  if (step.type === 'fill' && step.params?.value !== undefined) {
-    return `${verb} ${loc} = ${step.params.value}`.trim();
-  }
-  if (step.type === 'wait' && step.params?.durationMs !== undefined) {
-    return `${verb} ${step.params.durationMs}ms`;
-  }
-  return `${verb} ${loc}`.trim() || step.id;
+  return `${verb} ${describeStepBody(step, format)}`;
+}
+
+/** Recorded and inserted group names are part of the exported Script. */
+export function atomicGroupName(step: Step): string {
+  return describeStepBrief(step, text => text);
 }

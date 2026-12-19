@@ -51,7 +51,7 @@ describe('assertRunnableScript — playback 入参校验（§4.1 清单 1）', (
 
   it('缺少 steps 数组的对象被拒绝', () => {
     expect(() => assertRunnableScript({})).toThrow(/steps/i);
-    expect(() => assertRunnableScript({ steps: 'not-an-array' })).toThrow(/steps/i);
+    expect(() => assertRunnableScript({ schema: 'electron-auto-test/step/v1', app: { name: 'a' }, steps: 'not-an-array' })).toThrow(/steps/i);
   });
 
   it('非对象（字符串/数字）被拒绝', () => {
@@ -62,25 +62,25 @@ describe('assertRunnableScript — playback 入参校验（§4.1 清单 1）', (
   // 终审追加：只校验 steps 是数组还不够 —— 元素为 null 时
   // runNode 读 null.control 会崩，再被 runCli 吞成 failedStepId:undefined（静默误提示）。
   it('steps 元素为 null / undefined 被拒绝（防 runNode 读 null.control 崩溃）', () => {
-    expect(() => assertRunnableScript({ steps: [null] })).toThrow(/step/i);
-    expect(() => assertRunnableScript({ steps: [undefined] })).toThrow(/step/i);
-    expect(() => assertRunnableScript({ steps: [{ id: 'a', type: 'click' }, null] })).toThrow(/step/i);
+    expect(() => assertRunnableScript({ schema: 'electron-auto-test/step/v1', app: { name: 'a' }, steps: [null] })).toThrow(/step/i);
+    expect(() => assertRunnableScript({ schema: 'electron-auto-test/step/v1', app: { name: 'a' }, steps: [undefined] })).toThrow(/step/i);
+    expect(() => assertRunnableScript({ schema: 'electron-auto-test/step/v1', app: { name: 'a' }, steps: [{ id: 'a', type: 'click', source: 'manual', locator: { name: 'Target' } }, null] })).toThrow(/step/i);
   });
 
   it('steps 元素为非对象（字符串/数字）被拒绝', () => {
-    expect(() => assertRunnableScript({ steps: ['click'] })).toThrow(/step/i);
-    expect(() => assertRunnableScript({ steps: [42] })).toThrow(/step/i);
+    expect(() => assertRunnableScript({ schema: 'electron-auto-test/step/v1', app: { name: 'a' }, steps: ['click'] })).toThrow(/step/i);
+    expect(() => assertRunnableScript({ schema: 'electron-auto-test/step/v1', app: { name: 'a' }, steps: [42] })).toThrow(/step/i);
   });
 
   it('错误信息指出出错的元素下标，便于排查', () => {
-    expect(() => assertRunnableScript({ steps: [{ id: 'a', type: 'click' }, null] })).toThrow(/1/);
+    expect(() => assertRunnableScript({ schema: 'electron-auto-test/step/v1', app: { name: 'a' }, steps: [{ id: 'a', type: 'click', source: 'manual', locator: { name: 'Target' } }, null] })).toThrow(/steps\[1\]/);
   });
 
   it('合法的多步脚本通过校验', () => {
     const s = {
       schema: 'electron-auto-test/step/v1',
       app: { name: 'a', version: '1' },
-      steps: [{ id: 'a', type: 'click' }, { id: 'b', type: 'wait' }],
+      steps: [{ id: 'a', type: 'click', source: 'manual', locator: { name: 'Target' } }, { id: 'b', type: 'wait', source: 'manual', params: { durationMs: 0 } }],
     };
     expect(assertRunnableScript(s)).toBe(s);
   });
@@ -100,21 +100,21 @@ describe('assertRunnableScript — 递归深度校验（CFG children）', () => 
 
   it('children 内含 null 元素被拒绝（防递归 runNode 读 null.control 崩溃）', () => {
     const bad = wrap([
-      { id: 'g', type: 'click', control: { kind: 'sequence' }, children: [null] },
+      { id: 'g', type: 'click', source: 'manual', locator: { name: 'Target' }, control: { kind: 'sequence' }, children: [null] },
     ]);
     expect(() => assertRunnableScript(bad)).toThrow(/children/i);
   });
 
   it('children 内含非对象元素被拒绝', () => {
     const bad = wrap([
-      { id: 'g', type: 'click', control: { kind: 'while', loopCount: 2 }, children: ['click'] },
+      { id: 'g', type: 'click', source: 'manual', locator: { name: 'Target' }, control: { kind: 'while', loopCount: 2 }, children: ['click'] },
     ]);
     expect(() => assertRunnableScript(bad)).toThrow(/children/i);
   });
 
   it('children 不是数组被拒绝', () => {
     const bad = wrap([
-      { id: 'g', type: 'click', control: { kind: 'sequence' }, children: 'nope' },
+      { id: 'g', type: 'click', source: 'manual', locator: { name: 'Target' }, control: { kind: 'sequence' }, children: 'nope' },
     ]);
     expect(() => assertRunnableScript(bad)).toThrow(/children/i);
   });
@@ -123,10 +123,10 @@ describe('assertRunnableScript — 递归深度校验（CFG children）', () => 
     const bad = wrap([
       {
         id: 'g1',
-        type: 'click',
+        type: 'click', source: 'manual', locator: { name: 'Target' },
         control: { kind: 'sequence' },
         children: [
-          { id: 'g2', type: 'click', control: { kind: 'while', loopCount: 1 }, children: [null] },
+          { id: 'g2', type: 'click', source: 'manual', locator: { name: 'Target' }, control: { kind: 'while', loopCount: 1 }, children: [null] },
         ],
       },
     ]);
@@ -135,26 +135,26 @@ describe('assertRunnableScript — 递归深度校验（CFG children）', () => 
 
   it('错误信息带完整路径（steps[i].children[j]），便于定位坏数据', () => {
     const bad = wrap([
-      { id: 'ok', type: 'click' },
-      { id: 'g', type: 'click', control: { kind: 'sequence' }, children: [{ id: 'c', type: 'click' }, null] },
+      { id: 'ok', type: 'click', source: 'manual', locator: { name: 'Target' } },
+      { id: 'g', type: 'click', source: 'manual', locator: { name: 'Target' }, control: { kind: 'sequence' }, children: [{ id: 'c', type: 'click', source: 'manual', locator: { name: 'Target' } }, null] },
     ]);
     // 路径需同时体现顶层下标 1 与 children 下标 1
     expect(() => assertRunnableScript(bad)).toThrow(/steps\[1\]\.children\[1\]/);
   });
 
   it('未知 control.kind 被拒绝（runNode 的 switch 会静默跳过，导致步骤"假通过"）', () => {
-    const bad = wrap([{ id: 'g', type: 'click', control: { kind: 'forever' }, children: [] }]);
+    const bad = wrap([{ id: 'g', type: 'click', source: 'manual', locator: { name: 'Target' }, control: { kind: 'forever' }, children: [] }]);
     expect(() => assertRunnableScript(bad)).toThrow(/control/i);
   });
 
   it('control 存在但不是对象 / kind 缺失被拒绝', () => {
-    expect(() => assertRunnableScript(wrap([{ id: 'g', type: 'click', control: 'sequence' }]))).toThrow(/control/i);
-    expect(() => assertRunnableScript(wrap([{ id: 'g', type: 'click', control: {} }]))).toThrow(/control/i);
+    expect(() => assertRunnableScript(wrap([{ id: 'g', type: 'click', source: 'manual', locator: { name: 'Target' }, control: 'sequence' }]))).toThrow(/control/i);
+    expect(() => assertRunnableScript(wrap([{ id: 'g', type: 'click', source: 'manual', locator: { name: 'Target' }, control: {} }]))).toThrow(/control/i);
   });
 
   it('step.id 非字符串被拒绝（进度事件以 stepId 为键，非字符串会让 UI 找不到步骤）', () => {
-    expect(() => assertRunnableScript(wrap([{ id: 1, type: 'click' }]))).toThrow(/id/i);
-    expect(() => assertRunnableScript(wrap([{ type: 'click' }]))).toThrow(/id/i);
+    expect(() => assertRunnableScript(wrap([{ id: 1, type: 'click', source: 'manual', locator: { name: 'Target' } }]))).toThrow(/id/i);
+    expect(() => assertRunnableScript(wrap([{ type: 'click', source: 'manual', locator: { name: 'Target' } }]))).toThrow(/id/i);
   });
 
   it('未知 step.type 被拒绝（invokeAction 无分支可走，会崩在动作分发层）', () => {
@@ -163,28 +163,28 @@ describe('assertRunnableScript — 递归深度校验（CFG children）', () => 
 
   it('合法 CFG 脚本（sequence + while + 嵌套 children）通过校验', () => {
     const s = wrap([
-      { id: 'a', type: 'click' },
+      { id: 'a', type: 'click', source: 'manual', locator: { name: 'Target' } },
       {
         id: 'g',
-        type: 'click',
+        type: 'click', source: 'manual', locator: { name: 'Target' },
         control: { kind: 'sequence' },
         children: [
-          { id: 'b', type: 'fill' },
+          { id: 'b', type: 'fill', source: 'manual', locator: { name: 'Input' }, params: { value: 'text' } },
           {
             id: 'w',
-            type: 'click',
+            type: 'click', source: 'manual', locator: { name: 'Target' },
             control: { kind: 'while', loopCount: 3 },
-            children: [{ id: 'c', type: 'click' }],
+            children: [{ id: 'c', type: 'click', source: 'manual', locator: { name: 'Target' } }],
           },
         ],
       },
-      { id: 'i', type: 'assert', control: { kind: 'if' }, children: [{ id: 'then', type: 'click' }] },
+      { id: 'i', type: 'assert', source: 'manual', control: { kind: 'if', condition: { kind: 'expr', value: 'true' } }, children: [{ id: 'then', type: 'click', source: 'manual', locator: { name: 'Target' } }] },
     ]);
     expect(assertRunnableScript(s)).toBe(s);
   });
 
   it('叶子步骤省略 children / control 仍合法（向后兼容 v1 扁平脚本）', () => {
-    const s = wrap([{ id: 'a', type: 'click', source: 'manual' }]);
+    const s = wrap([{ id: 'a', type: 'click', source: 'manual', locator: { name: 'Target' } }]);
     expect(assertRunnableScript(s)).toBe(s);
   });
 });

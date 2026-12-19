@@ -84,8 +84,12 @@ describe('B4 CFG 规模可读性（§2.6.1）', () => {
       ({ left: 0, top: 0, right: 400, bottom: 300, width: 400, height: 300, x: 0, y: 0, toJSON() {} }) as DOMRect;
     view.setStatus('b', 'running');
     const tree = m.querySelector('.ui-shell-cfg-tree') as HTMLElement;
+    expect(tree.style.transform).toMatch(/translate\(80px,\s*-70px\)/);
     expect(tree.getAttribute('data-cfg-follow')).toBe('center');
     expect(tree.style.transition).toMatch(/260ms/);
+    const centered = tree.style.transform;
+    view.setStatus('b', 'pass');
+    expect(tree.style.transform).toBe(centered);
   });
 
   it('setStatus 非 running 不触发 scrollIntoView（避免 pass/pail 抢焦点）', () => {
@@ -98,7 +102,7 @@ describe('B4 CFG 规模可读性（§2.6.1）', () => {
     expect(el.scrollIntoView).not.toHaveBeenCalled();
   });
 
-  it('findByStepId 降阶：深层嵌套叶子的 label 正确（O(1) map 命中，非全树遍历）', () => {
+  it('深层嵌套叶子显示对应步骤的 label', () => {
     // 深度 5 的嵌套顺序组，最内层叶子 deep
     const deep: Step = leaf('deep');
     let inner: Step = seqGroup('g4', [deep]);

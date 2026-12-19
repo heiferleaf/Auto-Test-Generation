@@ -7,6 +7,7 @@
 //
 // 纪律：不打真实模型 API，全部注入 mock judge / mock fetch。
 
+import './helpers/isolated-vision';
 import { describe, it, expect, afterEach } from 'vitest';
 import type { CdpAdapter, VisualCapable } from '../src/cdp/adapter';
 import type { Assertion } from '../src/types/step';
@@ -15,11 +16,8 @@ import { resolveHostJudge, setHostJudge } from '../src/vision/host';
 import { createOpenAICompatibleJudge } from '../src/vision/openai-compatible';
 import type { VisionJudge, VisionJudgeRequest, VisionJudgeResult } from '../src/vision/judge';
 
-const ENV_KEYS = ['VISION_API_KEY', 'VISION_API_BASE', 'VISION_MODEL', 'VISION_NO_API_KEY'] as const;
-
 afterEach(() => {
   setHostJudge(undefined);
-  for (const k of ENV_KEYS) delete process.env[k];
 });
 
 /** 带 screenshot 的 adapter；over 可覆盖 screenshot 造出"截图失败/空图"场景。 */

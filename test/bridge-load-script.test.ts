@@ -167,6 +167,7 @@ describe('桥 RPC loadScript（MCP script.open 前置，无 MCP 进程）', () =
     });
     const ev = ui!.events.find((e) => e.event === 'load-script')!;
     const data = ev.data as Script;
+    expect(data).toEqual(sample);
     expect(data.steps[0]?.id).toBe('agent-if');
     expect(data.steps[0]?.control?.condition?.locator?.name).toBe('settings.json');
   });
@@ -175,9 +176,10 @@ describe('桥 RPC loadScript（MCP script.open 前置，无 MCP 进程）', () =
     harness = await openHarness();
     ui = await TestClient.connect(harness.url);
     const loaded = harness.loadScript(sample);
+    expect(loaded).toEqual(sample);
     expect(loaded.steps[0]?.id).toBe('agent-if');
     await vi.waitFor(() => {
-      expect(ui!.events.some((e) => e.event === 'load-script')).toBe(true);
+      expect(ui!.events.filter(event => event.event === 'load-script').map(event => event.data)).toEqual([sample]);
     });
   });
 

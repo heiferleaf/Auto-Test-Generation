@@ -4,13 +4,13 @@
 // 导入/导出校验复用 src/script/io.ts（单一真相源，避免重复 schema 检查逻辑）。
 
 import type { Script, Step } from '../types/step';
+import { isLeafStep } from '../types/step';
 import { importScript, exportScript } from '../script/io';
 
 /** 原子顺序组：一步一组、没有可提升的 children。这种节点不能拆包。 */
 export function isAtomicGroup(step: Step): boolean {
   if (!step) return false;
-  if (!step.control) return !(step.children?.length);
-  return step.control.kind === 'sequence' && !(step.children?.length);
+  return isLeafStep(step);
 }
 
 /**
@@ -23,7 +23,7 @@ function groupBody(group: Step): Step[] {
     const trueBranch = (group.children ?? [])[0];
     return trueBranch?.children ?? [];
   }
-  if (!(group.children?.length)) {
+  if (group.children === undefined) {
     // 原子顺序组：无 children，自身动作就是体。转 if/while 时必须把动作抽成子步，
     // 否则 True/循环体为空，用户看见「设为选择组」实际丢了那一步。
     return [{
@@ -47,9 +47,36 @@ export class ScriptEditor {
     return { ...script, steps };
   }
 
+  /** 按选中节点插入同层下一步；if 分支包装只允许向其体内追加，不制造第三枝。 */
+  static insertAfter(script: Script, anchorId: string, step: Step): Script {
+    return ScriptEditor.insertRelative(script, anchorId, step, 'after');
+  }
+
+  private static insertRelative(script: Script, anchorId: string, step: Step, placement: 'before' | 'after'): Script {
+    const anchor = findInTree(script.steps, anchorId);
+    if (!anchor) return ScriptEditor.insert(script, step);
+    const branch = isIfBranchWrapper(anchor.parent, anchor.step);
+    if (branch && !(anchor.step.control?.kind === 'sequence' && anchor.step.children !== undefined)) {
+      const usedIds = new Set(ScriptEditor.flatten(script).map(s => s.id));
+      let suffix = 1;
+      while (usedIds.has(`${anchorId}-branch-${suffix}`)) suffix++;
+      const wrapper: Step = {
+        id: `${anchorId}-branch-${suffix}`, type: 'repeat', source: 'manual',
+        control: { kind: 'sequence', name: anchor.parent?.children?.[0]?.id === anchorId ? 'True' : 'False' },
+        children: placement === 'before' ? [step, anchor.step] : [anchor.step, step],
+      };
+      // 原分支本身可能是动作或循环，包一层顺序体才能让新增步骤只在该分支末尾执行一次。
+      const replace = (steps: Step[]): Step[] => steps.map(s => s.id === anchorId ? wrapper : s.children ? { ...s, children: replace(s.children) } : s);
+      return { ...script, steps: replace(script.steps) };
+    }
+    if (branch && placement === 'before') return ScriptEditor.updateNested(script, anchorId, { children: [step, ...(anchor.step.children ?? [])] });
+    const mode = branch ? 'into' : placement;
+    return { ...script, steps: insertIntoList(script.steps, anchorId, step, mode) };
+  }
+
   /** 不可变删除：按 step.id 删除，返回新 Script。 */
   static remove(script: Script, stepId: string): Script {
-    return { ...script, steps: script.steps.filter((s) => s.id !== stepId) };
+    return { ...script, steps: removeFromTree(script.steps, stepId) };
   }
 
   /** 不可变更新：按 step.id 合并补丁，返回新 Script（仅顶层）。 */
@@ -252,21 +279,28 @@ export class ScriptEditor {
    * 把 dragId 挪到 dropId 前面（同层兄弟），或丢进可嵌套的 sequence/while 组内。
    * 拒绝拆掉 if 的 True/False 包装节点（否则图与执行会错位）。
    */
-  static relocate(script: Script, dragId: string, dropId: string): Script {
+  static relocate(script: Script, dragId: string, dropId: string, placement?: 'before' | 'after' | 'into'): Script {
     if (!dragId || !dropId || dragId === dropId) return script;
     const dragLoc = findInTree(script.steps, dragId);
     const dropLoc = findInTree(script.steps, dropId);
     if (!dragLoc || !dropLoc) return script;
+    // Removing the ancestor first would also erase the destination and lose the whole subtree.
+    if (findInTree(dragLoc.step.children ?? [], dropId)) return script;
     if (isIfBranchWrapper(dragLoc.parent, dragLoc.step)) return script;
     if (isIfBranchWrapper(dropLoc.parent, dropLoc.step)) {
       const without = removeFromTree(script.steps, dragId);
-      return { ...script, steps: insertIntoList(without, dropId, dragLoc.step, 'into') };
+      const body = dropLoc.step;
+      if (placement === 'into' && body.children !== undefined && (body.control?.kind === 'sequence' || body.control?.kind === 'while')) {
+        return { ...script, steps: insertIntoList(without, dropId, dragLoc.step, 'into') };
+      }
+      return ScriptEditor.insertRelative({ ...script, steps: without }, dropId, dragLoc.step, placement === 'before' ? 'before' : 'after');
     }
     const nestable = !!(dropLoc.step.control
       && (dropLoc.step.control.kind === 'sequence' || dropLoc.step.control.kind === 'while')
       && dropLoc.step.children?.length);
     const without = removeFromTree(script.steps, dragId);
-    const mode = nestable ? 'into' : 'before';
+    const mode = placement ?? (nestable ? 'into' : 'before');
+    if (mode === 'into' && !(dropLoc.step.children !== undefined && (dropLoc.step.control?.kind === 'sequence' || dropLoc.step.control?.kind === 'while'))) return script;
     return { ...script, steps: insertIntoList(without, dropId, dragLoc.step, mode) };
   }
 
@@ -339,7 +373,7 @@ function removeFromTree(steps: Step[], id: string): Step[] {
   return out;
 }
 
-function insertIntoList(steps: Step[], dropId: string, moved: Step, mode: 'before' | 'into'): Step[] {
+function insertIntoList(steps: Step[], dropId: string, moved: Step, mode: 'before' | 'after' | 'into'): Step[] {
   const out: Step[] = [];
   for (const s of steps) {
     if (s == null) continue;
@@ -347,6 +381,8 @@ function insertIntoList(steps: Step[], dropId: string, moved: Step, mode: 'befor
       if (mode === 'before') {
         out.push(moved);
         out.push(s);
+      } else if (mode === 'after') {
+        out.push(s, moved);
       } else {
         const kids = [...(s.children ?? []), moved];
         out.push({ ...s, children: kids });

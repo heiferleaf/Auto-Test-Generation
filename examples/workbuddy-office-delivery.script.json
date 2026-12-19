@@ -1,0 +1,462 @@
+{
+  "schema": "electron-auto-test/step/v2",
+  "app": {
+    "name": "WorkBuddy",
+    "version": "5.11.3"
+  },
+  "steps": [
+    {
+      "id": "generate-report",
+      "type": "wait",
+      "source": "agent",
+      "control": {
+        "kind": "sequence",
+        "name": "提交一份合成月报任务"
+      },
+      "meta": {
+        "note": "完整运行会创建一次当前代号的真实任务。"
+      },
+      "children": [
+        {
+          "id": "new-task",
+          "type": "waitUntil",
+          "source": "agent",
+          "target": "{{HOST_TARGET_ID}}",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "role": "button",
+                "name": "选择分组",
+                "textExact": true
+              }
+            },
+            "timeoutMs": 15000
+          }
+        },
+        {
+          "id": "selected-model",
+          "type": "waitUntil",
+          "source": "agent",
+          "target": "{{HOST_TARGET_ID}}",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "role": "button",
+                "name": "Select model: Hy4 flash",
+                "textExact": true
+              }
+            },
+            "timeoutMs": 15000
+          }
+        },
+        {
+          "id": "empty-draft",
+          "type": "assert",
+          "source": "agent",
+          "target": "{{HOST_TARGET_ID}}",
+          "expect": {
+            "kind": "expr",
+            "value": "[...document.querySelectorAll('button')].some(b=>b.getAttribute('aria-label')==='发送' && b.disabled && b.getBoundingClientRect().width>0)"
+          }
+        },
+        {
+          "id": "write-material",
+          "type": "fill",
+          "source": "agent",
+          "target": "{{HOST_TARGET_ID}}",
+          "locator": {
+            "css": "[contenteditable=\"true\"][role=\"textbox\"]"
+          },
+          "params": {
+            "value": "请生成两份真实可打开的本地 Office 文件并列为本任务产物。请将 Word 文件“{{CASE_ID}}-样本室月报.docx”和 PPT 文件“{{CASE_ID}}-样本室月报.pptx”直接保存到这个专用测试目录：{{OUTPUT_DIR}}。月报只使用以下合成数据：收样 12 件，已完成 9 件，待复核 3 件。Word 正文与 PPT 每页均写明代号 {{CASE_ID}}。PPT 共三页，标题依次为“概况”“结果”“下一步”。两份文件均使用纯文字简版，无需配图、动画和逐页调整。请在会话的产物区给出两个文件。不要上传云端，不发送文件或公开分享链接。"
+          }
+        },
+        {
+          "id": "check-draft",
+          "type": "waitUntil",
+          "source": "agent",
+          "target": "{{HOST_TARGET_ID}}",
+          "params": {
+            "assertion": {
+              "kind": "textContains",
+              "locator": {
+                "css": "[contenteditable=\"true\"][role=\"textbox\"]"
+              },
+              "value": "收样 12 件，已完成 9 件，待复核 3 件"
+            },
+            "timeoutMs": 15000
+          }
+        },
+        {
+          "id": "dispatch-once",
+          "type": "click",
+          "source": "agent",
+          "target": "{{HOST_TARGET_ID}}",
+          "locator": {
+            "role": "button",
+            "name": "发送",
+            "textExact": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "wait-for-office",
+      "type": "wait",
+      "source": "agent",
+      "control": {
+        "kind": "sequence",
+        "name": "等候本次任务交付具名文件"
+      },
+      "meta": {
+        "note": "发送后若等待超时，先回到本次任务，再从 wait-delivery-files 继续。"
+      },
+      "children": [
+        {
+          "id": "wait-delivery-files",
+          "type": "waitUntil",
+          "source": "agent",
+          "target": "{{HOST_TARGET_ID}}",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "role": "button",
+                "name": "{{CASE_ID}}-样本室月报.docx",
+                "textExact": true
+              }
+            },
+            "timeoutMs": 720000
+          }
+        },
+        {
+          "id": "ppt-delivered",
+          "type": "waitUntil",
+          "source": "agent",
+          "target": "{{HOST_TARGET_ID}}",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "role": "button",
+                "name": "{{CASE_ID}}-样本室月报.pptx",
+                "textExact": true
+              }
+            },
+            "timeoutMs": 60000
+          }
+        }
+      ]
+    },
+    {
+      "id": "review-word",
+      "type": "wait",
+      "source": "agent",
+      "control": {
+        "kind": "sequence",
+        "name": "打开月报 Word 并核对文件分享选项"
+      },
+      "meta": {
+        "note": "停在分享菜单内核对渠道，再关闭菜单。"
+      },
+      "children": [
+        {
+          "id": "open-list-word",
+          "type": "click",
+          "source": "agent",
+          "target": "{{HOST_TARGET_ID}}",
+          "locator": {
+            "role": "button",
+            "name": "查看所有产物"
+          }
+        },
+        {
+          "id": "wait-row-word",
+          "type": "waitUntil",
+          "source": "agent",
+          "target": "{{HOST_TARGET_ID}}",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "xpath": "//div[@role='button' and normalize-space(.)='{{CASE_ID}}-样本室月报.docx']"
+              }
+            },
+            "timeoutMs": 15000
+          }
+        },
+        {
+          "id": "open-word",
+          "type": "click",
+          "source": "agent",
+          "target": "{{HOST_TARGET_ID}}",
+          "locator": {
+            "xpath": "//div[@role='button' and normalize-space(.)='{{CASE_ID}}-样本室月报.docx']"
+          }
+        },
+        {
+          "id": "preview-word",
+          "type": "waitUntil",
+          "source": "agent",
+          "target": "{{HOST_TARGET_ID}}",
+          "params": {
+            "assertion": {
+              "kind": "expr",
+              "value": "Array.from(document.querySelectorAll('[role=\"tab\"][aria-selected=\"true\"]')).some(tab => (tab.title || tab.innerText || '').includes('{{CASE_ID}}-样本室月报.docx'))"
+            },
+            "timeoutMs": 15000
+          }
+        },
+        {
+          "id": "open-share-word",
+          "type": "click",
+          "source": "agent",
+          "target": "{{HOST_TARGET_ID}}",
+          "locator": {
+            "xpath": "//button[@aria-haspopup=\"menu\" and @aria-label=\"分享 {{CASE_ID}}-样本室月报.docx\" and ../..//*[@aria-label=\"保存 {{CASE_ID}}-样本室月报.docx\"]]"
+          }
+        },
+        {
+          "id": "share-open-word",
+          "type": "waitUntil",
+          "source": "agent",
+          "target": "{{HOST_TARGET_ID}}",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "xpath": "//button[@aria-haspopup=\"menu\" and @aria-label=\"分享 {{CASE_ID}}-样本室月报.docx\" and ../..//*[@aria-label=\"保存 {{CASE_ID}}-样本室月报.docx\"]][@aria-expanded=\"true\"]"
+              }
+            },
+            "timeoutMs": 15000
+          }
+        },
+        {
+          "id": "channel-word-0",
+          "type": "waitUntil",
+          "source": "agent",
+          "target": "{{HOST_TARGET_ID}}",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "xpath": "//*[@id = //button[@aria-label='分享 {{CASE_ID}}-样本室月报.docx' and @aria-expanded='true' and ../..//*[@aria-label='保存 {{CASE_ID}}-样本室月报.docx']]/@aria-controls or @aria-labelledby = //button[@aria-label='分享 {{CASE_ID}}-样本室月报.docx' and @aria-expanded='true' and ../..//*[@aria-label='保存 {{CASE_ID}}-样本室月报.docx']]/@id]//*[@role='menuitem'][starts-with(normalize-space(.),'发送链接')]"
+              }
+            },
+            "timeoutMs": 15000
+          }
+        },
+        {
+          "id": "channel-word-1",
+          "type": "waitUntil",
+          "source": "agent",
+          "target": "{{HOST_TARGET_ID}}",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "xpath": "//*[@id = //button[@aria-label='分享 {{CASE_ID}}-样本室月报.docx' and @aria-expanded='true' and ../..//*[@aria-label='保存 {{CASE_ID}}-样本室月报.docx']]/@aria-controls or @aria-labelledby = //button[@aria-label='分享 {{CASE_ID}}-样本室月报.docx' and @aria-expanded='true' and ../..//*[@aria-label='保存 {{CASE_ID}}-样本室月报.docx']]/@id]//*[@role='menuitem'][starts-with(normalize-space(.),'发送文件到微信')]"
+              }
+            },
+            "timeoutMs": 15000
+          }
+        },
+        {
+          "id": "channel-word-2",
+          "type": "waitUntil",
+          "source": "agent",
+          "target": "{{HOST_TARGET_ID}}",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "xpath": "//*[@id = //button[@aria-label='分享 {{CASE_ID}}-样本室月报.docx' and @aria-expanded='true' and ../..//*[@aria-label='保存 {{CASE_ID}}-样本室月报.docx']]/@aria-controls or @aria-labelledby = //button[@aria-label='分享 {{CASE_ID}}-样本室月报.docx' and @aria-expanded='true' and ../..//*[@aria-label='保存 {{CASE_ID}}-样本室月报.docx']]/@id]//*[@role='menuitem'][starts-with(normalize-space(.),'发送文件到企业微信')]"
+              }
+            },
+            "timeoutMs": 15000
+          }
+        },
+        {
+          "id": "close-share-word",
+          "type": "click",
+          "source": "agent",
+          "target": "{{HOST_TARGET_ID}}",
+          "locator": {
+            "xpath": "//button[@aria-haspopup=\"menu\" and @aria-label=\"分享 {{CASE_ID}}-样本室月报.docx\" and ../..//*[@aria-label=\"保存 {{CASE_ID}}-样本室月报.docx\"]]"
+          }
+        },
+        {
+          "id": "share-closed-word",
+          "type": "waitUntil",
+          "source": "agent",
+          "target": "{{HOST_TARGET_ID}}",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "xpath": "//button[@aria-haspopup=\"menu\" and @aria-label=\"分享 {{CASE_ID}}-样本室月报.docx\" and ../..//*[@aria-label=\"保存 {{CASE_ID}}-样本室月报.docx\"]][@aria-expanded=\"false\"]"
+              }
+            },
+            "timeoutMs": 15000
+          }
+        }
+      ]
+    },
+    {
+      "id": "review-slides",
+      "type": "wait",
+      "source": "agent",
+      "control": {
+        "kind": "sequence",
+        "name": "打开三页 PPT 并核对文件分享选项"
+      },
+      "meta": {
+        "note": "核对本文件的可用渠道。"
+      },
+      "children": [
+        {
+          "id": "open-list-ppt",
+          "type": "click",
+          "source": "agent",
+          "target": "{{HOST_TARGET_ID}}",
+          "locator": {
+            "role": "button",
+            "name": "查看所有产物"
+          }
+        },
+        {
+          "id": "wait-row-ppt",
+          "type": "waitUntil",
+          "source": "agent",
+          "target": "{{HOST_TARGET_ID}}",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "xpath": "//div[@role='button' and normalize-space(.)='{{CASE_ID}}-样本室月报.pptx']"
+              }
+            },
+            "timeoutMs": 15000
+          }
+        },
+        {
+          "id": "open-ppt",
+          "type": "click",
+          "source": "agent",
+          "target": "{{HOST_TARGET_ID}}",
+          "locator": {
+            "xpath": "//div[@role='button' and normalize-space(.)='{{CASE_ID}}-样本室月报.pptx']"
+          }
+        },
+        {
+          "id": "preview-ppt",
+          "type": "waitUntil",
+          "source": "agent",
+          "target": "{{HOST_TARGET_ID}}",
+          "params": {
+            "assertion": {
+              "kind": "expr",
+              "value": "Array.from(document.querySelectorAll('[role=\"tab\"][aria-selected=\"true\"]')).some(tab => (tab.title || tab.innerText || '').includes('{{CASE_ID}}-样本室月报.pptx'))"
+            },
+            "timeoutMs": 15000
+          }
+        },
+        {
+          "id": "open-share-ppt",
+          "type": "click",
+          "source": "agent",
+          "target": "{{HOST_TARGET_ID}}",
+          "locator": {
+            "xpath": "//button[@aria-haspopup=\"menu\" and @aria-label=\"分享 {{CASE_ID}}-样本室月报.pptx\" and ../..//*[@aria-label=\"保存 {{CASE_ID}}-样本室月报.pptx\"]]"
+          }
+        },
+        {
+          "id": "share-open-ppt",
+          "type": "waitUntil",
+          "source": "agent",
+          "target": "{{HOST_TARGET_ID}}",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "xpath": "//button[@aria-haspopup=\"menu\" and @aria-label=\"分享 {{CASE_ID}}-样本室月报.pptx\" and ../..//*[@aria-label=\"保存 {{CASE_ID}}-样本室月报.pptx\"]][@aria-expanded=\"true\"]"
+              }
+            },
+            "timeoutMs": 15000
+          }
+        },
+        {
+          "id": "channel-ppt-0",
+          "type": "waitUntil",
+          "source": "agent",
+          "target": "{{HOST_TARGET_ID}}",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "xpath": "//*[@id = //button[@aria-label='分享 {{CASE_ID}}-样本室月报.pptx' and @aria-expanded='true' and ../..//*[@aria-label='保存 {{CASE_ID}}-样本室月报.pptx']]/@aria-controls or @aria-labelledby = //button[@aria-label='分享 {{CASE_ID}}-样本室月报.pptx' and @aria-expanded='true' and ../..//*[@aria-label='保存 {{CASE_ID}}-样本室月报.pptx']]/@id]//*[@role='menuitem'][starts-with(normalize-space(.),'发送链接')]"
+              }
+            },
+            "timeoutMs": 15000
+          }
+        },
+        {
+          "id": "channel-ppt-1",
+          "type": "waitUntil",
+          "source": "agent",
+          "target": "{{HOST_TARGET_ID}}",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "xpath": "//*[@id = //button[@aria-label='分享 {{CASE_ID}}-样本室月报.pptx' and @aria-expanded='true' and ../..//*[@aria-label='保存 {{CASE_ID}}-样本室月报.pptx']]/@aria-controls or @aria-labelledby = //button[@aria-label='分享 {{CASE_ID}}-样本室月报.pptx' and @aria-expanded='true' and ../..//*[@aria-label='保存 {{CASE_ID}}-样本室月报.pptx']]/@id]//*[@role='menuitem'][starts-with(normalize-space(.),'发送文件到微信')]"
+              }
+            },
+            "timeoutMs": 15000
+          }
+        },
+        {
+          "id": "channel-ppt-2",
+          "type": "waitUntil",
+          "source": "agent",
+          "target": "{{HOST_TARGET_ID}}",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "xpath": "//*[@id = //button[@aria-label='分享 {{CASE_ID}}-样本室月报.pptx' and @aria-expanded='true' and ../..//*[@aria-label='保存 {{CASE_ID}}-样本室月报.pptx']]/@aria-controls or @aria-labelledby = //button[@aria-label='分享 {{CASE_ID}}-样本室月报.pptx' and @aria-expanded='true' and ../..//*[@aria-label='保存 {{CASE_ID}}-样本室月报.pptx']]/@id]//*[@role='menuitem'][starts-with(normalize-space(.),'发送文件到企业微信')]"
+              }
+            },
+            "timeoutMs": 15000
+          }
+        },
+        {
+          "id": "close-share-ppt",
+          "type": "click",
+          "source": "agent",
+          "target": "{{HOST_TARGET_ID}}",
+          "locator": {
+            "xpath": "//button[@aria-haspopup=\"menu\" and @aria-label=\"分享 {{CASE_ID}}-样本室月报.pptx\" and ../..//*[@aria-label=\"保存 {{CASE_ID}}-样本室月报.pptx\"]]"
+          }
+        },
+        {
+          "id": "share-closed-ppt",
+          "type": "waitUntil",
+          "source": "agent",
+          "target": "{{HOST_TARGET_ID}}",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "xpath": "//button[@aria-haspopup=\"menu\" and @aria-label=\"分享 {{CASE_ID}}-样本室月报.pptx\" and ../..//*[@aria-label=\"保存 {{CASE_ID}}-样本室月报.pptx\"]][@aria-expanded=\"false\"]"
+              }
+            },
+            "timeoutMs": 15000
+          }
+        }
+      ]
+    }
+  ]
+}

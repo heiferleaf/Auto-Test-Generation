@@ -56,10 +56,10 @@ describe('执行器 fromStepId（§2.7 从此处运行）', () => {
     expect(a.calls).toEqual(['fill:2', 'fill:3']); // 组内 a 被跳过
   });
 
-  it('fromStepId 不存在：无步骤执行（不报错）', async () => {
+  it('fromStepId 不存在：明确失败且不执行动作', async () => {
     const a = makeMockAdapter();
     const s: Script = { schema: 'electron-auto-test/step/v2', app: { name: 'T' }, steps: [leaf('a', '1')] };
-    await runScript(a, s, undefined, 'nope');
+    await expect(runScript(a, s, undefined, 'nope')).rejects.toThrow(/nope/);
     expect(a.calls).toEqual([]);
   });
 
@@ -100,18 +100,17 @@ function bootUI(s: Script) {
   return { shell, mount, kernel };
 }
 
-function click(el: Element | null) {
-  if (!el) throw new Error('click target not found');
-  el.dispatchEvent(new MouseEvent('click', { bubbles: true }));
-}
-
 describe('UI 不再提供「从此处运行」', () => {
   beforeEach(() => { document.body.innerHTML = ''; });
 
   it('详情区没有从此处运行按钮', () => {
     const s: Script = { schema: 'electron-auto-test/step/v2', app: { name: 'T' }, steps: [leaf('a', '1'), leaf('b', '2')] };
     const { mount } = bootUI(s);
-    click(mount.querySelector('[data-cfg-node="b"]'));
-    expect(mount.querySelector('[data-action="run-from"]')).toBeNull();
+    mount.querySelector<HTMLElement>('[data-cfg-node="b"]')!.click();
+    mount.querySelector<HTMLButtonElement>('[data-action="edit"]')!.click();
+    const detail = mount.querySelector<HTMLElement>('[data-edit-area]')!;
+    expect(detail.querySelector<HTMLInputElement>('[data-edit-field="params.value"]')?.value).toBe('2');
+    expect(detail.querySelector('[data-action="run-from"]')).toBeNull();
+    expect(detail.textContent).not.toContain('从此处运行');
   });
 });

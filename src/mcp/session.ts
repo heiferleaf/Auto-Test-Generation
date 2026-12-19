@@ -1,105 +1,102 @@
-// 生产会话：持有 PlaywrightCdpAdapter、工作台子进程、上次 launch 端口。
-// 测试不走这里，而是直接注入 McpDeps。
+// Production MCP owns launch handles; all application control goes through the shared workbench.
 
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
-import { PlaywrightCdpAdapter } from '../cdp/adapter';
 import type { InteractionEvent } from '../recorder/recorder';
 import type { Script } from '../types/step';
-import { runLaunchTarget } from './launch-target';
-import { startWorkbench, stopWorkbench, findExistingWorkbench, type WorkbenchHandle } from './workbench';
-import { rpcLoadScript } from './bridge-rpc';
+import { launchOwnedTarget, runLaunchTarget, type OwnedTarget } from './launch-target';
+import { startWorkbench, stopWorkbench, type WorkbenchHandle } from './workbench';
+import WebSocket from 'ws';
+import { RpcClient, type RpcSocket } from '../transport/rpc-client';
+import { WorkbenchAdapter } from './workbench-adapter';
+import { httpToKernelWs } from './bridge-rpc';
+import { parseLoadScriptArg } from '../ui/bridge-server';
 import type { McpDeps } from './dispatch';
-
-const execFileAsync = promisify(execFile);
 
 const here = dirname(fileURLToPath(import.meta.url));
 export const PROJECT_ROOT = join(here, '..', '..');
 
-/** 从 netstat 文本取出正在 LISTEN 该 TCP 端口的 PID。 */
-export function pidsListeningOnPort(netstatOut: string, port: number): number[] {
-  const pids: number[] = [];
-  const needle = `:${port}`;
-  for (const line of (netstatOut ?? '').split(/\r?\n/)) {
-    if (!/LISTEN/i.test(line)) continue;
-    // 要求 `:port` 后是空白，避免 9222 误伤 19222。
-    const idx = line.indexOf(needle);
-    if (idx < 0) continue;
-    const after = line[idx + needle.length];
-    if (after && after !== ' ' && after !== '\t') continue;
-    const pid = Number(line.trim().split(/\s+/).pop());
-    if (Number.isFinite(pid) && pid > 0) pids.push(pid);
-  }
-  return [...new Set(pids)];
-}
+// Preserve the existing read-only helper export for callers.
+export { pidsListeningOnPort } from './target-process';
 
-async function killPort(port: number): Promise<number[]> {
-  const { stdout } = await execFileAsync('netstat', ['-ano'], { windowsHide: true }).catch(() => ({ stdout: '' }));
-  const pids = pidsListeningOnPort(String(stdout), port).filter((p) => p !== process.pid);
-  for (const pid of pids) {
-    await execFileAsync('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true }).catch(() => undefined);
-  }
-  return pids;
-}
-
-export function createLiveSession(root = PROJECT_ROOT): McpDeps & { dispose: () => Promise<void> } {
-  const inner = new PlaywrightCdpAdapter();
+export function createLiveSession(root = PROJECT_ROOT, options: { workbenchUrl?: string } = {}): McpDeps & { dispose: () => Promise<void> } {
   let lastPort: number | undefined;
+  const ownedTargets = new Map<number, OwnedTarget>();
   let workbench: WorkbenchHandle | undefined;
   const recorded: InteractionEvent[] = [];
 
-  const origConnect = inner.connect.bind(inner);
-  // 实例上覆盖：Agent 可先 launch-target 再 app.connect 不带 port。
-  (inner as unknown as { connect: typeof origConnect }).connect = async (opts) => {
-    const o = opts ?? {};
-    return origConnect({ ...o, port: o.port ?? lastPort });
+  let rpc: RpcClient | undefined;
+  let starting: Promise<WorkbenchHandle> | undefined;
+  const ensureWorkbench = async (): Promise<WorkbenchHandle> => {
+    if (workbench) return workbench;
+    if (options.workbenchUrl) return workbench = { url: options.workbenchUrl, reused: true };
+    starting ??= startWorkbench({ root, cdpPort: lastPort });
+    try { return workbench = await starting; } finally { starting = undefined; }
   };
+  const getRpc = async () => {
+    const handle = await ensureWorkbench();
+    if (!rpc || rpc.isClosed) rpc = new RpcClient(httpToKernelWs(handle.url), { createSocket: url => new WebSocket(url) as unknown as RpcSocket });
+    return rpc;
+  };
+  const inner = new WorkbenchAdapter(getRpc, () => lastPort);
 
   const deps: McpDeps & { dispose: () => Promise<void> } = {
     adapter: inner,
+    executeScript: (script, fromStepId, kind, includeProgress) => inner.execute(script, fromStepId, kind, includeProgress),
     recorded,
     async launchTarget(opts) {
-      const result = await runLaunchTarget({ root, name: opts.name, port: opts.port });
+      const request = { root, name: opts.name, port: opts.port };
+      if (process.platform !== 'win32') {
+        // The platform script may reuse an existing debugger. It conveys no ownership for stopTarget.
+        const result = await runLaunchTarget(request);
+        lastPort = result.port;
+        return result;
+      }
+      const handle = await launchOwnedTarget(request);
+      const result = handle.result;
+      ownedTargets.set(result.port, handle);
       lastPort = result.port;
       return result;
     },
     async stopTarget(opts) {
       const port = opts?.port ?? lastPort;
       if (!port) return { stopped: false };
-      const pids = await killPort(port);
-      await inner.disconnect().catch(() => undefined);
-      if (lastPort === port) lastPort = undefined;
-      return { stopped: pids.length > 0, port };
+      const owned = ownedTargets.get(port);
+      if (!owned) throw new Error(`端口 ${port} 没有属于当前会话的启动记录，拒绝停止应用`);
+      const stopped = await owned.stop();
+      if (stopped) ownedTargets.delete(port);
+      return { stopped, port };
     },
     async startWorkbench(opts) {
+      if (!workbench && !opts?.port && !opts?.cdpPort) {
+        const handle = await ensureWorkbench(); return { url: handle.url, reused: handle.reused };
+      }
       if (workbench?.url && workbench.child && workbench.child.exitCode === null) {
+        if (opts?.port && Number(new URL(workbench.url).port) !== opts.port) throw new Error('本会话已有工作台，请先停止再选择新端口');
         return { url: workbench.url, reused: false };
       }
-      workbench = await startWorkbench({
+      const selected = await startWorkbench({
         root,
         port: opts?.port,
         cdpPort: opts?.cdpPort ?? lastPort,
       });
+      if (workbench?.url !== selected.url) { rpc?.close(); rpc = undefined; }
+      workbench = selected;
       return { url: workbench.url, reused: workbench.reused };
     },
     async stopWorkbench() {
+      rpc?.close(); rpc = undefined;
       const result = stopWorkbench(workbench);
       if (result.stopped) workbench = undefined;
       return result;
     },
     async loadScript(raw: unknown): Promise<Script> {
-      let url = workbench?.url;
-      if (!url) url = await findExistingWorkbench();
-      if (!url) {
-        throw new Error('工作台未启动，请先调用 workbench.start（或本机先 npm run ui）');
-      }
-      if (!workbench) workbench = { url, reused: true };
-      return rpcLoadScript({ workbenchUrl: url, raw });
+      const script = parseLoadScriptArg(raw);
+      await (await getRpc()).call('loadScript', [script]);
+      return script;
     },
     async dispose() {
-      await inner.disconnect().catch(() => undefined);
+      rpc?.close(); rpc = undefined;
       stopWorkbench(workbench);
     },
   };

@@ -8,6 +8,8 @@
 // TrustedHTML 兼容：仅用 createElement / 属性赋值，不碰 innerHTML。
 
 import type { Locator } from '../types/step';
+import { ELEMENT_NAME_SOURCE, elementOperationSource } from '../cdp/dom-query';
+import { ACTION_ROLES_SOURCE, CLICK_HANDLER_SOURCE, DISCLOSURE_SUMMARY_SOURCE } from '../cdp/click-handler';
 
 /** 无障碍/帮助文案不能当 locator.name：过长、或像屏幕阅读器说明。不是某款 App 的词表。 */
 export function isNonActionableName(name?: string | null): boolean {
@@ -75,6 +77,10 @@ export function asPlaywrightExpression(source: string): string {
  * 幂等：多次注入只定义一次。抽成共享片段，避免录制/点选两份 cssPath 漂移。
  */
 const ATG_LOCATOR_HELPERS = `(() => {
+  ${CLICK_HANDLER_SOURCE}
+  ${ACTION_ROLES_SOURCE}
+  ${DISCLOSURE_SUMMARY_SOURCE}
+  ${ELEMENT_NAME_SOURCE}
   // 每次注入都覆盖：旧会话若把任意 role（含 presentation）当成可交互，必须被新规则换掉。
   window.__atgActionable = (el) => {
     if (!el || el.nodeType !== 1) return false;
@@ -89,54 +95,69 @@ const ATG_LOCATOR_HELPERS = `(() => {
   window.__atgFillable = (el) => {
     if (!el || el.nodeType !== 1) return false;
     const t = (el.tagName || '').toUpperCase();
-    if (t === 'INPUT' || t === 'TEXTAREA' || t === 'SELECT') return true;
+    if (t === 'INPUT') return !/^(button|submit|reset|image|checkbox|radio|file|range|color|hidden)$/i.test(el.type || 'text');
+    if (t === 'TEXTAREA') return true;
     if (el.isContentEditable) return true;
     const ce = el.getAttribute('contenteditable');
     if (ce === '' || ce === 'true') return true;
     const role = (el.getAttribute('role') || '').toLowerCase();
     return role === 'textbox' || role === 'searchbox' || role === 'combobox';
   };
-  window.__atgInteractive = (el) => {
+  window.__atgInteractive = (el, includeClickHandler = true) => {
     if (!el || el.nodeType !== 1) return false;
     const t = el.tagName;
     if (t === 'BUTTON' || t === 'A' || t === 'INPUT' || t === 'SELECT' || t === 'TEXTAREA') return true;
+    if (isDisclosureSummary(el)) return true;
     if (el.isContentEditable) return true;
     const ce = el.getAttribute('contenteditable');
     if (ce === '' || ce === 'true') return true;
     const role = (el.getAttribute('role') || '').toLowerCase();
     if (role === 'presentation' || role === 'none' || role === 'generic') return false;
-    const R = {button:1,link:1,menuitem:1,menuitemcheckbox:1,menuitemradio:1,option:1,radio:1,checkbox:1,switch:1,tab:1,treeitem:1,textbox:1,searchbox:1,combobox:1,slider:1,spinbutton:1,listbox:1,menu:1,menubar:1,tablist:1,toolbar:1,tree:1,grid:1,gridcell:1,row:1};
-    if (R[role]) return true;
+    if (actionRoles.has(role)) return true;
     const ti = el.getAttribute('tabindex');
     if (ti !== null && Number(ti) >= 0) return true;
-    return false;
+    return includeClickHandler && hasClickHandler(el) && window.__atgActionable(el);
   };
-  window.__atgCssPath = (el) => {
+  window.__atgCssPath = (el, scopeAction) => {
     const parts = [];
     let cur = el, depth = 0;
-    while (cur && cur.nodeType === 1 && depth < 10) {
+    const includeHosts = scopeAction && !!el.getRootNode().host;
+    while (cur && cur.nodeType === 1 && (includeHosts || depth < 10)) {
       let seg = cur.tagName.toLowerCase();
-      if (cur.id) { parts.unshift('#' + cur.id); break; }
-      const parent = cur.parentElement;
+      if (cur.id && !includeHosts) {
+        const id = window.CSS?.escape ? window.CSS.escape(cur.id) : (/^[a-z_][a-z0-9_-]*$/i.test(cur.id) ? cur.id : null);
+        if (id) { parts.push('#' + id); break; }
+      }
+      // Direct children of a ShadowRoot also need sibling indices to distinguish adjacent cards.
+      const parent = cur.parentNode;
       if (parent) {
         const sibs = Array.from(parent.children).filter(c => c.tagName === cur.tagName);
         if (sibs.length > 1) seg += ':nth-of-type(' + (sibs.indexOf(cur) + 1) + ')';
       }
-      parts.unshift(seg);
-      cur = parent; depth++;
+      parts.push(seg);
+      // Shadow-local ids and paths can occur in multiple component instances. Include each host.
+      cur = cur.parentElement || (includeHosts ? parent?.host : null); depth++;
     }
-    return parts.join(' > ');
+    return parts.reverse().join(' > ');
   };
   // 由 ev.target 向上取最近的可交互祖先；装饰 role / 0 尺寸 overlay 继续往上。找不到则 null（调用方丢弃该步）。
   window.__atgResolve = (el) => {
+    // Slots and shadow hosts can own the action reached by a composed pointer event.
+    const parentOf = node => node.assignedSlot || node.parentElement || node.getRootNode().host;
     let node = el;
-    while (node && node.nodeType === 1 && !window.__atgInteractive(node)) node = node.parentElement;
+    let crossedLabel = false;
+    while (node && node.nodeType === 1 && !window.__atgInteractive(node)) {
+      if (node.localName === 'label') crossedLabel = true;
+      node = parentOf(node);
+    }
     if (!node || node.nodeType !== 1) return null;
+    // A label prevents disclosure activation. Its associated control receives its own click, including implicit labels.
+    if (crossedLabel && isDisclosureSummary(node)) return null;
     if (!window.__atgActionable(node)) {
-      let up = node.parentElement;
+      let up = parentOf(node);
       while (up && up.nodeType === 1) {
         if (window.__atgInteractive(up) && window.__atgActionable(up)) return up;
-        up = up.parentElement;
+        up = parentOf(up);
       }
     }
     return node;
@@ -182,36 +203,49 @@ const ATG_LOCATOR_HELPERS = `(() => {
     }
     return ownTitle;
   };
-  window.__atgLocOf = (el) => {
-    const node = window.__atgResolve(el);
+  window.__atgEncodeLocator = (node, inheritName, scopeAction = false) => {
     if (!node) return {};
-    let named = window.__atgNameFromBelow(node);
-    if (!named) {
-      let cur = node, depth = 0;
-      while (cur && cur.nodeType === 1 && depth < 8) {
-        if (cur.getAttribute('aria-hidden') === 'true' || cur.hasAttribute('inert')) {
-          cur = cur.parentElement; depth++; continue;
-        }
-        const cand = cur.getAttribute('aria-label') || cur.getAttribute('name') || cur.getAttribute('data-testid');
-        if (cand && !window.__atgIsHelpName(cand.split(/\\r?\\n/)[0].trim())) {
-          named = cand.split(/\\r?\\n/)[0].trim().replace(/\\s*\\((?:Ctrl|Control|Shift|Alt|Cmd|Meta)[^)]*\\)\\s*$/i, '').trim() || cand.split(/\\r?\\n/)[0].trim();
-          break;
-        }
-        cur = cur.parentElement; depth++;
+    // A labelled toolbar or tablist describes the group. A native button owns its own action.
+    const inputButton = hasInputButtonCaption(node);
+    const nativeButton = scopeAction && inheritName && (node.localName === 'button' || inputButton);
+    let named = inheritName && !nativeButton ? window.__atgNameFromBelow(node) : undefined;
+    let cur = node, depth = 0;
+    while (!named && cur && cur.nodeType === 1 && depth < 8) {
+      if (cur.getAttribute('aria-hidden') === 'true' || cur.hasAttribute('inert')) {
+        cur = cur.parentElement; depth++; continue;
       }
+      const cand = nativeButton ? nameOf(node) :
+        cur.getAttribute('aria-label') || cur.getAttribute('name') || (inheritName ? cur.getAttribute('data-testid') : undefined);
+      if (cand && !window.__atgIsHelpName(cand.split(/\\r?\\n/)[0].trim())) {
+        named = cand.split(/\\r?\\n/)[0].trim().replace(/\\s*\\((?:Ctrl|Control|Shift|Alt|Cmd|Meta)[^)]*\\)\\s*$/i, '').trim() || cand.split(/\\r?\\n/)[0].trim();
+        break;
+      }
+      if (!inheritName || nativeButton) break;
+      cur = cur.parentElement; depth++;
     }
-    const roleAttr = node.getAttribute('role') || undefined;
+    // An indexed input can be a submit button one day and a text field the next. Preserve action identity.
+    const roleAttr = node.getAttribute('role') || (nativeButton && inputButton ? 'button' : undefined);
     const roleLc = (roleAttr || '').toLowerCase();
     const fillable = window.__atgFillable(node);
-    const name = named || (fillable ? undefined : ((node.textContent || '').trim().slice(0, 40) || undefined));
+    const name = named || (!inheritName || fillable || nativeButton ? undefined : ((node.textContent || '').trim().slice(0, 40) || undefined));
+    const css = window.__atgCssPath(node, scopeAction);
     const loc = {
       role: (roleLc === 'presentation' || roleLc === 'none') ? undefined : roleAttr,
       name,
       testId: node.getAttribute('data-testid') || undefined,
-      css: window.__atgCssPath(node) || undefined,
+      // Two identically named form actions can submit or reset. Preserve the native action in ordinary CSS.
+      css: css && nativeButton && inputButton ? css + '[type="' + node.type + '" i]' : css || undefined,
     };
+    if (!inheritName && !name && !loc.testId && !fillable) {
+      const caption = scopeAction ? (node.innerText || node.textContent) : node.textContent;
+      const text = (caption || '').trim().slice(0, 40);
+      if (text) loc.text = text;
+    }
     return loc;
   };
+  // 动作录制解析可执行祖先；条件点选保留实际观察对象，只共用编码。
+  window.__atgLocOf = (el) => window.__atgEncodeLocator(window.__atgResolve(el), true);
+  window.__atgObservationOf = (el) => window.__atgActionable(el) ? window.__atgEncodeLocator(el, false) : {};
 })()`;
 
 /** 在目标上下文内执行的注入脚本（字符串形式，供 CdpTarget.evaluate 使用）。 */
@@ -219,6 +253,8 @@ export const RECORD_INJECT = ATG_LOCATOR_HELPERS + `;(() => {
   window.${REC_BUF} = window.${REC_BUF} || [];
   if (window.__atgIdleTimer) { try { clearTimeout(window.__atgIdleTimer); } catch (_) {} window.__atgIdleTimer = null; }
   const locOf = (el) => window.__atgLocOf(el);
+  // A roleless handler's caption is visible text. An ancestor's label would describe another object.
+  const clickLocator = node => window.__atgEncodeLocator(node, window.__atgInteractive(node, false), true);
   const sameLocator = (a, b) => (a.name||null) === (b.name||null) && (a.testId||null) === (b.testId||null) && (a.css||null) === (b.css||null);
   const isFillable = (el) => window.__atgFillable(el);
   const fillableOf = (el) => {
@@ -226,18 +262,39 @@ export const RECORD_INJECT = ATG_LOCATOR_HELPERS + `;(() => {
     while (node && node.nodeType === 1 && !isFillable(node)) node = node.parentElement;
     return (node && node.nodeType === 1) ? node : null;
   };
+  const focusedFillable = () => {
+    let node = document.activeElement;
+    // An open shadow host is only the outer focus marker; ownership belongs to its inner field.
+    while (node && node.shadowRoot && node.shadowRoot.activeElement) node = node.shadowRoot.activeElement;
+    return fillableOf(node);
+  };
+  const isPlainTextControl = (el) => el && (el.tagName === 'TEXTAREA' ||
+    (el.tagName === 'INPUT' && /^(text|search|tel|url|email)$/.test(el.type)));
+  if (!window.__atgPasswordFields && window.__recActive !== false) window.__atgPasswordFields = new WeakSet();
+  const isPassword = node => {
+    if (node?.tagName !== 'INPUT') return false;
+    // A "show password" button changes the same input to text while it still holds the secret.
+    if (node.type === 'password') {
+      window.__atgPasswordFields?.add(node);
+      return true;
+    }
+    return window.__atgPasswordFields?.has(node) === true;
+  };
+  // Disable the value-reading focus listener left by older recorder versions in a live renderer.
+  window.__atgFillSeen = null;
+  window.__atgBaselineInitialText = () => {
+    // Native text controls can commit pre-recording edits when a later click moves focus.
+    const field = focusedFillable();
+    if (!isPassword(field) && isPlainTextControl(field)) window.__atgTextFillSeen?.set(field, field.value);
+  };
   const fillValue = (node) => {
-    // EditContext（W3C 标准草案，Chromium 新编辑架构）：文本在 element.editContext.text，
-    // DOM 的 innerText/textContent 恒空。任何 Electron 应用只要底层 Chromium 升级都会走到
-    // 这条路上，所以按标准 API 取、优先级高于 DOM 文本，而不是给某个壳加特例。
-    try {
-      const ec = node.editContext;
-      if (ec && typeof ec.text === 'string' && ec.text.trim()) return ec.text.trim();
-    } catch (_) {}
+    if (isPassword(node)) return undefined;
+    // EditContext owns the text. Whitespace and an explicit clear must survive recording.
+    const editText = node.editContext?.text;
+    if (typeof editText === 'string') return editText;
     const tag = (node.tagName || '').toUpperCase();
-    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return node.value ?? '';
-    if (node.isContentEditable) return (node.innerText || node.textContent || '').trim();
-    return node.value ?? (node.innerText || node.textContent || '').trim();
+    if (tag === 'INPUT' || tag === 'TEXTAREA') return node.value ?? '';
+    return node.value ?? (typeof node.innerText === 'string' ? node.innerText : (node.textContent || ''));
   };
   // 「漏了要响」的底座：页面内统计。真正的危害不是有漏的，而是漏了没声——
   // 用户录完才发现步骤没新增，Agent 录制路径更是根本没人盯列表。
@@ -256,62 +313,84 @@ export const RECORD_INJECT = ATG_LOCATOR_HELPERS + `;(() => {
   // EditContext 的 textupdate / textformatupdate 由 EditContext 对象派发、不冒泡到 document，
   // 绑在 document 上接不到；必须绑在实例上。焦点不变时 focusin 不会再触发，
   // 所以另外在轮询与 fill 事件里补绑（见 __atgPollFill / __atgOnEvent）。
+  const boundEditors = window.__atgBoundEditors || (window.__atgBoundEditors = new WeakMap());
   const bindEditContext = (el) => {
-    try {
-      if (!el || el.nodeType !== 1 || el.__atgEcBound) return false;
-      const ec = el.editContext;
-      if (!ec || typeof ec.addEventListener !== 'function') return false;
-      el.__atgEcBound = true;
-      const h = () => { try { window.__atgEmitFill(el); } catch (_) {} };
-      ec.addEventListener('textupdate', h);
-      ec.addEventListener('textformatupdate', h);
-      return true;
-    } catch (_) { return false; }
+    const ec = el?.editContext;
+    if (!ec || typeof ec.addEventListener !== 'function' || boundEditors.get(el) === ec) return false;
+    const onUpdate = () => {
+      if (el.isConnected && el.editContext === ec) window.__atgEmitFill(el);
+    };
+    ec.addEventListener('textupdate', onUpdate);
+    ec.addEventListener('textformatupdate', onUpdate);
+    boundEditors.set(el, ec);
+    return true;
   };
   window.__atgBindEditContext = bindEditContext;
-  if (!window.__atgFillSeen) window.__atgFillSeen = typeof WeakMap === 'function' ? new WeakMap() : null;
+  if (!window.__atgTextFillSeen && window.__recActive !== false) window.__atgTextFillSeen = new WeakMap();
   let pendingFill = window.__atgPendingFill || null;
   let idleTimer = window.__atgIdleTimer || null;
   const flushFill = () => {
+    if (window.__recActive === false) return;
     if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; window.__atgIdleTimer = null; }
     if (!pendingFill) return;
-    const loc = pendingFill.loc;
-    const val = pendingFill.val;
+    const fill = pendingFill;
     pendingFill = null;
     window.__atgPendingFill = null;
-    if (!val) return;
+    if (!fill.passwordEdit && typeof fill.val !== 'string') return;
+    const event = fill.passwordEdit ? { type: 'fill', locator: fill.loc, passwordEdit: true }
+      : { type: 'fill', locator: fill.loc, params: { value: fill.val } };
     const buf = window.${REC_BUF};
     const last = buf[buf.length - 1];
-    if (last && last.type === 'fill' && last.locator && sameLocator(last.locator, loc)) {
-      // 同一输入框的连续输入就地改值：不是新步骤，不重复计 emitted。
-      last.params = { value: val };
+    if (last && last.type === 'fill' && last.locator && sameLocator(last.locator, fill.loc)) {
+      buf[buf.length - 1] = event;
       return;
     }
-    buf.push({ type: 'fill', locator: loc, params: { value: val } });
+    buf.push(event);
     stats().emitted += 1;
   };
   window.__atgFlushFill = flushFill;
-  const emitFill = (el) => {
-    const node = fillableOf(el);
-    if (!node) return;
-    const loc = locOf(node);
-    const raw = fillValue(node);
-    const seen = window.__atgFillSeen;
-    if (seen) {
-      const prev = seen.get(node);
-      if (prev === undefined) seen.set(node, raw);
-      else if (raw !== prev) seen.set(node, raw);
-    }
-    if (!raw) return;
-    if (pendingFill && pendingFill.loc && !sameLocator(pendingFill.loc, loc)) flushFill();
-    pendingFill = { loc, val: raw };
-    window.__atgPendingFill = pendingFill;
+  const queueFill = fill => {
+    if (pendingFill && !sameLocator(pendingFill.loc, fill.loc)) flushFill();
+    pendingFill = fill;
+    window.__atgPendingFill = fill;
     if (idleTimer) clearTimeout(idleTimer);
     idleTimer = setTimeout(flushFill, 400);
     window.__atgIdleTimer = idleTimer;
   };
+  const emitFill = (el, observeOnly = false) => {
+    if (window.__recActive === false) return;
+    const node = fillableOf(el);
+    if (!node) return;
+    const raw = fillValue(node);
+    if (raw === undefined) return;
+    const seen = window.__atgTextFillSeen;
+    if (seen) {
+      const prev = seen.get(node);
+      seen.set(node, raw);
+      if (observeOnly && (prev === undefined || raw === prev)) return;
+      // An initial empty notification has no observable edit. Preserve clears from a known value.
+      if (raw === '' && prev === undefined) return;
+    }
+    queueFill({ loc: locOf(node), val: raw });
+  };
   window.__atgEmitFill = emitFill;
+  const recordClickFillCause = (event) => {
+    const field = focusedFillable() || window.__atgFillPointerField;
+    window.__atgFillPointerField = null;
+    window.__atgRecordedFillClick = window.__recActive && field ? { event, field } : null;
+  };
+  const baselineClickFill = (el) => {
+    const cause = window.__atgRecordedFillClick;
+    // NONE means the outer click has finished; later editor notifications remain independent edits.
+    if (!window.__recActive || !cause || cause.event.eventPhase === 0) return false;
+    const node = fillableOf(el);
+    if (node !== cause.field) return false;
+    if (!isPassword(node)) window.__atgTextFillSeen?.set(node, fillValue(node));
+    return true;
+  };
+  const submitClicks = window.__atgSubmitClicks || (window.__atgSubmitClicks = new WeakMap());
   window.__atgOnEvent = (ev) => {
+    if (window.__recActive === false) return;
     try {
       if (window.${PICK_FLAG} && ev.type === 'click') return;
       let el = ev.target;
@@ -320,92 +399,171 @@ export const RECORD_INJECT = ATG_LOCATOR_HELPERS + `;(() => {
         if (inner instanceof Element) el = inner;
       }
       if (!(el instanceof Element)) { drop('notElement'); return; }
-      if (ev.type === 'submit') {
-        const submitter = (ev.submitter instanceof Element) ? ev.submitter : el;
-        let node = window.__atgResolve(submitter);
-        if (!node && el && el.querySelector) {
-          const inner = el.querySelector('button, input[type=submit], [role="button"]');
-          node = inner ? (window.__atgResolve(inner) || inner) : null;
+      // Retain the action before a new overlay can redirect the corresponding click to an ancestor.
+      if (ev.type === 'mousedown') {
+        const node = window.__atgResolve(el);
+        window.__atgIntent = node ? { t: Date.now(), node, loc: clickLocator(node) } : null;
+        if (node) stats().intents += 1;
+        return;
+      }
+      if (ev.type === 'click') {
+        const cause = window.__atgLabelClick;
+        // Chromium forwards the original pointer click to the label's control with the same timestamp.
+        if (cause && ev.isTrusted && el === cause.control && ev.timeStamp === cause.event.timeStamp && !cause.event.defaultPrevented) {
+          window.__atgLabelClick = null;
+          return;
         }
+      }
+      if (ev.type === 'submit') {
+        flushFill();
+        // The native submit is a consequence of the recorded click, even if its buffer was drained.
+        if (submitClicks.has(el)) return;
+        const submitter = (ev.submitter instanceof Element) ? ev.submitter : null;
+        if (!submitter) {
+          // Existing click steps cannot reproduce a keyboard/programmatic submit without a submitter.
+          drop('noNode');
+          console.warn('ATG_RECORDING_GAP: submit without submitter cannot be faithfully recorded');
+          return;
+        }
+        const node = window.__atgResolve(submitter) || submitter;
         if (!node) { drop('noNode'); return; }
-        const loc = locOf(node);
+        const loc = clickLocator(node);
         const role = (loc.role || '').toLowerCase();
         if (role === 'presentation' || role === 'none') { drop('presentation'); return; }
         window.${REC_BUF}.push({ type: 'click', locator: loc });
         stats().emitted += 1;
+        recordClickFillCause(ev);
         return;
       }
-      const isFill = ev.type === 'input' || ev.type === 'change' || ev.type === 'compositionend' || ev.type === 'beforeinput' || ev.type === 'textupdate';
+      if (el.tagName === 'SELECT' && (ev.type === 'input' || ev.type === 'change')) {
+        if (ev.type === 'change') {
+          flushFill();
+          stats().emitted += 1;
+          window.${REC_BUF}.push({ type: 'select', locator: locOf(el), params: { value: el.value } });
+        }
+        return;
+      }
+      const isFill = ev.type === 'input' || ev.type === 'change' || ev.type === 'compositionend' || ev.type === 'beforeinput';
       if (isFill) {
-        // 元素刚变成可填（或刚挂上 EditContext）时补绑，焦点不变也能接住后续输入。
-        const fillNode = fillableOf(el);
-        if (fillNode) bindEditContext(fillNode);
-        emitFill(el);
-        return;
-      }
-      // 意图锚点：mousedown 时 DOM 还没被壳改写，此刻命中的元素才是用户真正的目标。
-      // 只记意图、不产出步骤——产出留给 click，这样解析层怎么失败都不影响对账。
-      if (ev.type === 'mousedown') {
-        try {
-          const inode = window.__atgResolve(el);
-          if (inode) {
-            window.__atgIntent = { t: Date.now(), node: inode, loc: locOf(inode) };
-            stats().intents += 1;
+        if (isPassword(el)) {
+          // Native input confirms an edit. A change on blur can belong to a previous recording.
+          if (ev.type === 'input' && ev.isTrusted) {
+            window.__atgRecordedFillClick = null;
+            queueFill({ loc: locOf(el), passwordEdit: true });
           }
-        } catch (_) {}
+          return;
+        }
+        bindEditContext(fillableOf(el));
+        // A synchronous notification from this click's own field is its effect, not a second action.
+        if (ev.isTrusted === false && (ev.type === 'input' || ev.type === 'change' || ev.type === 'beforeinput') && baselineClickFill(el)) return;
+        window.__atgRecordedFillClick = null;
+        // A native blur can commit a value already observed before recording or during input.
+        const knownTextCommit = ev.type === 'change' && ev.isTrusted && isPlainTextControl(el) && window.__atgTextFillSeen?.has(el);
+        emitFill(el, ev.type === 'beforeinput' || knownTextCommit);
         return;
       }
       flushFill();
       let node = window.__atgResolve(el);
-      let loc = null;
       const intent = window.__atgIntent;
-      if (intent && (Date.now() - intent.t) < 1000) {
-        const gone = !intent.node || intent.node.isConnected === false;
-        // 解析失败有两种：返回 null，或坍缩到意图节点的某个祖先。
-        // 后者正是「mousedown 阶段插遮罩 → click 被改写到共同祖先」的表现。
-        if (!gone && (!node || (intent.node !== node && node.contains(intent.node)))) {
-          node = intent.node;
-          loc = intent.loc;
-          stats().recovered += 1;
-        }
-      }
-      // 一条意图只服务一次，避免后续 click 复用陈旧意图。
       window.__atgIntent = null;
+      // A disjoint click cannot belong to this press, even if it arrives within the time window.
+      const recovered = intent && Date.now() - intent.t < 1000 && intent.node?.isConnected &&
+        node !== intent.node && (node || el).contains(intent.node);
+      if (recovered) {
+        node = intent.node;
+        stats().recovered += 1;
+      }
       if (!node) { drop('noNode'); return; }
-      if (!loc) loc = locOf(node);
+      const loc = recovered ? intent.loc : clickLocator(node);
       const role = (loc.role || '').toLowerCase();
       if (role === 'presentation' || role === 'none') { drop('presentation'); return; }
       if (role === 'generic' && !loc.name && !loc.testId) { drop('generic'); return; }
       window.${REC_BUF}.push({ type: ev.type, locator: loc });
       stats().emitted += 1;
+      if (ev.type === 'click') {
+        // Only a label that produced its own recorded step will replay this activation itself.
+        if (ev.isTrusted && node.localName === 'label' && node.control) window.__atgLabelClick = { event: ev, control: node.control };
+        recordClickFillCause(ev);
+        const form = node.form || (node.closest && node.closest('form'));
+        if (form) {
+          const activation = {};
+          submitClicks.set(form, activation);
+          setTimeout(() => { if (submitClicks.get(form) === activation) submitClicks.delete(form); }, 0);
+        }
+      }
     } catch (_) {}
   };
   window.__atgPollFill = () => {
     try {
-      const ae = document.activeElement;
-      if (!(ae instanceof Element) || !isFillable(ae)) return;
-      // 兜底补绑 EditContext：焦点从未变化（focusin 不再触发）的编辑器也能接住输入。
-      bindEditContext(ae);
       if (!window.__recActive) return;
+      const ae = focusedFillable();
+      if (!ae) return;
+      bindEditContext(ae);
       const raw = fillValue(ae);
-      const seen = window.__atgFillSeen;
+      if (raw === undefined) return;
+      const seen = window.__atgTextFillSeen;
       if (seen) {
         const prev = seen.get(ae);
         if (prev === undefined) { seen.set(ae, raw); return; }
         if (raw === prev) return;
         seen.set(ae, raw);
       }
-      if (!raw) return;
       emitFill(ae);
     } catch (_) {}
   };
-  if (window.${REC_INSTALL_FLAG}) return;
+  // Snapshot the editing field before a pointer moves focus to the clicked control.
+  // These delegates can be updated even in a renderer with an older recorder installed.
+  window.__atgTrackFillIntent = (ev) => {
+    if (window.__recActive === false) return;
+    window.__atgLabelClick = null;
+    window.__atgRecordedFillClick = null;
+    window.__atgIntent = null;
+    window.__atgFillPointerField = (ev.type === 'pointerdown' || ev.type === 'mousedown')
+      ? focusedFillable() : null;
+  };
+  window.__atgBaselineFocusedFill = (ev) => {
+    try {
+      if (window.__recActive === false) return;
+      const el = typeof ev.composedPath === 'function' ? (ev.composedPath()[0] || ev.target) : ev.target;
+      if (!(el instanceof Element) || baselineClickFill(el) || !isFillable(el) || isPassword(el)) return;
+      const seen = window.__atgTextFillSeen;
+      if (seen && !seen.has(el)) seen.set(el, fillValue(el));
+    } catch (_) {}
+  };
+  if (window.__atgBindRecorderDocument) {
+    window.__atgBindRecorderDocument();
+    window.${REC_INSTALL_FLAG} = true;
+    return;
+  }
+  const onIntent = (ev) => window.__atgTrackFillIntent(ev);
+  const onBaselineFocus = (ev) => window.__atgBaselineFocusedFill(ev);
+  const bindFillIntent = () => {
+    ['keydown', 'pointerdown', 'mousedown', 'pointercancel', 'compositionstart'].forEach(type => {
+      document.addEventListener(type, onIntent, true);
+    });
+    window.__atgFillIntentBound = true;
+  };
+  const bindFillFocus = () => {
+    document.addEventListener('focusin', onBaselineFocus, true);
+    window.__atgFillFocusBound = true;
+  };
+  // Older recorders own anonymous action listeners, but may predate click/focus attribution.
+  if (window.${REC_INSTALL_FLAG}) {
+    if (!window.__atgFillIntentBound) bindFillIntent();
+    if (!window.__atgFillFocusBound) bindFillFocus();
+    return;
+  }
   window.${REC_INSTALL_FLAG} = true;
-  // mousedown 作为意图锚点（缺陷 2）；textupdate 不在此列——它由 EditContext 对象派发、
-  // 不冒泡到 document，绑在这里接不到，只能在 EditContext 实例上绑。
   const TYPES = ['mousedown','click','input','change','submit','compositionend','beforeinput'];
   const bound = typeof WeakSet === 'function' ? new WeakSet() : null;
-  const onEv = (ev) => { try { window.__atgOnEvent(ev); } catch (_) {} };
+  // A composed event reaches document and its ShadowRoot. Deduplicate event identity, never content.
+  const handledEvents = new WeakSet();
+  const onEv = (ev) => {
+    if (window.__recActive === false) return;
+    if (handledEvents.has(ev)) return;
+    handledEvents.add(ev);
+    try { window.__atgOnEvent(ev); } catch (_) {}
+  };
   const bindRoot = (root) => {
     if (bound) {
       if (bound.has(root)) return;
@@ -418,26 +576,9 @@ export const RECORD_INJECT = ATG_LOCATOR_HELPERS + `;(() => {
       });
     } catch (_) {}
   };
-  bindRoot(document);
-  try {
-    document.querySelectorAll('iframe').forEach((f) => {
-      try { if (f.contentDocument) bindRoot(f.contentDocument); } catch (_) {}
-    });
-  } catch (_) {}
-  try {
-    new MutationObserver(() => {
-      try {
-        document.querySelectorAll('iframe').forEach((f) => {
-          try { if (f.contentDocument) bindRoot(f.contentDocument); } catch (_) {}
-        });
-        document.querySelectorAll('*').forEach((n) => {
-          if (n.shadowRoot) bindRoot(n.shadowRoot);
-        });
-      } catch (_) {}
-    }).observe(document.documentElement, { childList: true, subtree: true });
-  } catch (_) {}
-  document.addEventListener('keydown', (ev) => {
+  const onKeyDown = (ev) => {
     try {
+      if (window.__recActive === false) return;
       if (window.${PICK_FLAG}) return;
       const key = ev.key || '';
       if (key === 'Shift' || key === 'Control' || key === 'Alt' || key === 'Meta') return;
@@ -448,21 +589,46 @@ export const RECORD_INJECT = ATG_LOCATOR_HELPERS + `;(() => {
       }
       if (!(el instanceof Element)) return;
       if (!isFillable(el) && !fillableOf(el)) return;
-      window.__atgEmitFill(el);
+      window.__atgEmitFill(el, true);
     } catch (_) {}
-  }, true);
-  document.addEventListener('focusout', () => { try { window.__atgFlushFill(); } catch (_) {} }, true);
-  document.addEventListener('focusin', (ev) => {
+  };
+  const onFocusOut = () => { try { window.__atgFlushFill(); } catch (_) {} };
+  const onFocusIn = (ev) => {
     try {
-      const el = ev.target;
+      if (window.__recActive === false) return;
+      const el = typeof ev.composedPath === 'function' ? (ev.composedPath()[0] || ev.target) : ev.target;
       if (!(el instanceof Element)) return;
-      if (isFillable(el) && window.__atgFillSeen) {
-        const raw = fillValue(el);
-        if (window.__atgFillSeen.get(el) === undefined) window.__atgFillSeen.set(el, raw);
-      }
-      bindEditContext(el);
+      window.__atgBindEditContext(el);
     } catch (_) {}
-  }, true);
+  };
+  // document.open() clears listeners but retains the Window and Document. Reuse the same
+  // callbacks so ordinary root replacements, which retain listeners, cannot double-record.
+  let documentRoot;
+  const bindDocument = () => {
+    if (documentRoot === document.documentElement) return;
+    documentRoot = document.documentElement;
+    bindFillIntent();
+    bindFillFocus();
+    TYPES.forEach(type => document.addEventListener(type, onEv, true));
+    document.addEventListener('keydown', onKeyDown, true);
+    document.addEventListener('focusout', onFocusOut, true);
+    document.addEventListener('focusin', onFocusIn, true);
+  };
+  window.__atgBindRecorderDocument = bindDocument;
+  const refreshRoots = () => {
+    // A queued mutation can outlive a renderer that is being closed.
+    if (typeof document === 'undefined') return;
+    bindDocument();
+    document.querySelectorAll('iframe').forEach((f) => {
+      try { if (f.contentDocument) bindRoot(f.contentDocument); } catch (_) {}
+    });
+    document.querySelectorAll('*').forEach((n) => {
+      if (n.shadowRoot) bindRoot(n.shadowRoot);
+    });
+  };
+  refreshRoots();
+  // Observe the surviving Document so the recorder is ready for the next user gesture after a rewrite.
+  new MutationObserver(refreshRoots).observe(document, { childList: true, subtree: true });
   if (!window.__atgFillTimer) {
     window.__atgFillTimer = setInterval(() => {
       try { if (typeof window.__atgPollFill === 'function') window.__atgPollFill(); } catch (_) {}
@@ -471,7 +637,21 @@ export const RECORD_INJECT = ATG_LOCATOR_HELPERS + `;(() => {
 })()`;
 
 /** 读取并清空缓冲区的脚本。 */
-export const RECORD_DRAIN = `(() => { try { if (typeof window.__atgFlushFill === 'function') window.__atgFlushFill(); } catch (_) {} const b = window.${REC_BUF} || []; window.${REC_BUF} = []; return b.filter((e) => { if (e.type === 'fill') { const v = e.params && e.params.value; if (!v || v === '__ATG_EMPTY_FILL__') return false; } const role = (e.locator && e.locator.role || '').toLowerCase(); if ((e.type === 'click' || e.type === 'hover') && (role === 'presentation' || role === 'none')) return false; return true; }); })()`;
+export const RECORD_DRAIN = `(() => {
+  try { window.__atgFlushFill?.(); } catch (_) {}
+  const events = window.${REC_BUF} || [];
+  window.${REC_BUF} = [];
+  return events.flatMap(event => {
+    if (event.type === 'fill') {
+      // Only an observed password edit may become a valueless public event.
+      if (event.passwordEdit === true) return [{ type: 'fill', locator: event.locator, params: {} }];
+      if (typeof event.params?.value !== 'string') return [];
+    }
+    const role = (event.locator?.role || '').toLowerCase();
+    if ((event.type === 'click' || event.type === 'hover') && (role === 'presentation' || role === 'none')) return [];
+    return [event];
+  });
+})()`;
 
 /**
  * 取回注入层统计（对账用）。统计**不进 Script JSON** —— Script JSON 是平台唯一不变式，
@@ -488,25 +668,63 @@ export const PICK_INJECT = ATG_LOCATOR_HELPERS + `;(() => {
   if (window.${PICK_FLAG}) return;
   window.${PICK_RESULT} = null;
   window.${PICK_FLAG} = true;
+  const events = ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'];
+  const cancel = () => {
+    window.${PICK_FLAG} = false;
+    window.${PICK_RESULT} = null;
+    events.forEach(type => document.removeEventListener(type, handler, true));
+    window.__atgPickCancel = undefined;
+  };
   const handler = (ev) => {
     if (!window.${PICK_FLAG}) return;
-    let el = ev.target;
+    // 配置条件的手势不得激活目标业务；完整 click 后才发布命中并释放本轮监听。
+    ev.preventDefault();
+    ev.stopImmediatePropagation();
+    if (ev.type !== 'click') return;
+    let el = typeof ev.composedPath === 'function' ? ev.composedPath()[0] : ev.target;
+    if (el && el.nodeType === 3) el = el.parentElement;
     if (!(el instanceof Element)) return;
-    // 与录制同源：从事件目标走到可交互祖先，跳过帮助文案 name。
-    window.${PICK_RESULT} = window.__atgLocOf(el);
-    window.${PICK_FLAG} = false;
-    document.removeEventListener('click', handler, true);
+    const locator = window.__atgObservationOf(el);
+    if (!locator || !Object.values(locator).some(value => value !== undefined && value !== null && value !== '')) return;
+    cancel();
+    window.${PICK_RESULT} = locator;
   };
-  document.addEventListener('click', handler, true);
+  window.__atgPickCancel = cancel;
+  events.forEach(type => document.addEventListener(type, handler, true));
 })()`;
 
 export const PICK_DRAIN = `(() => { const r = window.${PICK_RESULT} || null; window.${PICK_RESULT} = null; return r; })()`;
 
-export const PICK_STOP = `(() => { window.${PICK_FLAG} = false; window.${PICK_RESULT} = null; })()`;
+export const PICK_STOP = `(() => { if (typeof window.__atgPickCancel === 'function') window.__atgPickCancel(); window.${PICK_FLAG} = false; window.${PICK_RESULT} = null; })()`;
 
 /** 开始录制后才轮询当前可填节点；未录制时打字不得灌进 __recBuf。每次开录重置 fill 基线，避免把已有文档当一次填充。 */
-export const REC_ACTIVE_ON = `(() => { window.__recActive = true; window.__atgFillSeen = typeof WeakMap === 'function' ? new WeakMap() : null; window.__atgStats = { intents: 0, emitted: 0, dropped: 0, recovered: 0, reasons: {} }; window.__atgIntent = null; return true; })()`;
-export const REC_ACTIVE_OFF = `(() => { window.__recActive = false; return true; })()`;
+export const REC_ACTIVE_ON = `(() => {
+  window.__recActive = true;
+  window.__atgStats = { intents: 0, emitted: 0, dropped: 0, recovered: 0, reasons: {} };
+  window.__atgIntent = null;
+  window.__atgLabelClick = null;
+  window.__atgRecordedFillClick = null;
+  window.__atgFillPointerField = null;
+  window.__atgTextFillSeen = new WeakMap();
+  window.__atgPasswordFields = new WeakSet();
+  window.__atgBaselineInitialText?.();
+  return true;
+})()`;
+export const REC_ACTIVE_OFF = `(() => {
+  // Preserve the already-observed tail before disabling every source of subsequent input.
+  try { if (window.__recActive !== false && typeof window.__atgFlushFill === 'function') window.__atgFlushFill(); } catch (_) {}
+  window.__recActive = false;
+  window.__atgIntent = null;
+  window.__atgLabelClick = null;
+  if (window.__atgIdleTimer) clearTimeout(window.__atgIdleTimer);
+  window.__atgIdleTimer = null;
+  window.__atgPendingFill = null;
+  window.__atgTextFillSeen = null;
+  window.__atgPasswordFields = null;
+  window.__atgRecordedFillClick = null;
+  window.__atgFillPointerField = null;
+  return true;
+})()`;
 
 /** 高亮绘制结果：画没画上、为什么没画上，宿主侧必须拿得到（原来只回一个裸 false）。 */
 export type HighlightPaintResult = {
@@ -583,156 +801,118 @@ export function normalizeHighlightResult(raw: unknown): HighlightPaintResult {
 
 /** 拍摄前在靶机 DOM 上画定位框，随后截图，高亮成为 PNG 像素。舞台缩放不再需要坐标映射。 */
 export const HIGHLIGHT_CLEAR = `(() => {
-  const n = document.getElementById('__atgHl'); if (n) n.remove();
-  try {
-    const scopes = [document];
-    document.querySelectorAll('*').forEach((h) => { if (h.shadowRoot) scopes.push(h.shadowRoot); });
-    scopes.forEach((s) => s.querySelectorAll('[data-atg-hl-hit]').forEach((e) => e.removeAttribute('data-atg-hl-hit')));
-  } catch (err) {}
+  const n = document.getElementById('__atgHl');
+  if (n && n.getAttribute('data-atg-highlight') === 'true') n.remove();
+  // Clear only the marker we placed, including a hit inside nested ShadowRoots.
+  const hit = window.__atgHighlightHit;
+  if (hit?.getAttribute('data-atg-hl-hit') === '1') hit.removeAttribute('data-atg-hl-hit');
+  window.__atgHighlightHit = null;
   return true;
 })()`;
 
-export function highlightPaintSource(loc: Locator | undefined | null): string {
-  const l = loc ?? {};
-  const cands = locatorSelectors(l);
-  return `(() => {
-    const loc = ${JSON.stringify(l)};
-    const cands = ${JSON.stringify(cands)};
-    // 漏了要响：任何一路落空都要带 reason 回宿主侧，原来只 return false。
-    const fail = (reason, detail) => {
-      const r = { ok: false, reason: reason };
-      if (detail) r.detail = String(detail).slice(0, 200);
-      window.__atgHighlight = r;
-      return r;
-    };
-    // 查询范围含 open shadow root：许多壳把 UI 装在里面，只查 document 会静默落空。
-    const scopes = () => {
-      const out = [document];
-      const walk = (root, depth) => {
-        if (depth > 4) return;
-        let all = [];
-        try { all = Array.prototype.slice.call(root.querySelectorAll('*')); } catch (err) { return; }
-        for (const n of all) if (n.shadowRoot) { out.push(n.shadowRoot); walk(n.shadowRoot, depth + 1); }
-      };
-      walk(document, 0);
-      return out;
-    };
-    const shown = (e) => {
-      if (!e || e.nodeType !== 1) return false;
-      if (e.getAttribute('aria-hidden') === 'true' || e.hasAttribute('hidden')) return false;
-      const st = e.style || {};
-      return st.display !== 'none' && st.visibility !== 'hidden';
-    };
-    // 取不到矩形的元素画不出框（不可渲染 / 已脱离文档），不参与择优。
-    const areaOf = (e) => {
-      try { const r = e.getBoundingClientRect(); return (r.width || 0) * (r.height || 0); } catch (err) { return -1; }
-    };
-    const depthOf = (e) => { let d = 0, c = e; while ((c = c.parentElement)) d++; return d; };
-    // 命中多个时：面积最小优先（高亮框不该盖住半个屏幕），面积相同取层级最深。
-    const best = (list) => {
-      let pick = null, pickArea = -1, pickDepth = -1;
-      for (const e of list) {
-        const a = areaOf(e), d = depthOf(e);
-        if (pick === null || a < pickArea || (a === pickArea && d > pickDepth)) { pick = e; pickArea = a; pickDepth = d; }
-      }
-      return pick;
-    };
-    const usable = (list) => list.filter((e) => shown(e) && areaOf(e) >= 0);
-    const roleOf = (e) => {
-      const r = (e.getAttribute('role') || '').toLowerCase();
-      if (r) return r;
-      const t = (e.tagName || '').toUpperCase();
-      if (t === 'BUTTON') return 'button';
-      if (t === 'A') return 'link';
-      if (t === 'INPUT' || t === 'TEXTAREA') return 'textbox';
-      if (t === 'SELECT') return 'combobox';
-      return '';
-    };
-    // name / text 兜底：精确优先，包含匹配兜底；命中多个按面积与层级择优。
-    const nameFallback = (roots) => {
-      const want = loc.name || loc.text;
-      if (!want) return fail('no-match');
-      const pool = [];
-      roots.forEach((root) => {
-        try {
-          root.querySelectorAll('button,a,input,textarea,select,[role],[aria-label],[contenteditable="true"],[contenteditable=""]')
-            .forEach((n) => pool.push(n));
-        } catch (err) {}
-      });
-      const roleWant = (loc.role || '').toLowerCase();
-      const inRole = (roleWant && roleWant !== 'presentation' && roleWant !== 'none')
-        ? usable(pool).filter((e) => roleOf(e) === roleWant)
-        : usable(pool);
-      const acc = (e) => (e.getAttribute('aria-label') || e.textContent || '').trim();
-      // 返回 { el, via, multiple } 命中，或 { reason } 失败。
-      const pick = (list) => {
-        if (!list.length) return null;
-        const via = loc.name ? 'name' : 'text';
-        if (list.length === 1) return { el: list[0], via: via };
-        const top = best(list);
-        // 互不包含的多个精确匹配：真不知道该高亮谁，宁可报 ambiguous 也不乱画一个。
-        const nested = list.every((e) => e === top || top.contains(e) || e.contains(top));
-        if (!nested) return { reason: 'ambiguous', detail: list.length + ' 个元素都精确匹配 ' + want };
-        return { el: top, via: via, multiple: true };
-      };
-      const hit = pick(inRole.filter((e) => acc(e) === want))
-        || pick(inRole.filter((e) => { const s = acc(e); return s && s.indexOf(want) !== -1; }));
-      if (hit && hit.el) return hit;
-      if (hit && hit.reason) return fail(hit.reason, hit.detail);
-      return fail('no-match');
-    };
-    const findEl = () => {
-      if (!cands.length && !loc.name && !loc.text) return fail('no-locator');
-      const roots = scopes();
-      for (const c of cands) {
-        const hits = [];
-        for (const root of roots) {
-          try {
-            if (c.useXpath) {
-              const n = document.evaluate(c.selector, root, null, 9, null).singleNodeValue;
-              if (n) hits.push(n);
-            } else if (typeof root.querySelectorAll === 'function') {
-              root.querySelectorAll(c.selector).forEach((n) => hits.push(n));
-            }
-          } catch (err) {}
-        }
-        const list = usable(hits);
-        if (list.length) return { el: best(list), via: c.via, multiple: list.length > 1 };
-      }
-      return nameFallback(roots);
-    };
-    const old = document.getElementById('__atgHl');
-    if (old) old.remove();
-    try {
-      const scopesNow = scopes();
-      scopesNow.forEach((s) => s.querySelectorAll('[data-atg-hl-hit]').forEach((e) => e.removeAttribute('data-atg-hl-hit')));
-    } catch (err) {}
-    const found = findEl();
-    if (!found.el) return found.reason ? found : fail('no-match');
-    const el = found.el;
-    if (typeof el.isConnected === 'boolean' && !el.isConnected) return fail('detached');
-    let r;
-    try { r = el.getBoundingClientRect(); } catch (err) { return fail('detached'); }
-    // 命中的元素盖章：宿主侧（与测试）可据此核对「高亮的到底是不是执行会点的那个」。
-    try { el.setAttribute('data-atg-hl-hit', '1'); } catch (err) {}
-    const done = { ok: true, via: found.via };
-    if (found.multiple) done.multiple = true;
-    window.__atgHighlight = done;
+function paintRegionSource(confirmClick = false): string {
+  return `
+    if (!visual.visible) return false;
+    const r = visual.rect;
+    if (![r.left, r.top, r.width, r.height].every(Number.isFinite)) return false;
+    if (r.right <= 0 || r.bottom <= 0 || r.left >= window.innerWidth || r.top >= window.innerHeight) return false;
+    // Do not replace an application's unrelated element with our private overlay id.
+    if (document.getElementById('__atgHl')) return false;
     const d = document.createElement('div');
     d.id = '__atgHl';
     d.setAttribute('data-atg-highlight', 'true');
     d.style.position = 'fixed';
     d.style.left = r.left + 'px';
     d.style.top = r.top + 'px';
-    d.style.width = Math.max(r.width, 4) + 'px';
-    d.style.height = Math.max(r.height, 4) + 'px';
+    d.style.width = r.width + 'px';
+    d.style.height = r.height + 'px';
+    d.style.boxSizing = 'border-box';
     d.style.border = '2px solid #3b82f6';
     d.style.background = 'rgba(59,130,246,0.2)';
     d.style.boxShadow = '0 0 0 2px rgba(59,130,246,0.55), 0 0 16px rgba(59,130,246,0.45)';
     d.style.borderRadius = '4px';
     d.style.pointerEvents = 'none';
     d.style.zIndex = '2147483646';
-    document.documentElement.appendChild(d);
-    return done;
+    ${confirmClick ? `
+      // A root overlay is behind a modal's top layer. Keep this frame inside that visible dialog.
+      const modal = Element.prototype.closest.call(el, 'dialog:modal');
+      if (modal && modal.getRootNode() !== document) return false;
+      (modal || document.documentElement).appendChild(d);
+      const drawn = d.getBoundingClientRect();
+      if (Math.abs(drawn.left - r.left) > 1 || Math.abs(drawn.top - r.top) > 1
+        || Math.abs(drawn.width - r.width) > 1 || Math.abs(drawn.height - r.height) > 1) {
+        d.remove(); return false;
+      }
+    ` : 'document.documentElement.appendChild(d);'}
+    return true;
+  `;
+}
+
+/** Evaluate on the exact Playwright recipient chosen by click dispatch, without resolving a second locator. */
+export const CLICK_HIGHLIGHT_PAINT = `(el) => {
+  ${HIGHLIGHT_CLEAR};
+  try {
+    if (!el || el.nodeType !== 1 || !el.isConnected) return false;
+    const visual = { visible: true, rect: el.getBoundingClientRect() };
+    ${paintRegionSource(true)}
+  } catch (_) { return false; }
+}`;
+
+/** Share the action resolver, including exact CSS captions, native input actions and open roots. */
+export function highlightPaintSource(loc: Locator | undefined | null): string {
+  const locator = loc ?? {};
+  const selectors = locatorSelectors(locator);
+  const via = locator.xpath ? 'xpath' : locator.css ? 'css' : locator.testId ? 'testId' :
+    selectors[0]?.via ?? (locator.name ? 'name' : 'text');
+  const paint = elementOperationSource(locator, `
+    if (!el || el.nodeType !== 1) return { ok: false, reason: 'no-match' };
+    let multiple = false;
+    if (!loc.css && !loc.xpath) {
+      // Exact captions beat substrings. An ancestor containing the same caption can only
+      // yield to its own descendant. Never mark the first of two independent controls.
+      const matches = roots.flatMap(root => [...root.querySelectorAll('*')].filter(matchesIdentity));
+      const exact = matches.filter(node =>
+        (!loc.name || (useFormName ? node.getAttribute('name') : nameOf(node)) === loc.name) &&
+        (!loc.text || textOf(node).trim() === loc.text));
+      const candidates = exact.length ? exact : matches;
+      el = candidates[0];
+      multiple = candidates.length > 1;
+      if (multiple) {
+        let area = Infinity;
+        for (const node of candidates) {
+          const box = node.getBoundingClientRect();
+          // An ancestor without layout may inherit all child text but cannot own a visible frame.
+          if (!(box.width > 0 && box.height > 0)) continue;
+          const size = box.width * box.height;
+          if (size < area || (size === area && el.contains(node))) {
+            area = size;
+            el = node;
+          }
+        }
+        if (!candidates.every(node => node.contains(el) || el.contains(node))) {
+          return { ok: false, reason: 'ambiguous' };
+        }
+      }
+    }
+    if (!el?.isConnected) return { ok: false, reason: 'detached' };
+    const visual = visualStateOf(el);
+    const painted = (() => { ${paintRegionSource()} })();
+    if (!painted) return { ok: false, reason: 'not-visible' };
+    if (!el.hasAttribute('data-atg-hl-hit')) {
+      el.setAttribute('data-atg-hl-hit', '1');
+      window.__atgHighlightHit = el;
+    }
+    return { ok: true, via: ${JSON.stringify(via)}, ...(multiple ? { multiple: true } : {}) };
+  `, { requireUnique: !!(locator.css || locator.xpath), scopedExactText: true });
+  return `(() => {
+    ${HIGHLIGHT_CLEAR};
+    try {
+      return window.__atgHighlight = (${paint});
+    } catch (error) {
+      const message = String(error);
+      const reason = message.includes('LOCATOR_EMPTY') ? 'no-locator' :
+        message.includes('LOCATOR_AMBIGUOUS') ? 'ambiguous' : 'evaluate-failed';
+      return window.__atgHighlight = { ok: false, reason };
+    }
   })()`;
 }

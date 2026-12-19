@@ -1,0 +1,31 @@
+:root {
+  color-scheme: light;
+  font: 16px/1.5 "Microsoft YaHei", system-ui, sans-serif;
+  color: #1d332d;
+  background: #f2f5f2;
+}
+* { box-sizing: border-box; }
+body { margin: 0; }
+header {
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: .8rem max(1rem, calc((100vw - 48rem) / 2));
+  background: #193e32;
+  color: #fff;
+}
+main { max-width: 50rem; margin: 1.2rem auto; padding: 0 1rem; }
+h1 { margin: 0 0 .65rem; font-size: 1.6rem; }
+h2 { margin: 0 0 .5rem; font-size: 1.1rem; }
+section, dialog { background: #fff; border: 1px solid #cbd6ce; border-radius: .4rem; padding: .85rem 1rem; }
+section { margin-bottom: .6rem; }
+form { display: inline-flex; align-items: center; flex-wrap: wrap; gap: .55rem; }
+input, button { font: inherit; border-radius: .25rem; padding: .35rem .75rem; }
+input { width: 10rem; max-width: 100%; border: 1px solid #67796e; }
+button { border: 1px solid #446856; background: #eff5ef; color: #1e4638; cursor: pointer; }
+button[type="submit"] { color: #fff; background: #285840; }
+button:disabled { color: #5a625c; border-color: #b5bdb7; background: #e7eae7; cursor: default; }
+p, ol { margin: .6rem 0 0; }
+p, footer { color: #41594b; }
+dialog::backdrop { background: rgb(27 44 34 / 35%); }
+dialog p { margin: .25rem 0 1rem; }

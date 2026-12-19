@@ -18,9 +18,9 @@ import { Recorder, type InteractionEvent, sameFillLocator, shouldKeepRecordingEv
 import { formatCoverage } from '../recorder/coverage';
 import { ScriptEditor, isAtomicGroup } from '../editor/editor';
 import { parseShotsMap, shotToBase64, shotToDataUrl } from '../script/io';
-import { SCRIPT_SCHEMA } from '../types/step';
+import { DEFAULT_WAIT_UNTIL_TIMEOUT_MS, isLeafStep, isPureTimer, SCRIPT_SCHEMA, stepLocator } from '../types/step';
 import { CfgView, SHOT_HINT_NONE } from './cfg-view';
-import { TYPE_LABEL, describeLocator, describeStepBrief } from './step-label';
+import { TYPE_LABEL, atomicGroupName, compactLabel, describeLocator, describeStepBrief, stepAssertion } from './step-label';
 import { mapHighlightRect, viewportFromRect } from './highlight-map';
 import {
   createStore,
@@ -34,10 +34,13 @@ import {
   type VersionStore,
 } from '../script/version-store';
 import { VersionPanel } from './version-panel';
-import { WORDMARK_TEXT, mountWordmark } from './wordmark';
+import { WORDMARK_TEXT } from './wordmark';
+import type { SessionSnapshot, SharedRun } from '../session/shared-state';
+import type { RunResult } from '../types/run';
+import type { RunSceneOptions } from '../session/kernel-adapter';
 
 /** 回放结果（与 cli.CliResult 同构，但由内核产生，UI 壳不依赖 cli 模块）。 */
-export type PlaybackResult = { ok: boolean; failedStepId?: string };
+export type PlaybackResult = RunResult;
 
 /**
  * 逐步高亮截图计划：stepId → 该步截图参数。随 playback 一起交给内核，
@@ -49,7 +52,7 @@ export type PlaybackResult = { ok: boolean; failedStepId?: string };
  *
  * 必须 JSON 可序列化：UiKernel 会被 WsKernel 跨 WebSocket 实现。
  */
-export type StepShotPlan = Record<string, { highlight?: Locator; target?: string }>;
+export type StepShotPlan = Record<string, RunSceneOptions>;
 
 /** 预演单步结论。**只有两种**：找到了 / 当前状态下不存在。后者不是失败。 */
 export type DryRunOutcome = 'found' | 'notYetPresent';
@@ -76,6 +79,26 @@ type ManualStepType = 'wait' | 'waitUntil' | 'assert';
 
 /** 详情/打包簇出现与消失的时长，与 index.html 的 180ms 动画对齐。 */
 const UI_MOTION_MS = 180;
+
+/** 静态线形图标不参与可访问名称，也不替代按钮文案。 */
+function workbenchIcon(action: string, className = 'ui-shell-action-icon'): SVGSVGElement {
+  const paths: Record<string, string> = {
+    flow: 'M5 19L12 5L19 19M12 5L18 3M8 19a3 3 0 1 1-6 0a3 3 0 1 1 6 0M15 5a3 3 0 1 1-6 0a3 3 0 1 1 6 0M22 19a3 3 0 1 1-6 0a3 3 0 1 1 6 0',
+    'toggle-record': 'M21 12a9 9 0 1 1-18 0a9 9 0 1 1 18 0M15 12a3 3 0 1 1-6 0a3 3 0 1 1 6 0',
+    'run-all': 'M7 4L20 12L7 20Z',
+    import: 'M12 3V15M7 10L12 15L17 10M4 15V21H20V15',
+    export: 'M12 16V3M7 8L12 3L17 8M4 15V21H20V15',
+    clear: 'M4 6H20M9 6V3H15V6M6 6L7 21H17L18 6M10 10V17M14 10V17',
+  };
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24'); svg.setAttribute('aria-hidden', 'true');
+  svg.setAttribute('class', className); svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor'); svg.setAttribute('stroke-width', '1.7');
+  svg.setAttribute('stroke-linecap', 'round'); svg.setAttribute('stroke-linejoin', 'round');
+  const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+  path.setAttribute('d', paths[action] ?? ''); svg.appendChild(path);
+  return svg;
+}
 
 // 运行态类型定义已迁至 `src/types/step.ts`（与 StepType/ControlKind 同处真相源），
 // 因同级视图组件 cfg-view 也需要它，从 shell 引入会形成"子组件反向依赖编排者"。
@@ -114,28 +137,32 @@ export type UiShellOptions = {
   enableVersionPanel?: boolean;
 };
 
-// TYPE_LABEL / describeLocator 已收敛到 ./step-label（与 CFG 视图共用同一份文案真相源）。
+/** Keep the original identifier or error available for diagnosis, outside the everyday description. */
+function technicalDetails(label: string, value: string): HTMLDetailsElement {
+  const details = document.createElement('details');
+  details.className = 'ui-shell-locator-path';
+  const summary = document.createElement('summary');
+  summary.textContent = label;
+  const code = document.createElement('code');
+  code.textContent = value;
+  details.append(summary, code);
+  return details;
+}
 
-/** 把一条 step 转成用户友好的单行描述。 */
-function describeStep(step: Step): string {
-  const verb = TYPE_LABEL[step.type] ?? step.type;
-  const target = step.target ? ` @${step.target}` : '';
-  const loc = describeLocator(step.locator);
-  let param = '';
-  if (step.type === 'assert' && step.params?.assertion) {
-    const a = step.params.assertion;
-    const kind = assertionKindLabel(a.kind);
-    const val = a.value !== undefined ? ` "${a.value}"` : '';
-    const wait = a.waitMs ? ` (等${a.waitMs}ms)` : '';
-    param = ` ${kind}${val}${wait}`;
-  } else {
-    param =
-      step.params?.value !== undefined ? ` → "${step.params.value}"`
-      : step.params?.optionText !== undefined ? ` → "${step.params.optionText}"`
-      : step.params?.durationMs !== undefined ? ` ${step.params.durationMs}ms`
-      : '';
-  }
-  return `${verb} ${loc}${param}${target}`.trim();
+/** 沿用已导入条件所在字段，避免编辑低优先级副本导致执行结果仍是旧条件。 */
+function assertionEditPatch(step: Step, assertion: Assertion): Partial<Step> {
+  return step.type !== 'waitUntil' && step.expect !== undefined
+    ? { expect: assertion } : { params: { ...step.params, assertion } };
+}
+
+/** 配图单独同步；执行结果只能归属于同一份应用/步骤稿，不能借旧 run 给改稿着色。 */
+function scriptEvidenceKey(script: Script): string {
+  return JSON.stringify({ app: script.app, steps: script.steps });
+}
+
+/** A session may publish updated preview images without replacing the editable document. */
+function sharedDraftKey({ shots: _shots, ...draft }: Script): string {
+  return JSON.stringify(draft);
 }
 
 /** 断言序号计数器（生成稳定唯一 id）。 */
@@ -146,7 +173,7 @@ let assertSeq = 0;
  * 标签、选择菜单、详情区显隐全部跟随。OCP：扩展而非在调用处堆 if-else。
  *
  * - needsValue：要不要填「期望值」；`multiline` 时用 textarea（提示词是一段话）。
- * - promptOnly：值字段的标签与占位（visionPrompt 填的是提示词，不是"期望值"）。
+ * - valueLabel / valuePlaceholder：值字段的标签与占位（visionPrompt 填的是提示词，不是"期望值"）。
  * - showsPick：要不要显示「在软件中点选」；判整张截图的不点选。
  */
 export type AssertionKindSpec = {
@@ -172,10 +199,10 @@ export const ASSERTION_KINDS: AssertionKindSpec[] = [
     kind: 'textContains', label: '值包含内容', needsValue: true,
     help: '有点选则只搜该节点文本；无点选则搜整页（如点击后弹出）',
   },
-  { kind: 'titleIs', label: '值等于特定值', needsValue: true, showsPick: false },
+  { kind: 'titleIs', label: '窗口标题等于', needsValue: true, showsPick: false },
   { kind: 'urlMatches', label: 'URL 匹配', needsValue: true, showsPick: false },
   { kind: 'elementVisibleInViewport', label: '元素在视口内可见', needsValue: false },
-  { kind: 'screenshotMatches', label: '截图匹配', needsValue: false, showsPick: false },
+  { kind: 'screenshotMatches', label: '截图匹配', valueLabel: '基线名称', needsValue: true, showsPick: false },
   { kind: 'expr', label: '表达式成立', needsValue: true, showsPick: false },
   {
     kind: 'visionPrompt',
@@ -219,7 +246,7 @@ export function assertionKindLabel(kind: AssertionKind): string {
  */
 function pickFieldFor(step: Step): 'assertion-locator' | 'condition-locator' | undefined {
   if (step.control?.kind === 'if') return 'condition-locator';
-  if (step.type === 'waitUntil' || step.type === 'assert') return 'assertion-locator';
+  if (step.type === 'waitUntil' || step.type === 'assert' || step.expect) return 'assertion-locator';
   return undefined;
 }
 
@@ -228,7 +255,7 @@ function asAtomicGroup(step: Step): Step {
   if (step.control) return step;
   return {
     ...step,
-    control: { kind: 'sequence', name: describeStepBrief(step) },
+    control: { kind: 'sequence', name: atomicGroupName(step) },
   };
 }
 
@@ -252,7 +279,7 @@ function pngBase64(buf: unknown): string {
  * UI 只给人可编辑的常用几类，避免把不适用的人工选项塞给用户。
  *
  * visionPrompt 在此列：它是给人用的（填一句提示词即可），不像 expr 那样要写代码。
- * 由 ASSERTION_KINDS 过滤而来，新增类型只要标了 ui:true 就自动进菜单。
+ * 由 UI_EDITABLE_KINDS 选出可新增的类型，导入的其他类型在对应表单中保留。
  */
 const ASSERTION_UI_KINDS: { value: AssertionKind; label: string }[] = ASSERTION_KINDS
   .filter((k) => UI_EDITABLE_KINDS.includes(k.kind))
@@ -305,7 +332,7 @@ function defaultGroupName(kind: 'sequence' | 'if' | 'while'): string {
 
 /** 补拍/录制高亮用的 locator：步骤自身 → 断言 → 选择组条件。 */
 function shotLocatorOf(step: Step): Locator | undefined {
-  const loc = step.locator ?? step.params?.assertion?.locator ?? step.control?.condition?.locator;
+  const loc = stepLocator(step);
   return locatorIsPresent(loc) ? loc : undefined;
 }
 
@@ -422,6 +449,8 @@ export class UiShell {
   private motionTimer: ReturnType<typeof setTimeout> | undefined;
   /** 详情叠加层是否打开。点节点默认只查看截图；点「编辑」才打开。 */
   private detailOpen = false;
+  /** 表单草稿仅供当前编辑，关闭丢弃，确定时才更新 Script。 */
+  private editorDraft?: Step;
   /** 点选/框选后流图主栏；点空白后截图主栏。录制中始终流图主栏。 */
   private cfgPrimary = false;
   /** 舞台当前预览的 stepId（悬停可切，离开不撤回）。 */
@@ -430,8 +459,10 @@ export class UiShell {
   private previewFromHover = false;
   /** 刚保存成功：给详情一条可见确认，避免点了保存像没反应。 */
   private saveNotice = false;
+  private saveNoticeTimer?: number;
   /** 插入菜单展开态：点击「插入步骤」切换，决定是否渲染 4 类子菜单。 */
   private insertMenuOpen = false;
+  private insertAtEnd = false;
   /** Git 版本面板是否挂载（可选插件，默认隐藏）。 */
   private enableVersionPanel: boolean;
   /** 顶部提示横幅文本（演示模式说明 / 未连接真机录制警告）。render 会据此重建，故不会被后续 render 冲掉。 */
@@ -440,6 +471,10 @@ export class UiShell {
   private bannerDemo = false;
   /** 每步一张靶机截图（不进 Step JSON）。key = step.id。 */
   private stepShots = new Map<string, { png: string; rect?: VisualRect }>();
+  private invalidatedShots = new Map<string, string>();
+  private missingRunShots = new Set<string>();
+  private stepHasRegion = new Map<string, boolean>();
+  private renderedScriptKey?: string;
 
   // ---- 嵌入式点选录制（spec §2.3）----
   /** 当前是否处于点选态（waitUntil/assert/选择组条件共用一套）。 */
@@ -449,10 +484,10 @@ export class UiShell {
   /** 'pick' 事件回调：把靶机点到的完整 locator 写回当前编辑步骤。 */
   private onPick = (data: unknown): void => {
     // 跨 WS 边界兜底：不依赖解构默认值，显式 ?? {}（§4.1）。
-    const d = (data ?? {}) as { locator?: Locator };
+    const d = (data ?? {}) as { locator?: Locator; targetId?: string };
     const loc = d.locator;
     if (!loc) return;
-    this.applyPick(loc);
+    this.applyPick(loc, d.targetId);
   };
 
   /**
@@ -462,6 +497,9 @@ export class UiShell {
   private onLoadScript = (data: unknown): void => {
     try {
       this.loadScript(data);
+      if (this.connected && this.externalMode === 'idle') void this.backfillStepShots();
+      // load-script 后紧随同稿 session-state，不能重复导入而作废正在补拍的请求。
+      this.sharedScriptKey = sharedDraftKey(this.script);
     } catch (err) {
       this.setBanner(`无法载入脚本：${err instanceof Error ? err.message : String(err)}`);
     }
@@ -523,12 +561,16 @@ export class UiShell {
     });
     // 常驻：对话/MCP 经桥推入脚本时立刻画 CFG。导入按钮仍是另一条用户路径。
     this.kernel.on?.('load-script', this.onLoadScript);
+    this.kernel.on?.('session-state', this.onSessionState);
+    this.kernel.on?.('step-progress', this.onExternalProgress);
+    this.kernel.on?.('transport-close', this.onTransportClose);
   }
 
   /** 统一动作分发（操作栏 / 插入菜单 / 建组按钮的 data-action 均走此）。 */
   private handleAction(action: string, el: HTMLElement): void {
     switch (action) {
       case 'insert':
+        if (!this.insertMenuOpen) this.insertAtEnd = !this.selectedStepId;
         this.insertMenuOpen = !this.insertMenuOpen;
         this.render();
         break;
@@ -622,14 +664,14 @@ export class UiShell {
       case 'run-all':
         if (!this.connected) {
           this.runNoticeText = '未连接靶机，无法运行';
-          this.lastFailedStepId = undefined;
+          this.stoppedStep = undefined;
           this.render();
           break;
         }
         void this.runAll().catch((err) => {
           const msg = err instanceof Error ? err.message : String(err);
           this.runNoticeText = `运行失败：${msg}`;
-          this.lastFailedStepId = undefined;
+          this.stoppedStep = undefined;
           this.render();
         });
         break;
@@ -639,7 +681,7 @@ export class UiShell {
       case 'clear':
         if (this.script.steps.length === 0) break;
         if (typeof window !== 'undefined' && !window.confirm('确定清空全部步骤？此操作不能撤销。')) break;
-        [...this.getScript().steps].forEach((st) => this.removeStep(st.id));
+        this.importScript(JSON.stringify({ ...this.script, steps: [], shots: {} }));
         break;
       default:
         break;
@@ -647,19 +689,24 @@ export class UiShell {
   }
 
   /** 运行进度处理（每次 runAll 订阅，finally 退订，避免多次运行回调叠加）。 */
-  private sawProgress = false;
   private onProgress = (data: unknown): void => {
     // 跨 WS 边界兜底：不依赖解构默认值，显式 ?? {}（§4.1 清单 1）。
     const d = (data ?? {}) as Partial<StepProgressEvent>;
     const stepId = d.stepId;
     const status = d.status;
+    const runId = (data as { runId?: string } | null)?.runId;
+    if (runId && this.activeRunId && runId !== this.activeRunId) return;
     if (!stepId || !status) return;
-    this.sawProgress = true;
-    // 该步的高亮截图由内核在执行该步之前拍好随事件下发（跨 WS 边界：null 当没有，不靠默认值）。
-    const shot = (d as { shot?: unknown }).shot;
-    const fresh = typeof shot === 'string' && shot.length > 0;
-    if (fresh) this.storedStepShot(stepId, shot as string);
-    if (fresh || status === 'running') this.showStoredShot(stepId);
+    // 运行中先展示桥端预拍；同一次运行结束后的共享现场优先。
+    if (status === 'running' && typeof d.shot === 'string' && d.shot) {
+      this.shotRequests.delete(stepId);
+      this.storedStepShot(stepId, d.shot);
+    }
+    if (status === 'running') {
+      this.previewStepId = stepId;
+      this.previewFromHover = false;
+      this.showStoredShot(stepId);
+    }
     this.setStepStatus(stepId, status);
   };
 
@@ -669,6 +716,7 @@ export class UiShell {
    */
   private storedStepShot(stepId: string, png: string): void {
     this.stepShots.set(stepId, { png });
+    this.invalidatedShots.delete(stepId);
     this.cfgView?.setShot(stepId, true);
   }
 
@@ -681,17 +729,167 @@ export class UiShell {
 
   isConnected(): boolean { return this.connected; }
   isRecording(): boolean { return this.recording; }
+  private running = false;
+  private sharedSnapshot?: SessionSnapshot;
+  private externalMode: SessionSnapshot['mode'] = 'idle';
+  private activeRunId?: string;
+  private completedRunId?: string;
+  private sharedScriptKey?: string;
+  private sharedRunMatchesScript = false;
+  private sharedFailure?: SharedRun['failure'];
+  /** 换稿或开始执行后，停止上一份共享草稿的逐步观察。 */
+  private shotBackfillGen = 0;
+  private captureGeneration = 0;
+
+  /** End local capture without discarding its received draft or requesting another remote action. */
+  private endDisconnectedCapture(): boolean {
+    const wasRecording = this.recording || this.recordingStopping;
+    if (!wasRecording && !this.pickMode) return false;
+    this.captureGeneration += 1;
+    this.recording = false;
+    this.recordingStopping = false;
+    this.recordingStart = undefined;
+    this.pickMode = false;
+    this.pickTarget = undefined;
+    this.kernel.off?.('recording', this.onRecordingPush);
+    this.kernel.off?.('pick', this.onPick);
+    this.bannerDemo = false;
+    this.bannerText = wasRecording
+      ? '调试连接已断开，录制已停止。已保留收到的步骤；尾部未取回，录制可能不完整，请核对后再运行。'
+      : '调试连接已断开，点选已取消；请明确重新连接后再点选。';
+    return true;
+  }
+
+  private onTransportClose = (): void => {
+    this.endDisconnectedCapture();
+    this.connected = false;
+    this.recording = false;
+    this.recordingStopping = false;
+    this.pickMode = false;
+    this.pickTarget = undefined;
+    this.kernel.off?.('recording', this.onRecordingPush);
+    this.kernel.off?.('pick', this.onPick);
+    this.shotRequests.clear();
+    this.runNoticeText = '连接已断开，已发送操作的执行结果未确认；请重新连接核实，勿自动重试。';
+    this.render();
+  };
+
+  private onExternalProgress = (data: unknown): void => {
+    const event = data as { runId?: string } | null;
+    if (this.running || !event?.runId || event.runId !== this.activeRunId || this.sharedSnapshot?.run?.kind !== 'script') return;
+    if (this.externalMode !== 'running' || this.sharedSnapshot.run.status !== 'running') return;
+    if (!this.sharedRunMatchesScript) return;
+    this.onProgress(data);
+  };
+
+  private onSessionState = (raw: unknown): void => {
+    const snapshot = raw as SessionSnapshot | null;
+    if (!snapshot?.sessionId || typeof snapshot.revision !== 'number' || !Array.isArray(snapshot.targets)) return;
+    if (this.sharedSnapshot?.sessionId === snapshot.sessionId && snapshot.revision < this.sharedSnapshot.revision) return;
+    const previousRun = this.sharedSnapshot?.run;
+    this.sharedSnapshot = snapshot;
+    this.connected = snapshot.connected;
+    if (!snapshot.connected && this.endDisconnectedCapture()) {
+      this.externalMode = snapshot.mode;
+      this.render(); return;
+    }
+    const run = snapshot.run;
+    if (this.running) {
+      this.externalMode = snapshot.mode;
+      this.retireMissingRunShots(snapshot);
+      if (snapshot.script) this.hydrateShots(parseShotsMap(snapshot.script), snapshot.script);
+      if (run?.status === 'running') {
+        this.activeRunId = run.id;
+        if (snapshot.script) this.sharedScriptKey = sharedDraftKey(snapshot.script);
+      }
+      if (run?.kind === 'script' && run.id === this.activeRunId && run.status !== 'running') {
+        this.sharedFailure = run.failure;
+        this.applySharedRunNotice(run);
+        this.syncRunNotice();
+      }
+      this.syncActivityControls(); return;
+    }
+    if (this.recording || this.pickMode || this.recordingStopping) { this.syncActivityControls(); return; }
+    const newRun = !!run && run.id !== this.activeRunId;
+    const scriptKey = snapshot.script ? sharedDraftKey(snapshot.script) : undefined;
+    this.externalMode = 'idle';
+    if (snapshot.script && ((scriptKey !== this.sharedScriptKey && scriptKey !== sharedDraftKey(this.script)) || (newRun && run?.kind === 'script'))) {
+      this.importScript(JSON.stringify(snapshot.script));
+      // 刷新恢复尚未运行的 Agent 草稿可补图；已运行稿的缺图不能用后来的软件状态冒充。
+      if (!run && snapshot.mode === 'idle' && snapshot.connected) void this.backfillStepShots();
+    }
+    this.externalMode = snapshot.mode;
+    if (snapshot.script) {
+      this.sharedScriptKey = scriptKey;
+      this.retireMissingRunShots(snapshot);
+      this.hydrateShots(parseShotsMap(snapshot.script), snapshot.script);
+    }
+    if (run) this.activeRunId = run.id;
+    const runMatchesScript = !!snapshot.script && scriptEvidenceKey(snapshot.script) === scriptEvidenceKey(this.script);
+    this.sharedRunMatchesScript = runMatchesScript;
+    // Idle revisions, probe activity and an already displayed terminal result only update
+    // connection/activity chrome. The inspector owns its live native inputs until Save or Cancel.
+    if (run?.kind !== 'script' || !runMatchesScript ||
+        (run.status !== 'running' && previousRun?.id === run.id && previousRun.status === run.status && this.completedRunId === run.id)) {
+      this.syncActivityControls();
+      return;
+    }
+    this.stepStatus.clear();
+    for (const [id, status] of Object.entries(run.steps)) this.stepStatus.set(id, status);
+    if ((run.status === 'passed' || run.status === 'failed') && run.result) {
+      this.applyRunSummary(run.result, run.fromStepId);
+    }
+    if (run.status !== 'running' && this.completedRunId !== run.id) {
+      this.applySharedRunNotice(run);
+    }
+    this.render();
+    if (run.status !== 'running' && run.failure) this.applySharedFailure(run.failure);
+  };
+  private recordingStopping = false;
+  private recordingStart?: Promise<void>;
+
+  /** Keep the stopping position and the server's assessment together across later renders. */
+  private applySharedRunNotice(run: SharedRun): void {
+    this.completedRunId = run.id;
+    const id = run.result?.failedStepId;
+    this.stoppedStep = id ? { id, failed: run.status === 'failed' } : undefined;
+    const detail = run.error ?? run.result?.error;
+    this.runNoticeText = run.status === 'unknown' ? `执行结果未确认：${detail ?? '请核实软件当前状态，勿自动重试。'}`
+      : run.status === 'failed' && detail ? `运行中断：${detail}` : undefined;
+  }
+
+  /** Keep native controls in sync without rebuilding the CFG during progress events. */
+  private syncActivityControls(): void {
+    this.syncConnectionHeader();
+    const editingLocked = this.running || this.externalMode !== 'idle' || this.pickMode || this.recordingStopping;
+    const edits = new Set(['insert', 'insert-type', 'import', 'clear', 'remove', 'save-edit', 'wrap-sequence', 'wrap-if', 'wrap-while', 'pack-choice', 'unpack', 'add-else', 'remove-else']);
+    for (const button of this.mount.querySelectorAll<HTMLButtonElement>('button[data-action]')) {
+      const action = button.dataset.action;
+      if (action === 'run-all') button.disabled = this.running || this.externalMode !== 'idle' || this.recording || this.pickMode || this.recordingStopping;
+      else if (action === 'toggle-record') button.disabled = this.running || this.externalMode !== 'idle' || this.pickMode || this.recordingStopping || (!this.connected && !this.recording);
+      else if (action === 'pick') button.disabled = this.running || this.externalMode !== 'idle' || this.recording || this.recordingStopping || !this.connected || !this.kernel.startPick || !this.kernel.cancelPick;
+      else if (action && edits.has(action)) button.disabled = editingLocked;
+    }
+    for (const field of this.mount.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>('[data-edit-field], [data-import-file], [data-target-select]')) {
+      field.disabled = editingLocked || (field.hasAttribute('data-target-select') && this.recording);
+    }
+  }
   getScript(): Script { return this.script; }
 
   // ---- 连接 ----
 
   async connect(opts?: ConnectOptions): Promise<void> {
+    const wasMounted = this.mount.isConnected;
     await this.kernel.connect(opts);
-    this.connected = true;
-    this.runNoticeText = undefined;
-    this.render();
-    // 刻意不补拍：截图只跟执行走（执行到某步、执行该步之前拍），
-    // 连接时靶机还在初始状态，那时拍第 N 步只能拍到一张没有该元素的误导性图。
+    if (wasMounted && !this.mount.isConnected) return;
+    this.connected = this.sharedSnapshot?.connected ?? this.kernel.getConnectionState?.().connected ?? true;
+    // Initial connection can finish after a restored terminal snapshot; retain its execution evidence.
+    if (!this.sharedSnapshot?.run || this.sharedSnapshot.run.status === 'running') {
+      this.runNoticeText = undefined;
+      this.syncRunNotice();
+    }
+    if (this.mount.querySelector('[data-header]')) this.syncActivityControls();
+    else this.render();
   }
 
   async disconnect(): Promise<void> {
@@ -702,9 +900,8 @@ export class UiShell {
 
   // ---- 录制 ----
 
-  /** 实时录制事件指纹缓存（去重用，避免 stopRecording 拉回与实时推送重复插入）。
-   * 用事件内容指纹而非 step.id：实时 emit 与 stop 拉回的同源事件 id 不同但内容一致。 */
-  private recordedKeys = new Set<string>();
+  /** Each entry represents one occurrence, so equal clicks stay separate across live/stop handoff. */
+  private recordedHistory: Array<{ event: InteractionEvent; stepId: string }> = [];
   private eventKey(ev: InteractionEvent): string {
     // fill 指纹不含 value：同一框连续输入要就地更新，不能因 n→nihao 被当成新步。
     if (ev.type === 'fill') return JSON.stringify({ t: ev.type, l: ev.locator, tg: ev.target });
@@ -717,22 +914,28 @@ export class UiShell {
   };
 
   async startRecording(): Promise<void> {
+    if (this.running || this.externalMode !== 'idle' || this.pickMode) { this.setBanner('当前正在运行或点选，请结束后再录制。'); return; }
+    if (this.recording || this.recordingStopping) return;
+    const generation = ++this.captureGeneration;
     // 先进入录制态并立刻渲染（spec §2.2：顶部 ● 录制中、按钮改「停止录制」），
     // 再 await 内核。否则 WS 往返期间界面毫无变化，用户不知道有没有开始。
     this.recorder.reset();
-    this.recordedKeys.clear();
+    this.recordedHistory = [];
     this.kernel.off?.('recording', this.onRecordingPush);
     this.kernel.on?.('recording', this.onRecordingPush);
     this.recording = true;
     this.bannerText = '';
     this.render();
     try {
-      await this.kernel.startRecording();
+      this.recordingStart = Promise.resolve(this.kernel.startRecording());
+      await this.recordingStart;
     } catch (e) {
+      if (generation !== this.captureGeneration) return;
       this.recording = false;
       this.kernel.off?.('recording', this.onRecordingPush);
       const msg = e instanceof Error ? e.message : String(e);
       this.setBanner(`录制失败：尚未连接靶机（${msg}）。请先启动软件调试端口，刷新页面后再试。`);
+      this.render();
     }
   }
 
@@ -741,21 +944,31 @@ export class UiShell {
   setBanner(text: string, demo = false): void {
     this.bannerText = text;
     this.bannerDemo = demo;
-    this.render();
+    if (this.mount.querySelector('[data-header]')) this.syncBanner();
+    else this.render();
+  }
+
+  private syncBanner(): void {
+    const old = this.mount.querySelector<HTMLElement>('[data-banner]');
+    if (!this.bannerText) { old?.remove(); return; }
+    const bar = old ?? document.createElement('div');
+    bar.className = 'ui-shell-banner' + (this.bannerDemo ? ' banner--demo' : '');
+    bar.dataset.banner = 'true';
+    bar.textContent = this.bannerText;
+    if (!old) this.mount.querySelector('[data-app-field]')?.after(bar);
   }
 
   /** 实时事件回调：转 Step 并增量插入脚本与 DOM（不重渲染全列表）。 */
   private onRecordingEvent(ev: InteractionEvent): void {
     // 点选子模式优先：这次点击是给表单填 locator，不得写成普通录制步（spec §2.3）。
-    if (this.pickMode) return;
+    if (this.pickMode || !this.recording) return;
     if (!shouldKeepRecordingEvent(ev.locator ? { ...ev, locator: ev.locator } : ev)) return;
     if (ev.type === 'fill') {
       const last = this.lastRecordedLeaf();
-      if (last?.type === 'fill' && sameFillLocator(last.locator, ev.locator)) {
-        this.script = ScriptEditor.updateNested(this.script, last.id, {
-          params: { ...last.params, value: ev.params?.value },
-          control: { kind: 'sequence', name: describeStepBrief({ ...last, params: { ...last.params, value: ev.params?.value } }) },
-        });
+      const previous = this.recordedHistory[this.recordedHistory.length - 1];
+      if (last?.type === 'fill' && previous?.stepId === last.id && last.target === ev.target && sameFillLocator(last.locator, ev.locator)) {
+        previous.event = ev;
+        this.updateRecordedFill(last, ev);
         this.cfgView?.update(this.script);
         this.syncAllCfgShots();
         void this.captureStepShot(last.id, shotLocatorOf(last), ev.target);
@@ -763,16 +976,15 @@ export class UiShell {
         return;
       }
       const step = asAtomicGroup(this.recorder.toSingleStep(ev));
+      this.recordedHistory.push({ event: ev, stepId: step.id });
       this.script = ScriptEditor.insert(this.script, step);
       this.appendStepEl(step);
       void this.captureStepShot(step.id, shotLocatorOf(step), ev.target);
       this.selectStep(step.id);
       return;
     }
-    const key = this.eventKey(ev);
-    if (this.recordedKeys.has(key)) return;
-    this.recordedKeys.add(key);
     const step = asAtomicGroup(this.recorder.toSingleStep(ev));
+    this.recordedHistory.push({ event: ev, stepId: step.id });
     this.script = ScriptEditor.insert(this.script, step);
     this.appendStepEl(step);
     void this.captureStepShot(step.id, shotLocatorOf(step), ev.target);
@@ -789,31 +1001,69 @@ export class UiShell {
     return last;
   }
 
+  /** A later fill replaces the recorded value, including when the edit produced a valueless draft. */
+  private updateRecordedFill(step: Step, event: InteractionEvent): void {
+    const params = { ...step.params };
+    if (event.params?.value === undefined) delete params.value;
+    else params.value = event.params.value;
+    this.script = ScriptEditor.updateNested(this.script, step.id, {
+      params,
+      control: { ...step.control, kind: 'sequence', name: atomicGroupName({ ...step, params }) },
+    });
+  }
+
   async stopRecording(): Promise<void> {
-    this.kernel.off?.('recording', this.onRecordingPush);
-    const events = await this.kernel.stopRecording();
-    const wasRecording = this.recording;
-    this.recording = false;
-    // 仅当确实处于录制态才消费事件，避免脏数据（如 __recBuf 残留、
-    // 或误调用 stop 而内核恰好返回缓存事件）被误插入脚本。
-    if (wasRecording && events.length > 0) {
-      for (const ev of events) {
-        if (ev.type === 'fill') {
-          this.onRecordingEvent(ev);
-          continue;
+    if (this.recordingStopping) return;
+    if (!this.recording) {
+      if (!this.running && !this.pickMode) {
+        await this.kernel.stopRecording();
+        void this.reportRecordingCoverage();
+      }
+      return;
+    }
+    this.recordingStopping = true;
+    const generation = this.captureGeneration;
+    this.syncActivityControls();
+    try {
+      await this.recordingStart;
+      if (generation !== this.captureGeneration) return;
+      this.kernel.off?.('recording', this.onRecordingPush);
+      const events = await this.kernel.stopRecording();
+      if (generation !== this.captureGeneration) return;
+      const wasRecording = this.recording;
+      // 仅当确实处于录制态才消费事件，避免脏数据（如 __recBuf 残留、
+      // 或误调用 stop 而内核恰好返回缓存事件）被误插入脚本。
+      if (wasRecording && events.length > 0) {
+        const history = events.filter(shouldKeepRecordingEvent);
+        const aligned = history.length >= this.recordedHistory.length
+          && this.recordedHistory.every((entry, i) => this.eventKey(entry.event) === this.eventKey(history[i]));
+        if (aligned) {
+          // Only the last live fill can acquire a newer final value during the last drain.
+          const last = this.recordedHistory[this.recordedHistory.length - 1];
+          const final = history[this.recordedHistory.length - 1];
+          if (last?.event.type === 'fill' && last.event.params?.value !== final?.params?.value) {
+            const step = this.findStep(last.stepId);
+            if (step) this.updateRecordedFill(step, final);
+          }
+          for (const event of history.slice(this.recordedHistory.length)) this.onRecordingEvent(event);
+        } else {
+          this.bannerText = '录制历史不一致，已保留实时步骤；请核对本次录制，勿直接视为完整脚本。';
         }
-        const key = this.eventKey(ev);
-        if (this.recordedKeys.has(key)) continue;
-        this.recordedKeys.add(key);
-        const step = asAtomicGroup(this.recorder.toSingleStep(ev));
-        this.script = ScriptEditor.insert(this.script, step);
-        void this.captureStepShot(step.id, shotLocatorOf(step), ev.target);
+      }
+      this.recording = false;
+      this.render(); // 停止后全量刷新，保证一致
+      void this.reportRecordingCoverage();
+    } catch (error) {
+      if (generation !== this.captureGeneration) return;
+      this.recording = false;
+      this.setBanner(`停止录制失败，远端结果未确认：${error instanceof Error ? error.message : String(error)}`);
+      this.render();
+    } finally {
+      if (generation === this.captureGeneration) {
+        this.recordingStopping = false;
+        this.syncActivityControls();
       }
     }
-    this.render(); // 停止后全量刷新，保证一致
-    // 漏了要响：录制结束时报覆盖率结论（未注入的窗口、被丢弃的交互在这里点名）。
-    // 只进诊断日志、不弹窗——录制过程中不打断用户，也不新增 UI 元素。
-    void this.reportRecordingCoverage();
   }
 
   /** 把上一次录制的覆盖率结论打到诊断日志；内核不支持对账时静默跳过。 */
@@ -830,9 +1080,9 @@ export class UiShell {
 
   // ---- 编辑（不可变，委托 ScriptEditor）----
 
-  insertStep(step: Step, index?: number): void {
+  insertStep(step: Step, index?: number, afterStepId?: string): void {
     const wrapped = asAtomicGroup(step);
-    this.script = ScriptEditor.insert(this.script, wrapped, index);
+    this.script = afterStepId ? ScriptEditor.insertAfter(this.script, afterStepId, wrapped) : ScriptEditor.insert(this.script, wrapped, index);
     this.detailOpen = true;
     this.cfgPrimary = true;
     this.render();
@@ -883,6 +1133,7 @@ export class UiShell {
    * 挂在 mount 内的独立片段 [data-edit-area]，不占用步骤列表 DOM。
    */
   private renderEditArea(step: Step): void {
+    if (this.editorDraft?.id === step.id) step = this.editorDraft;
     const pane = this.mount.querySelector('[data-detail]') as HTMLElement | null;
     if (!pane) return;
     pane.innerHTML = '';
@@ -896,7 +1147,7 @@ export class UiShell {
     pane.appendChild(close);
     const paneTitle = document.createElement('div');
     paneTitle.className = 'ui-shell-pane-title';
-    paneTitle.textContent = '详情 / 编辑';
+    paneTitle.textContent = `编辑${TYPE_LABEL[step.type] ?? '步骤'}`;
     pane.appendChild(paneTitle);
 
     const scroll = document.createElement('div');
@@ -911,7 +1162,7 @@ export class UiShell {
 
     const title = document.createElement('div');
     title.className = 'ui-shell-edit-title';
-    title.textContent = `编辑步骤：${describeStep(step)}`;
+    title.textContent = `编辑步骤：${describeStepBrief(step)}`;
     area.appendChild(title);
 
     const pickField = pickFieldFor(step);
@@ -946,28 +1197,37 @@ export class UiShell {
       if (step.locator.role) {
         area.appendChild(this.editField(step, 'locator.role', '定位角色(role)', step.locator.role));
       }
-      const path = document.createElement('details');
-      path.className = 'ui-shell-locator-path';
-      path.setAttribute('data-locator-path', 'true');
-      const sum = document.createElement('summary');
-      sum.textContent = '完整 css 路径';
-      path.appendChild(sum);
-      path.appendChild(this.editField(step, 'locator.css', 'css', step.locator.css ?? ''));
-      area.appendChild(path);
+      area.appendChild(this.renderLocatorPaths(step, step.locator, 'locator'));
     }
     // 参数：fill/select 的 value、wait 的 durationMs、waitUntil/assert 的 timeoutMs。
-    const val = step.params?.value ?? step.params?.optionText;
-    if (val !== undefined) {
-      area.appendChild(this.editField(step, 'params.value', '输入值(value)', val));
+    const val = step.params?.value ?? (step.type === 'select' ? step.params?.optionText : undefined);
+    if (step.type === 'fill' || val !== undefined) {
+      const byLabel = step.type === 'select' && step.params?.value === undefined;
+      area.appendChild(this.editField(step, byLabel ? 'params.optionText' : 'params.value', step.type === 'select' ? (byLabel ? '选项显示文字' : '选项实际值') : '输入值(value)', val));
     }
-    if (step.params?.durationMs !== undefined) {
+    if (isLeafStep(step) && step.type === 'wait' && step.params?.key !== undefined) {
+      const text = document.createElement('textarea');
+      text.required = true;
+      text.rows = 2;
+      area.appendChild(this.editField(step, 'params.key', '等待出现的文本（必填）', step.params.key, { field: text }));
+      const deadline = step.params.durationMs;
+      const limit = document.createElement('input');
+      limit.type = 'number';
+      limit.min = '0';
+      limit.step = 'any';
+      area.appendChild(this.editField(step, 'params.durationMs', `最长等待（毫秒，默认 ${DEFAULT_WAIT_UNTIL_TIMEOUT_MS}）`,
+        deadline === undefined ? '' : String(deadline), { field: limit }));
+    } else if (step.params?.durationMs !== undefined) {
       area.appendChild(this.editField(step, 'params.durationMs', '等待毫秒(durationMs)', String(step.params.durationMs)));
     }
     // 断言表单顺序：类型 → 点选（若需要）→ 期望值（若需要）→ 最长等待 → 确定；关闭用右上角 X。
-    const assertion = step.params?.assertion;
+    const assertion = stepAssertion(step);
     if (assertion) {
+      // 常用新建类型之外，导入稿的现有 kind 必须保留，不能被原生 select 默认改成第一项。
+      const options = ASSERTION_UI_KINDS.some(o => o.value === assertion.kind) ? ASSERTION_UI_KINDS
+        : [...ASSERTION_UI_KINDS, { value: assertion.kind, label: assertionKindLabel(assertion.kind) }];
       const kindRow = this.wrapAssertSlot('kind', this.editSelect(
-        step, 'assertion.kind', '类型', ASSERTION_UI_KINDS, assertion.kind,
+        step, 'assertion.kind', step.type === 'assert' || step.type === 'waitUntil' ? '类型' : '后置校验类型', options, assertion.kind,
         (v) => this.onKindChange(step.id, 'assertion', v),
       ));
       const help = assertionKindHelp(assertion.kind);
@@ -985,25 +1245,37 @@ export class UiShell {
       if (assertionNeedsValue(assertion.kind)) {
         const spec = assertionSpec(assertion.kind);
         area.appendChild(this.wrapAssertSlot('value', this.editField(
-          step, 'assertion.value', spec.valueLabel ?? '期望值', assertion.value ?? '',
+          step, 'assertion.value', spec.valueLabel ?? '期望值', assertion.value,
           { multiline: assertionValueMultiline(assertion.kind), placeholder: spec.valuePlaceholder },
         )));
         if (assertion.kind === 'visionPrompt') {
           area.appendChild(this.renderVisionKeyHint());
         }
       }
+      if (!assertionShowsPick(assertion.kind) && locatorIsPresent(assertion.locator)) area.appendChild(this.renderLocatorPaths(step, assertion.locator, 'assertion.locator'));
       if (step.type === 'waitUntil') {
         area.appendChild(this.wrapAssertSlot(
           'timeout',
-          this.editField(step, 'params.timeoutMs', '最长等待(ms)', String(step.params?.timeoutMs ?? 5000)),
+          this.editField(step, 'params.timeoutMs', '最长等待(ms)', String(step.params?.timeoutMs ?? DEFAULT_WAIT_UNTIL_TIMEOUT_MS)),
         ));
       }
+    }
+    if (isLeafStep(step) && step.type === 'waitUntil' && step.expect) {
+      // A wait can have its own postcondition. The editable fields above belong to the primary wait.
+      const post = step.expect;
+      const lines = [assertionKindLabel(post.kind)];
+      if (post.value !== undefined) lines.push(post.value);
+      for (const [key, value] of Object.entries(post.locator ?? {})) lines.push(`${key} · ${value}`);
+      if (post.waitMs !== undefined) lines.push(`检测前等待 ${post.waitMs}ms`);
+      area.appendChild(technicalDetails('后置校验', lines.join('\n')));
     }
     const condition = step.control?.condition;
     if (step.control?.kind === 'if') {
       const cond = condition ?? ({ kind: 'visible' } as Assertion);
+      const options = ASSERTION_UI_KINDS.some(o => o.value === cond.kind) ? ASSERTION_UI_KINDS
+        : [...ASSERTION_UI_KINDS, { value: cond.kind, label: assertionKindLabel(cond.kind) }];
       const kindRow = this.wrapAssertSlot('kind', this.editSelect(
-        step, 'condition.kind', '类型', ASSERTION_UI_KINDS, cond.kind,
+        step, 'condition.kind', '类型', options, cond.kind,
         (v) => this.onKindChange(step.id, 'condition', v),
       ));
       const help = assertionKindHelp(cond.kind);
@@ -1020,14 +1292,19 @@ export class UiShell {
       if (assertionNeedsValue(cond.kind)) {
         const spec = assertionSpec(cond.kind);
         area.appendChild(this.wrapAssertSlot('value', this.editField(
-          step, 'condition.value', spec.valueLabel ?? '期望值', cond.value ?? '',
+          step, 'condition.value', spec.valueLabel ?? '期望值', cond.value,
           { multiline: assertionValueMultiline(cond.kind), placeholder: spec.valuePlaceholder },
         )));
         if (cond.kind === 'visionPrompt') {
           area.appendChild(this.renderVisionKeyHint());
         }
       }
+      if (!assertionShowsPick(cond.kind) && locatorIsPresent(cond.locator)) area.appendChild(this.renderLocatorPaths(step, cond.locator, 'condition.locator'));
     }
+
+    if (step.type === 'eval' && step.params?.code !== undefined) area.appendChild(technicalDetails('执行代码', step.params.code));
+    if (compactLabel(step.id) !== step.id) area.appendChild(technicalDetails('步骤 ID', step.id));
+    if (step.target) area.appendChild(technicalDetails('界面来源', step.target));
 
     // 确定/删除放进同一行等宽：截图里确定是左对齐小条、删除独占整行，那才是要改的布局。
     const actions = document.createElement('div');
@@ -1059,33 +1336,54 @@ export class UiShell {
     pane.appendChild(scroll);
   }
 
-  /** 统一处理「保存编辑」：从编辑区表单读取并不可变更新对应步骤。 */
-  private saveEdit(stepId: string): void {
-    const step = this.findStep(stepId);
+  /** 收集当前表单，不提交模型；切换类型时也保留尚未确认的字段。 */
+  private readEditPatch(step: Step): Partial<Step> {
     const area = this.mount.querySelector('[data-edit-area]');
-    if (!step || !area) return;
+    if (!area) return {};
     const patch: Partial<Step> = {};
-    // 用 HTMLInputElement | HTMLTextAreaElement：提示词是多行 textarea，
-    // 与单行 input 都靠 .value 读取，走同一套回写逻辑。
-    area.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>('[data-edit-field]').forEach((inp) => {
+    let editedAssertion: Assertion | undefined;
+    area.querySelectorAll<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>('[data-edit-field]').forEach((inp) => {
       const path = inp.getAttribute('data-edit-field')!;
       const v = inp.value;
+      // A textarea presents all line endings as LF. Leave the Script field alone until its displayed value changes.
+      const unchanged = 'options' in inp ? inp.selectedOptions[0]?.defaultSelected : v === inp.defaultValue;
+      if (unchanged && inp.dataset.edited !== 'true') return;
       // 多个 locator/params/control 字段须累加到同一 patch 对象，不能各自覆盖（否则后者丢失前者）。
-      if (path === 'locator.name') patch.locator = { ...(patch.locator ?? step.locator), name: v };
-      else if (path === 'locator.role') patch.locator = { ...(patch.locator ?? step.locator), role: v };
-      else if (path === 'locator.css') patch.locator = { ...(patch.locator ?? step.locator), css: v };
-      else if (path === 'params.value') patch.params = { ...(patch.params ?? step.params), value: v };
-      else if (path === 'params.durationMs') patch.params = { ...(patch.params ?? step.params), durationMs: Number(v) || 0 };
-      else if (path === 'params.timeoutMs') patch.params = { ...(patch.params ?? step.params), timeoutMs: Number(v) || 0 };
+      if (path === 'locator.name' || path === 'locator.role' || path === 'locator.css' || path === 'locator.xpath') {
+        const key = path.slice('locator.'.length) as 'name' | 'role' | 'css' | 'xpath';
+        if (v !== (step.locator?.[key] ?? '')) patch.locator = { ...(patch.locator ?? step.locator), [key]: v };
+      }
+      else if (path === 'assertion.locator.css' || path === 'assertion.locator.xpath') {
+        const assertion = editedAssertion ?? stepAssertion(step) ?? { kind: 'visible' as const };
+        const key = path.endsWith('.css') ? 'css' : 'xpath';
+        if (v !== (assertion.locator?.[key] ?? '')) editedAssertion = { ...assertion, locator: { ...assertion.locator, [key]: v } };
+      } else if (path === 'condition.locator.css' || path === 'condition.locator.xpath') {
+        const control = patch.control ?? step.control!;
+        const condition = control.condition ?? { kind: 'visible' as const };
+        const key = path.endsWith('.css') ? 'css' : 'xpath';
+        if (v !== (condition.locator?.[key] ?? '')) patch.control = { ...control, condition: { ...condition, locator: { ...condition.locator, [key]: v } } };
+      }
+      else if (path === 'params.value') {
+        patch.params = { ...(patch.params ?? step.params), value: v };
+      }
+      else if (path === 'params.optionText') patch.params = { ...(patch.params ?? step.params), optionText: v };
+      else if (path === 'params.key') patch.params = { ...(patch.params ?? step.params), key: v };
+      else if (path === 'params.durationMs') {
+        const params = { ...(patch.params ?? step.params) };
+        if (step.type === 'wait' && params.key !== undefined && v === '') delete params.durationMs;
+        else params.durationMs = Number(v) || 0;
+        patch.params = params;
+      }
+      else if (path === 'params.timeoutMs') {
+        const timeoutMs = Number(v) || 0;
+        if (timeoutMs !== (step.params?.timeoutMs ?? DEFAULT_WAIT_UNTIL_TIMEOUT_MS)) {
+          patch.params = { ...(patch.params ?? step.params), timeoutMs };
+        }
+      }
       else if (path === 'assertion.kind') {
-        // 保留同次保存已写入的 params 字段与 assertion 子字段（value 等），不互相覆盖。
-        const baseParams = patch.params ?? step.params ?? {};
-        const baseAssert = (patch.params?.assertion ?? step.params?.assertion) ?? ({ kind: 'visible' } as Assertion);
-        patch.params = { ...baseParams, assertion: { ...baseAssert, kind: v as AssertionKind } };
+        editedAssertion = { ...(editedAssertion ?? stepAssertion(step) ?? { kind: 'visible' }), kind: v as AssertionKind };
       } else if (path === 'assertion.value') {
-        const baseParams = patch.params ?? step.params ?? {};
-        const baseAssert = (patch.params?.assertion ?? step.params?.assertion) ?? ({ kind: 'visible' } as Assertion);
-        patch.params = { ...baseParams, assertion: { ...baseAssert, value: v } };
+        editedAssertion = { ...(editedAssertion ?? stepAssertion(step) ?? { kind: 'visible' }), value: v };
       } else if (path === 'condition.kind') {
         const baseCtrl = patch.control ?? step.control!;
         const baseCond = (patch.control?.condition ?? step.control?.condition) ?? ({ kind: 'visible' } as Assertion);
@@ -1095,19 +1393,62 @@ export class UiShell {
         const baseCond = (patch.control?.condition ?? step.control?.condition) ?? ({ kind: 'visible' } as Assertion);
         patch.control = { ...baseCtrl, condition: { ...baseCond, value: v } };
       } else if (path === 'control.name') patch.control = { ...(patch.control ?? step.control!), name: v };
-      else if (path === 'control.loopCount') patch.control = { ...(patch.control ?? step.control!), loopCount: Number(v) || 1 };
+      else if (path === 'control.loopCount') patch.control = { ...(patch.control ?? step.control!), loopCount: Number(v.trim() || '1') };
     });
-    this.script = ScriptEditor.updateNested(this.script, stepId, patch);
+    if (editedAssertion) Object.assign(patch, assertionEditPatch({ ...step, params: patch.params ?? step.params }, editedAssertion));
+    return patch;
+  }
+
+  /** 确定时一次提交表单草稿，预览/关闭不会改变导出稿。 */
+  private saveEdit(stepId: string): void {
+    const original = this.findStep(stepId);
+    if (!original) return;
+    const view = this.mount.ownerDocument.defaultView;
+    view?.clearTimeout(this.saveNoticeTimer);
+    const invalidWaitField = this.mount.querySelector<HTMLInputElement | HTMLTextAreaElement>(
+      '[data-edit-field="params.key"]:invalid, [data-edit-field="params.durationMs"]:invalid',
+    );
+    if (invalidWaitField) {
+      invalidWaitField.reportValidity();
+      this.clearSaveNotice();
+      return;
+    }
+    const base = this.editorDraft?.id === stepId ? this.editorDraft : original;
+    const saved = { ...base, ...this.readEditPatch(base) };
+    const countField = this.mount.querySelector<HTMLInputElement>('[data-edit-field="control.loopCount"]');
+    if (countField && saved.control?.kind === 'while') {
+      const count = saved.control.loopCount ?? 1;
+      countField.setCustomValidity(Number.isInteger(count) && count >= 0 ? '' : '循环次数必须是非负整数');
+      if (!countField.reportValidity()) {
+        this.clearSaveNotice();
+        return;
+      }
+    }
+    const visualChanged = JSON.stringify({ locator: shotLocatorOf(original), target: original.target }) !== JSON.stringify({ locator: shotLocatorOf(saved), target: saved.target });
+    if (visualChanged) {
+      this.missingRunShots.delete(stepId);
+      this.shotRequests.delete(stepId);
+      this.stepShots.delete(stepId);
+      this.invalidatedShots.set(stepId, this.connected ? '定位已修改，旧截图已失效，正在重新获取…' : '定位已修改，旧截图已失效；连接目标后重新获取截图。');
+      if (this.failureScene?.stepId === stepId) this.failureScene = undefined;
+    }
+    this.script = ScriptEditor.updateNested(this.script, stepId, saved);
+    this.stepStatus.delete(stepId);
+    this.editorDraft = saved;
     this.saveNotice = true;
     this.detailOpen = true;
     this.render();
-    if (typeof window !== 'undefined') {
-      window.setTimeout(() => {
-        this.saveNotice = false;
-        const btn = this.mount.querySelector('[data-action="save-edit"]');
-        if (btn) btn.textContent = '确定';
-      }, 1600);
-    }
+    if (visualChanged && this.connected) void this.captureStepShot(stepId, shotLocatorOf(saved), saved.target);
+    this.saveNoticeTimer = view?.setTimeout(() => this.clearSaveNotice(), 1600);
+  }
+
+  /** Dismiss the last success message without re-rendering an invalid field or losing its draft. */
+  private clearSaveNotice(): void {
+    this.saveNotice = false;
+    this.saveNoticeTimer = undefined;
+    this.mount.querySelector('[data-save-notice]')?.remove();
+    const button = this.mount.querySelector('[data-action="save-edit"]');
+    if (button) button.textContent = '确定';
   }
 
   /**
@@ -1162,6 +1503,7 @@ export class UiShell {
       encap.setAttribute('data-locator-human', 'true');
       encap.textContent = describeLocator(assertion!.locator) || '';
       box.appendChild(encap);
+      box.appendChild(this.renderLocatorPaths(step, assertion!.locator!, field === 'assertion-locator' ? 'assertion.locator' : 'condition.locator'));
     } else {
       const hint = assertionPickHint(assertion);
       if (!(namedGroup && hint === '尚未选取')) {
@@ -1176,29 +1518,50 @@ export class UiShell {
     return box;
   }
 
-  /** 生成一个可编辑输入行（label + input），input 带 data-edit-field 供保存时读取。 */
-  /**
-   * 生成文本输入行。
-   * @param multiline 用 textarea（提示词这类长文本）；保存侧靠 data-edit-field 读取，
-   *   与单行 input 完全同构，不需要额外的保存分支。
-   */
-  private editField(
-    step: Step,
-    path: string,
-    label: string,
-    value: string,
-    opts: { multiline?: boolean; placeholder?: string } = {},
-  ): HTMLElement {
+  /** Keep the actual locator fields available behind the same disclosure for actions and conditions. */
+  private renderLocatorPaths(step: Step, locator: Locator, prefix: 'locator' | 'assertion.locator' | 'condition.locator'): HTMLElement {
+    const details = document.createElement('details');
+    details.className = 'ui-shell-locator-path';
+    details.setAttribute('data-locator-path', 'true');
+    const summary = document.createElement('summary');
+    summary.textContent = '完整定位';
+    details.appendChild(summary);
+    const semanticFields = {
+      '角色': prefix !== 'locator' ? locator.role : undefined,
+      '名称': prefix !== 'locator' ? locator.name : undefined,
+      '可见文本': locator.text,
+      '精确匹配文本': locator.textExact === undefined ? undefined : locator.textExact ? '是' : '否',
+      '测试标识': locator.testId,
+    };
+    for (const [label, value] of Object.entries(semanticFields)) {
+      if (value === undefined) continue;
+      const line = document.createElement('div');
+      line.className = 'ui-shell-locator-value';
+      line.textContent = `${label} · ${value}`;
+      details.appendChild(line);
+    }
+    details.appendChild(this.editField(step, `${prefix}.css`, 'CSS', locator.css ?? ''));
+    details.appendChild(this.editField(step, `${prefix}.xpath`, 'XPath', locator.xpath ?? ''));
+    return details;
+  }
+
+  /** Business text and conditions can span lines even when their initial value is empty. */
+  private editField(step: Step, path: string, label: string, value: string | undefined,
+    options: { field?: HTMLInputElement | HTMLTextAreaElement; placeholder?: string; multiline?: boolean } = {}): HTMLElement {
     const row = document.createElement('label');
     row.className = 'ui-shell-edit-field';
     const span = document.createElement('span');
     span.textContent = label;
-    const input = opts.multiline
-      ? document.createElement('textarea')
-      : document.createElement('input');
-    if (!opts.multiline) (input as HTMLInputElement).type = 'text';
-    input.value = value;
-    if (opts.placeholder) input.setAttribute('placeholder', opts.placeholder);
+    const multiline = options.multiline || ['params.value', 'params.optionText', 'assertion.value', 'condition.value'].includes(path)
+      || /[\r\n]/.test(value ?? '');
+    const input = options.field ?? document.createElement(multiline ? 'textarea' : 'input');
+    input.value = value ?? '';
+    input.defaultValue = input.value;
+    if (value === undefined) {
+      input.placeholder = '尚未设置';
+      input.addEventListener('input', () => { input.dataset.edited = 'true'; }, { once: true });
+    }
+    if (options.placeholder) input.placeholder = options.placeholder;
     input.setAttribute('data-edit-field', path);
     row.appendChild(span);
     row.appendChild(input);
@@ -1219,7 +1582,7 @@ export class UiShell {
       const opt = document.createElement('option');
       opt.value = o.value;
       opt.textContent = o.label;
-      if (o.value === current) opt.selected = true;
+      opt.defaultSelected = o.value === current;
       sel.appendChild(opt);
     }
     if (onChange) sel.addEventListener('change', () => onChange(sel.value));
@@ -1230,20 +1593,20 @@ export class UiShell {
 
   /** 断言/条件类型变更：即时写回步骤并重渲染编辑区（让期望值字段按需出现/隐藏）。 */
   private onKindChange(stepId: string, which: 'assertion' | 'condition', kind: string): void {
-    const step = this.findStep(stepId);
-    if (!step) return;
+    const original = this.findStep(stepId);
+    if (!original) return;
+    const base = this.editorDraft?.id === stepId ? this.editorDraft : original;
+    const step = { ...base, ...this.readEditPatch(base) };
     let patch: Partial<Step>;
     if (which === 'assertion') {
-      const assertion = step.params?.assertion ?? ({ kind: 'visible' } as Assertion);
-      patch = { params: { ...step.params, assertion: { ...assertion, kind: kind as AssertionKind } } };
+      const assertion = stepAssertion(step) ?? ({ kind: 'visible' } as Assertion);
+      patch = assertionEditPatch(step, { ...assertion, kind: kind as AssertionKind });
     } else {
       const condition = step.control?.condition ?? ({ kind: 'visible' } as Assertion);
       patch = { control: { ...step.control!, condition: { ...condition, kind: kind as AssertionKind } } };
     }
-    this.script = ScriptEditor.updateNested(this.script, stepId, patch);
-    // 重渲染编辑区：用更新后的步骤，使期望值字段随 kind 显隐。
-    const updated = this.findStep(stepId);
-    if (updated) this.renderEditArea(updated);
+    this.editorDraft = { ...step, ...patch };
+    this.renderEditArea(this.editorDraft);
   }
 
   /** 手动步骤类型：spec §2.4 仅暴露 3 类（wait/waitUntil/assert）；循环走组操作（§2.5）。 */
@@ -1257,13 +1620,13 @@ export class UiShell {
       case 'waitUntil':
         step = {
           id, type: 'waitUntil', source: 'manual',
-          params: { assertion: { kind: 'visible', locator: { role: 'status' } }, timeoutMs: 5000 },
+          params: { assertion: { kind: 'visible' }, timeoutMs: 5000 },
         };
         break;
       case 'assert':
         step = {
           id, type: 'assert', source: 'manual',
-          params: { assertion: { kind: 'visible', locator: { role: 'status' } } },
+          params: { assertion: { kind: 'visible' } },
         };
         break;
       default:
@@ -1271,7 +1634,9 @@ export class UiShell {
         console.warn('[UiShell] 未知手动步骤类型，已忽略:', type);
         return;
     }
-    this.insertStep(step);
+    // 新步骤沿用脚本执行到该处的目标作用域，不能被工作台当前下拉悄悄切窗。
+    // 元素点选会把实际命中的 target 明确写入编辑草稿。
+    this.insertStep(step, undefined, this.insertAtEnd ? undefined : this.selectedStepId);
   }
 
   /** spec §2.5：对已有组设 kind；多选则先打包再设。 */
@@ -1283,7 +1648,7 @@ export class UiShell {
       if (!s) return;
       if (!s.control) {
         this.script = ScriptEditor.updateNested(this.script, ids[0], {
-          control: { kind: 'sequence', name: describeStepBrief(s) },
+          control: { kind: 'sequence', name: atomicGroupName(s) },
         });
       }
       this.script = ScriptEditor.setGroupKind(this.script, ids[0], kind);
@@ -1326,11 +1691,19 @@ export class UiShell {
     stepId: string,
     field: 'assertion-locator' | 'condition-locator',
   ): Promise<void> {
+    const original = this.findStep(stepId);
+    if (!original) return;
+    const base = this.editorDraft?.id === stepId ? this.editorDraft : original;
+    this.editorDraft = { ...base, ...this.readEditPatch(base) };
+    if (this.running || this.recording || this.recordingStopping) {
+      this.setBanner('当前正在运行或录制，请结束后再点选。'); return;
+    }
     if (!this.connected) {
       this.setBanner('请先连接靶机，再点选元素。');
       return;
     }
     if (!this.kernel.startPick || !this.kernel.cancelPick) return; // 旧内核无点选能力：兜底静默
+    const generation = ++this.captureGeneration;
     this.pickMode = true;
     this.pickTarget = { stepId, field };
     this.kernel.on?.('pick', this.onPick);
@@ -1340,6 +1713,7 @@ export class UiShell {
     try {
       await this.kernel.startPick();
     } catch (e) {
+      if (generation !== this.captureGeneration) return;
       this.exitPickMode(false); // 失败：清理订阅但不再次调 cancelPick
       const msg = e instanceof Error ? e.message : String(e);
       this.setBanner(`点选启动失败：${msg}`);
@@ -1348,7 +1722,7 @@ export class UiShell {
   }
 
   /** 点选命中：把完整 locator 不可变写回当前编辑步骤的目标字段，再退出点选态。 */
-  private applyPick(loc: Locator): void {
+  private applyPick(loc: Locator, targetId?: string): void {
     const t = this.pickTarget;
     if (!t) return;
     // 边界兜底：跨 WS 的 locator 可能带 null 字段，统一还原为 undefined（§4.1）。
@@ -1356,23 +1730,28 @@ export class UiShell {
     for (const [k, v] of Object.entries(loc)) {
       if (v !== null && v !== undefined) (clean as Record<string, unknown>)[k] = v;
     }
-    const step = this.findStep(t.stepId);
+    const original = this.findStep(t.stepId);
+    if (!original) return;
+    const base = this.editorDraft?.id === t.stepId ? this.editorDraft : original;
+    const step = { ...base, ...this.readEditPatch(base) };
     let patch: Partial<Step>;
     if (t.field === 'assertion-locator') {
-      const assertion = step?.params?.assertion ?? { kind: 'visible' as const };
-      patch = { params: { ...step?.params, assertion: { ...assertion, locator: clean } } };
+      const assertion = stepAssertion(step) ?? { kind: 'visible' as const };
+      patch = assertionEditPatch(step, { ...assertion, locator: clean });
     } else {
       const ctrl = step?.control ?? { kind: 'if' as const };
       const condition = ctrl.condition ?? { kind: 'visible' as const };
       patch = { control: { ...ctrl, condition: { ...condition, locator: clean } } };
     }
-    this.script = ScriptEditor.updateNested(this.script, t.stepId, patch);
+    if (targetId) patch.target = targetId;
+    this.editorDraft = { ...step, ...patch };
     this.exitPickMode();
   }
 
   /** 退出点选态：退订事件、调内核 cancelPick、清目标、重渲染。
    * @param cancelKernel 为 false 时不调 kernel.cancelPick（用于 startPick 本身失败时清理）。 */
   private exitPickMode(cancelKernel = true): void {
+    this.captureGeneration += 1;
     const was = this.pickMode;
     this.pickMode = false;
     this.pickTarget = undefined;
@@ -1382,7 +1761,8 @@ export class UiShell {
   }
 
   /** 导出脚本为 JSON 文件下载。配图写进同一份 JSON 的 shots。 */
-  private downloadScript(): void {
+  private async downloadScript(): Promise<void> {
+    await Promise.allSettled([...this.pendingShots]);
     const json = this.exportScript();
     const blob = new Blob([json], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
@@ -1393,7 +1773,7 @@ export class UiShell {
 
   /** 测试/导出用：stepId → png base64。 */
   getStepShots(): Record<string, string> {
-    const out: Record<string, string> = {};
+    const out: Record<string, string> = Object.create(null);
     for (const [id, s] of this.stepShots) out[id] = s.png;
     return out;
   }
@@ -1426,8 +1806,9 @@ export class UiShell {
 
   /** 步骤运行态旁挂表（stepId → status）；不入 Step 模型，见 StepRunStatus 注释。 */
   private stepStatus = new Map<string, StepRunStatus>();
-  /** 上一次运行的失败步 id（用于失败提醒渲染）。 */
-  private lastFailedStepId?: string;
+  /** A step can stop playback even when its action's outcome is still unknown. */
+  private stoppedStep?: { id: string; failed: boolean };
+  private failureScene?: { stepId: string; state: 'capturing' | 'ready' | 'unavailable'; rect?: VisualRect; error?: string };
   /** 未连接点运行全部等：不依赖 failedStepId 的提醒文案。 */
   private runNoticeText?: string;
 
@@ -1559,11 +1940,21 @@ export class UiShell {
    * @param fromStepId 可选「从此处运行」起点（spec §2.7）：前序跳过该步之前的步骤。
    */
   async runAll(fromStepId?: string): Promise<PlaybackResult> {
+    if (this.running || this.externalMode !== 'idle' || this.recording || this.pickMode || this.recordingStopping) return { ok: false };
+    this.running = true;
+    ++this.shotBackfillGen;
+    this.shotRequests.clear();
     this.resetRunStatus();
+    this.render();
+    try { return await this.runCurrentScript(fromStepId); }
+    finally { this.running = false; this.syncActivityControls(); }
+  }
+
+  private async runCurrentScript(fromStepId?: string): Promise<PlaybackResult> {
     // 本次运行的步骤索引快照：单次构建，后续每步 O(1) 命中（避免 O(n²) 重复扁平化）。
-    this.runIndex = new Map(this.flattenSteps().map((s) => [s.id, s]));
+    const runSteps = this.flattenSteps();
+    this.runIndex = new Map(runSteps.map((s) => [s.id, s]));
     ++this.highlightGen;
-    this.sawProgress = false;
 
     // 进度监听器：每次运行订阅一次、结束时退订一次，避免多次 runAll 回调叠加。
     // 只需这一处订阅 —— CFG 节点状态由 setStepStatus 单点分发，不另开订阅。
@@ -1591,30 +1982,38 @@ export class UiShell {
       this.runIndex = undefined;
     }
 
-    // 内核不支持进度推送（DemoKernel / 纯批处理）时，据汇总结果回填。
-    if (!this.sawProgress) this.backfillStatus(res);
-    if (res.ok) {
-      this.lastFailedStepId = undefined;
+    this.applyRunSummary(res, fromStepId, runSteps);
+    const sharedRun = this.sharedSnapshot?.run;
+    // The terminal event may precede the RPC reply, which carries no certainty about the action.
+    if (sharedRun?.kind === 'script' && sharedRun.id === this.activeRunId && sharedRun.status !== 'running') {
+      this.applySharedRunNotice(sharedRun);
+    } else if (res.ok) {
+      this.stoppedStep = undefined;
       this.runNoticeText = undefined;
     } else {
-      this.lastFailedStepId = res.failedStepId;
+      this.stoppedStep = res.failedStepId ? { id: res.failedStepId, failed: !this.activeRunId } : undefined;
+      if (res.error) this.runNoticeText = `运行中断：${res.error}`;
       if (!this.runNoticeText && !res.failedStepId) {
         this.runNoticeText = '运行失败，未定位到具体步骤。请查看 CFG 运行态。';
       }
     }
     this.render();
     // 失败高亮（spec §2.7）：把失败步滚入视口，让用户一眼定位到崩点。
-    if (!res.ok && res.failedStepId) this.scrollStepIntoView(res.failedStepId);
+    if (!res.ok && res.failedStepId) {
+      this.scrollStepIntoView(res.failedStepId);
+      if (this.sharedFailure?.stepId === res.failedStepId) this.applySharedFailure(this.sharedFailure);
+      else await this.captureFailureScene(res.failedStepId);
+    }
     return res;
   }
 
   /** 把某步的 CFG 节点与列表项滚入视口（失败高亮用；运行跟随由 CFG setStatus 处理）。 */
   private scrollStepIntoView(stepId: string): void {
-    const cfgNode = this.mount.querySelector(`[data-cfg-node="${stepId}"]`) as HTMLElement | null;
+    const cfgNode = [...this.mount.querySelectorAll<HTMLElement>('[data-cfg-node]')].find(node => node.getAttribute('data-cfg-node') === stepId);
     if (cfgNode && typeof cfgNode.scrollIntoView === 'function') {
       cfgNode.scrollIntoView({ block: 'nearest' });
     }
-    const listItem = this.mount.querySelector(`[data-step-item][data-step-id="${stepId}"]`) as HTMLElement | null;
+    const listItem = this.findStepItemEl(stepId);
     if (listItem && typeof listItem.scrollIntoView === 'function') {
       listItem.scrollIntoView({ block: 'nearest' });
     }
@@ -1690,7 +2089,11 @@ export class UiShell {
 
   private resetRunStatus(): void {
     this.stepStatus.clear();
-    this.lastFailedStepId = undefined;
+    this.stoppedStep = undefined;
+    this.runNoticeText = undefined;
+    this.failureScene = undefined;
+    this.sharedFailure = undefined;
+    this.activeRunId = undefined;
     // 重置图上所有节点状态为 pending（避免上一轮 pass/fail 残留，§4 测试「重跑」）。
     this.cfgView?.update(this.script);
     // update 会整树重建，卡片上的"未运行，暂无截图"标记随之丢失，必须按 stepShots 回填，
@@ -1704,7 +2107,7 @@ export class UiShell {
    * 这样舞台的逐步流才不会断档。
    */
   private buildShotPlan(): StepShotPlan {
-    const plan: StepShotPlan = {};
+    const plan: StepShotPlan = Object.create(null);
     for (const step of this.flattenSteps()) {
       if (step.children?.length) continue;
       const entry: { highlight?: Locator; target?: string } = {};
@@ -1716,6 +2119,69 @@ export class UiShell {
     return plan;
   }
 
+  /** Replace the recording image with this run's failure scene; never substitute another target. */
+  private async captureFailureScene(stepId: string): Promise<void> {
+    const step = this.findStep(stepId);
+    if (!step) return;
+    const scene: NonNullable<UiShell['failureScene']> = { stepId, state: 'capturing' };
+    this.failureScene = scene;
+    this.selectedStepId = stepId;
+    this.selectedIds = new Set([stepId]);
+    this.previewStepId = stepId;
+    this.previewFromHover = false;
+    this.stepShots.delete(stepId);
+    this.render();
+    await this.captureStepShot(stepId, undefined, step.target);
+    if (this.failureScene !== scene) return;
+    scene.state = this.stepShots.has(stepId) ? 'ready' : 'unavailable';
+    const locator = shotLocatorOf(step);
+    if (scene.state === 'ready' && locator) {
+      try {
+        if (step.target) await this.kernel.selectTarget(step.target);
+        const rect = await this.kernel.locateVisual(locator);
+        if (rect.visible && rect.width > 0 && rect.height > 0) scene.rect = rect;
+        else scene.error = '元素当前不可定位或不可见，无法绘制红框。';
+      } catch { /* An unavailable locator must not fabricate a rectangle or hide the failed run. */ }
+    } else if (!locator) scene.error = '此步骤未提供元素定位（例如整页条件）；高亮区域不适用。';
+    if (this.failureScene !== scene) return;
+    this.showStoredShot(stepId);
+    this.showFailureScene(scene);
+  }
+
+  /** Server evidence belongs to a completed run; displaying it must not query a later application state. */
+  private applySharedFailure(failure: NonNullable<SharedRun['failure']>): void {
+    const stepId = failure.stepId;
+    this.shotRequests.delete(stepId);
+    this.selectedStepId = stepId; this.selectedIds = new Set([stepId]);
+    this.previewStepId = stepId; this.previewFromHover = false;
+    if (failure.pngBase64) this.stepShots.set(stepId, { png: failure.pngBase64 });
+    else this.stepShots.delete(stepId);
+    this.failureScene = { stepId, state: failure.pngBase64 ? 'ready' : 'unavailable', rect: failure.rect, error: failure.error };
+    this.render();
+  }
+
+  private showFailureScene(scene: NonNullable<UiShell['failureScene']>): void {
+    const stage = this.mount.querySelector('[data-stage]');
+    stage?.setAttribute('data-failure-capture', scene.state);
+    stage?.querySelector('[data-scene-notice]')?.remove();
+    if (scene.rect) {
+      const image = stage?.querySelector('img') as HTMLImageElement | null;
+      if (image) image.onload = () => {
+        if (this.failureScene === scene && stage?.getAttribute('data-preview-step') === scene.stepId) this.renderHighlight(scene.stepId, scene.rect);
+      };
+      this.renderHighlight(scene.stepId, scene.rect);
+    }
+    else {
+      const message = document.createElement('div');
+      message.className = 'ui-shell-scene-notice';
+      message.setAttribute('data-scene-notice', 'true');
+      message.textContent = scene.state === 'capturing' ? '正在获取本次失败现场…'
+        : scene.state === 'unavailable' ? '本次失败现场截图不可用，未使用旧截图替代。'
+        : scene.error || '本次失败现场：元素当前不可定位，无法绘制红框。';
+      stage?.append(message);
+    }
+  }
+
   private setStepStatus(stepId: string, status: StepRunStatus): void {
     this.stepStatus.set(stepId, status);
     // 顺序要求：**先把状态落到视图，再广播钩子**。
@@ -1723,24 +2189,25 @@ export class UiShell {
     // 上一步的旧状态（滞后一步）。R3 的高亮占位框曾踩过同一个坑，此处同理。
     // CFG 与列表项共用同一 stepStatus Map，状态不各算一套。
     this.cfgView?.setStatus(stepId, status);
+    if (this.mount.querySelector('[data-stage]')?.getAttribute('data-preview-step') === stepId) this.updatePreviewContext(stepId);
     this.onStepStatusChange?.(stepId, status);
   }
 
-  /** 无流式回调时，按汇总结果回填：失败步前视为 pass，失败步 fail，其后 pending。 */
-  private backfillStatus(res: PlaybackResult): void {
-    const flat = this.flattenSteps();
-    if (res.ok) {
-      for (const s of flat) this.stepStatus.set(s.id, 'pass');
-      return;
-    }
-    // 失败但没带 stepId：不能把所有步标成 pass（那会看起来像跑成功了）。
-    if (!res.failedStepId) return;
-    for (const s of flat) {
-      if (s.id === res.failedStepId) {
-        this.stepStatus.set(s.id, 'fail');
-        break;
-      }
-      this.stepStatus.set(s.id, 'pass');
+  /** Local execution and restored sessions use the same evidence to finish painting their steps. */
+  private applyRunSummary(res: PlaybackResult, fromStepId?: string, runSteps?: Step[]): void {
+    if (this.stepStatus.size === 0) this.backfillStatus(runSteps ?? this.flattenSteps(), res, fromStepId);
+    if (!res.ok && res.failedStepId) this.stepStatus.set(res.failedStepId, 'fail');
+  }
+
+  /** A summary proves a successful prefix only when the execution path is linear and its bounds are known. */
+  private backfillStatus(steps: Step[], res: PlaybackResult, fromStepId?: string): void {
+    if (steps.some(step => step.control?.kind === 'if' || step.control?.kind === 'while')) return;
+    const start = fromStepId === undefined ? 0 : steps.findIndex(step => step.id === fromStepId);
+    const end = res.ok ? steps.length : steps.findIndex(step => step.id === res.failedStepId);
+    if (start < 0) return;
+    for (let index = start; index < end; index++) {
+      const step = steps[index];
+      if (isLeafStep(step)) this.stepStatus.set(step.id, 'pass');
     }
   }
 
@@ -1793,7 +2260,7 @@ export class UiShell {
       boxRect = mapHighlightRect(boxRect, vp, layout);
     }
     const box = document.createElement('div');
-    box.className = 'ui-shell-highlight' + (rect ? '' : ' is-pending');
+    box.className = 'ui-shell-highlight' + (rect ? '' : ' is-pending') + (this.stepStatus.get(stepId) === 'fail' ? ' is-fail' : '');
     box.setAttribute('data-highlight', 'true');
     box.setAttribute('data-highlight-step', stepId);
     const step = this.findStep(stepId);
@@ -1828,8 +2295,25 @@ export class UiShell {
     return this.kernel.screenshot();
   }
 
-  /** 抓当前靶机画面，绑到该 step.id。有 locator 时先在靶机上画框再拍；target 用步骤上的窗口，不看下拉。 */
+  /** Outstanding captures are tracked so an immediate export includes the recording's images. */
+  private pendingShots = new Set<Promise<void>>();
+  private shotRequests = new Map<string, number>();
+  private nextShotRequest = 0;
+
   private async captureStepShot(stepId: string, loc?: Locator, target?: string): Promise<void> {
+    const ticket = ++this.nextShotRequest;
+    this.shotRequests.set(stepId, ticket);
+    const capture = this.captureStepShotNow(stepId, loc, target, ticket);
+    this.pendingShots.add(capture);
+    try { await capture; }
+    finally {
+      this.pendingShots.delete(capture);
+      if (this.shotRequests.get(stepId) === ticket) this.shotRequests.delete(stepId);
+    }
+  }
+
+  /** 抓当前靶机画面，绑到该 step.id。有 locator 时先在靶机上画框再拍；target 用步骤上的窗口，不看下拉。 */
+  private async captureStepShotNow(stepId: string, loc?: Locator, target?: string, ticket?: number): Promise<void> {
     if (!this.connected) return;
     try {
       const opts: { highlight?: Locator; target?: string } = {};
@@ -1839,19 +2323,59 @@ export class UiShell {
         ? await this.kernel.screenshot(opts)
         : await this.kernel.screenshot();
       const png = pngBase64(buf);
+      if (this.shotRequests.get(stepId) !== ticket) return;
       if (!png || png.length < 8) return;
       this.storedStepShot(stepId, png);
       if (this.selectedStepId === stepId) this.showStoredShot(stepId);
     } catch (err) {
+      if (this.shotRequests.get(stepId) === ticket && this.invalidatedShots.has(stepId)) {
+        this.invalidatedShots.set(stepId, `该步截图不可用：${(err instanceof Error ? err.message : String(err)).slice(0, 400)}`);
+        if (this.selectedStepId === stepId) this.showStoredShot(stepId);
+      }
       console.warn('[UiShell] 步骤截图失败:', err instanceof Error ? err.message : err);
     }
   }
 
+  /**
+   * 仅给共享会话尚未执行的 Agent 稿补拍当前观察：有 locator 走录制同款 highlight 截图，
+   * 整页条件拍未高亮整页，纯计时步骤没有配图。
+   * 已有图的 id 不覆盖（录制当场拍的比事后整页更接近操作瞬间）。
+   */
+  private async backfillStepShots(): Promise<void> {
+    if (!this.connected) return;
+    const gen = ++this.shotBackfillGen;
+    for (const step of this.flattenSteps()) {
+      if (gen !== this.shotBackfillGen) return;
+      if (step.children?.length) continue;
+      if (isPureTimer(step) || this.missingRunShots.has(step.id)) continue;
+      if (this.stepShots.has(step.id)) continue;
+      await this.captureStepShot(step.id, shotLocatorOf(step), step.target);
+    }
+  }
+
   /** 舞台只显示该步缓存图，不刷实时流。悬停也会走这里，离开不撤回。 */
+  private updatePreviewContext(stepId?: string): void {
+    const context = this.mount.querySelector<HTMLElement>('[data-preview-context]');
+    if (!context) return;
+    const status = stepId ? this.stepStatus.get(stepId) : undefined;
+    const failure = !!stepId && this.failureScene?.stepId === stepId;
+    context.setAttribute('data-preview-status', failure ? 'fail' : status ?? 'pending');
+    context.textContent = failure ? '本次失败现场' : this.recording ? '最近录制步骤 · 截图'
+      : !stepId ? '选择步骤查看截图' : status === 'pass' ? '选中步骤 · 已通过'
+      : status === 'fail' ? '选中步骤 · 执行失败' : status === 'running' ? '当前步骤 · 执行中' : '选中步骤 · 尚未执行';
+    if (stepId && !failure && !this.recording && this.stepShots.has(stepId)) {
+      if (status === 'running' || this.externalMode === 'running') context.textContent += ' · 已有配图，本轮配图待更新';
+      else if (!status || status === 'pending') context.textContent += ' · 配图来源未确认';
+    }
+    if (stepId && !failure && this.stepHasRegion.get(stepId) === false) context.textContent += ' · 无元素区域，高亮不适用';
+  }
+
   private showStoredShot(stepId: string): void {
     const stage = this.mount.querySelector('[data-stage]') as HTMLElement | null;
     if (!stage) return;
     stage.setAttribute('data-preview-step', stepId);
+    this.updatePreviewContext(stepId);
+    if (this.failureScene?.stepId !== stepId) stage.removeAttribute('data-failure-capture');
     stage.removeAttribute('data-preview-empty');
     const shot = this.stepShots.get(stepId);
     const hint = stage.querySelector('[data-frame]') as HTMLElement | null;
@@ -1859,18 +2383,21 @@ export class UiShell {
     if (!shot) {
       if (img) img.remove();
       this.clearHighlight();
-      if (hint) hint.textContent = SHOT_HINT_NONE;
+      if (hint) hint.textContent = this.invalidatedShots.get(stepId) ?? SHOT_HINT_NONE;
+      if (this.failureScene?.stepId === stepId) this.showFailureScene(this.failureScene);
       return;
     }
     if (!img) {
       img = document.createElement('img');
       img.className = 'ui-shell-frame-img';
+      img.alt = '当前步骤保存的截图';
       img.style.cssText = 'width:100%;height:100%;object-fit:contain;';
       stage.prepend(img);
     }
     img.src = `data:image/png;base64,${shot.png}`;
     if (hint) hint.textContent = '';
     this.clearHighlight();
+    if (this.failureScene?.stepId === stepId) this.showFailureScene(this.failureScene);
   }
 
   private showBlankPreview(): void {
@@ -1878,6 +2405,8 @@ export class UiShell {
     if (!stage) return;
     stage.setAttribute('data-preview-empty', 'true');
     stage.removeAttribute('data-preview-step');
+    stage.removeAttribute('data-failure-capture');
+    this.updatePreviewContext();
     stage.querySelector('img.ui-shell-frame-img')?.remove();
     this.clearHighlight();
     const hint = stage.querySelector('[data-frame]') as HTMLElement | null;
@@ -1958,8 +2487,22 @@ export class UiShell {
    * 配图写入 getStepShots，未连接也能在舞台看到。
    */
   importScript(json: string, sidecarJson?: string): void {
+    if (this.running || this.recording || this.pickMode || this.recordingStopping) throw new Error('SESSION_BUSY: 请结束当前操作后再替换脚本');
     this.script = ScriptEditor.load(json);
+    this.shotRequests.clear();
+    ++this.shotBackfillGen;
+    this.stepStatus.clear();
+    this.stoppedStep = undefined;
+    this.runNoticeText = undefined;
+    this.failureScene = undefined;
+    this.selectedStepId = undefined;
+    this.selectedIds.clear();
+    this.previewStepId = undefined;
+    this.previewFromHover = false;
+    this.bannerText = '';
     this.stepShots.clear();
+    this.invalidatedShots.clear();
+    this.missingRunShots.clear();
     this.hydrateShots(parseShotsMap(this.script));
     if (sidecarJson) {
       try {
@@ -1971,9 +2514,6 @@ export class UiShell {
     this.detailOpen = false;
     this.packMenuIds = undefined;
     this.render();
-    // 导入不补拍：截图在执行时逐步拍。内嵌/侧车带来的图已在上面 hydrateShots 灌入，
-    // 这里把"哪些步有图"同步到卡片，免得卡片把带了图的步骤误标成「未运行，暂无截图」。
-    this.syncAllCfgShots();
   }
 
   /**
@@ -1987,15 +2527,65 @@ export class UiShell {
     this.importScript(json);
   }
 
-  private hydrateShots(map: Record<string, string>): void {
-    for (const [id, v] of Object.entries(map ?? {})) {
-      const png = shotToBase64(v);
-      if (png) this.stepShots.set(id, { png });
+  /** Retire earlier images only for the leaves that the completed shared run reached. */
+  private retireMissingRunShots(snapshot: SessionSnapshot): void {
+    const { run, script } = snapshot;
+    if (!script || run?.kind !== 'script' || run.status === 'running'
+      || scriptEvidenceKey(script) !== scriptEvidenceKey(this.script)) return;
+    const shots = parseShotsMap(script);
+    let missing = false;
+    let previewChanged = false;
+    for (const step of this.flattenSteps(script.steps)) {
+      if (!isLeafStep(step) || !Object.hasOwn(run.steps, step.id)) continue;
+      if (Object.hasOwn(shots, step.id)) {
+        if (this.missingRunShots.delete(step.id)) this.invalidatedShots.delete(step.id);
+        continue;
+      }
+      missing = true;
+      this.missingRunShots.add(step.id);
+      this.shotRequests.delete(step.id);
+      this.stepShots.delete(step.id);
+      this.cfgView?.setShot(step.id, false);
+      this.invalidatedShots.set(step.id, isPureTimer(step) ? '定时等待无界面配图。' : '本轮未能采集该步骤的配图。');
+      if (step.id === (this.previewStepId ?? this.selectedStepId)) previewChanged = true;
     }
+    // Stop an earlier import's backfill loop as well as any already-issued capture for this object.
+    if (missing) ++this.shotBackfillGen;
+    if (previewChanged) this.applyPreview();
+  }
+
+  private hydrateShots(map: Record<string, string>, sourceScript?: Script): void {
+    const previewId = this.previewStepId ?? this.selectedStepId;
+    let previewChanged = false;
+    let current: Map<string, Step> | undefined;
+    let source: Map<string, Step> | undefined;
+    if (sourceScript) {
+      // 旧共享状态可以继续报告连接，但不能给已修改的对象/目标拓扑恢复旧配图。
+      const keys = ['id', 'target', 'control', 'kind', 'children'];
+      if (JSON.stringify(sourceScript.steps, keys) !== JSON.stringify(this.script.steps, keys)) return;
+      if (JSON.stringify(sourceScript.app) !== JSON.stringify(this.script.app)) return;
+      current = new Map(this.flattenSteps().map(step => [step.id, step]));
+      source = new Map(this.flattenSteps(sourceScript.steps).map(step => [step.id, step]));
+    }
+    for (const [id, v] of Object.entries(map ?? {})) {
+      if (source && current) {
+        // A run's failure scene (including an unavailable capture) belongs to that execution.
+        if (id === this.failureScene?.stepId) continue;
+        const previous = source.get(id), live = current.get(id);
+        if (!previous || !live || JSON.stringify(shotLocatorOf(previous)) !== JSON.stringify(shotLocatorOf(live))) continue;
+      }
+      const png = shotToBase64(v);
+      if (!png) continue;
+      this.shotRequests.delete(id);
+      if (this.stepShots.get(id)?.png === png) continue;
+      this.storedStepShot(id, png);
+      if (sourceScript && id === previewId) previewChanged = true;
+    }
+    if (previewChanged) this.applyPreview();
   }
 
   private shotsPayload(): Record<string, string> {
-    const out: Record<string, string> = {};
+    const out: Record<string, string> = Object.create(null);
     for (const [id, s] of this.stepShots) {
       const url = shotToDataUrl(s.png);
       if (url) out[id] = url;
@@ -2010,18 +2600,98 @@ export class UiShell {
     return 'shot';
   }
 
-  /** 顶栏旁注已连接靶机的窗口名，不是产品名。未连接则省略。 */
-  private connectedTargetTitle(): string | undefined {
-    if (!this.connected) return undefined;
-    let targets: { id?: string; title?: string }[] = [];
-    try { targets = (this.listTargets() ?? []) as { id?: string; title?: string }[]; } catch { targets = []; }
-    const cur = targets.find((t) => t.id === this.currentTargetId) ?? targets[0];
-    const title = cur?.title?.trim();
-    return title || undefined;
+  /** Refresh only the target controls so background connection updates leave the editor mounted. */
+  private syncConnectionHeader(): void {
+    const brand = this.mount.querySelector<HTMLElement>('[data-header-brand]');
+    if (!brand) return;
+    let targets: ReturnType<UiKernel['listTargets']> = [];
+    try { if (this.connected) targets = this.listTargets() ?? []; } catch { /* unavailable until connected */ }
+    const selected = targets.find(t => t.id === this.currentTargetId) ?? targets[0];
+    const title = selected?.title?.trim() || '';
+    const conn = brand.querySelector<HTMLElement>('[data-conn-status]')!;
+    conn.textContent = this.connected ? '已连接' : '未连接';
+    conn.dataset.connected = String(this.connected);
+    conn.title = title;
+    const label = brand.querySelector<HTMLElement>('[data-target-label]');
+    const identity = brand.querySelector<HTMLElement>('[data-target-identity]');
+    if (targets.length > 1) {
+      identity?.remove();
+      let sel = label?.querySelector('select');
+      if (!sel) {
+        const lab = document.createElement('label');
+        lab.className = 'ui-shell-target-label';
+        lab.dataset.targetLabel = 'true';
+        const text = document.createElement('span');
+        text.textContent = '当前窗口';
+        lab.appendChild(text);
+        sel = document.createElement('select');
+        sel.className = 'ui-shell-target-select';
+        sel.dataset.action = 'select-target';
+        sel.dataset.targetSelect = 'true';
+        sel.addEventListener('change', e => this.selectTarget((e.currentTarget as HTMLSelectElement).value));
+        lab.appendChild(sel);
+        brand.appendChild(lab);
+      }
+      const optionText = (t: typeof targets[number]) => `${t.title ?? t.id} (${t.type})`;
+      if (sel.options.length !== targets.length || targets.some((t, i) =>
+        sel.options[i].value !== t.id || sel.options[i].text !== optionText(t))) {
+        sel.replaceChildren(...targets.map(t => {
+          const opt = document.createElement('option');
+          opt.value = t.id; opt.textContent = optionText(t);
+          return opt;
+        }));
+      }
+      if (sel.value !== selected.id) sel.value = selected.id;
+      sel.title = title;
+    } else {
+      label?.remove();
+      if (this.recording && title) {
+        const current = identity ?? document.createElement('span');
+        current.className = 'ui-shell-target-identity';
+        current.dataset.targetIdentity = 'true';
+        current.textContent = `当前窗口 · ${title}`;
+        current.title = `${title}（录制中锁定）`;
+        if (!identity) brand.appendChild(current);
+      } else identity?.remove();
+    }
+  }
+
+  private syncRunNotice(): void {
+    // 运行失败 / 未连接提醒（spec §2.3.4：失败要有 notice，不能静默禁用按钮）
+    let diagnostic: string | undefined;
+    const noticeText = (() => {
+      if (this.stoppedStep) {
+        const { id, failed } = this.stoppedStep;
+        const steps = this.flattenSteps();
+        const index = steps.findIndex(step => step.id === id);
+        const step = steps[index];
+        const subject = step ? `第 ${index + 1} 步「${describeStepBrief(step)}」` : `步骤 ${id}`;
+        const context = failed ? `运行中断：${subject}失败。` : `运行在${subject}中断。`;
+        if (failed && step?.target && this.runNoticeText?.includes('CDP_TARGET_NOT_FOUND:') && this.runNoticeText.includes(step.target)) {
+          diagnostic = this.runNoticeText.replace(/^运行中断：/, '');
+          return `${context} 找不到这一步所需的界面，请检查该界面是否仍然打开。`;
+        }
+        return this.runNoticeText ? `${context} ${this.runNoticeText.replace(/^运行中断：/, '')}` : `${context} 请核实软件当前状态后再决定是否重跑。`;
+      }
+      return this.runNoticeText;
+    })();
+    const old = this.mount.querySelector<HTMLElement>('[data-run-notice]');
+    if (noticeText) {
+      const notice = old ?? document.createElement('div');
+      // Avoid folding a diagnostic the user has opened when an unchanged status is rendered again.
+      if (old?.firstChild?.textContent === noticeText && old.querySelector('code')?.textContent === diagnostic) return;
+      notice.className = 'ui-shell-run-notice';
+      notice.setAttribute('data-run-notice', 'true');
+      notice.textContent = noticeText;
+      if (diagnostic) notice.appendChild(technicalDetails('技术详情', diagnostic));
+      if (!old) this.mount.querySelector('[data-header]')?.after(notice);
+    } else old?.remove();
   }
 
   private openInspector(stepId: string): void {
-    if (!this.findStep(stepId)) return;
+    const step = this.findStep(stepId);
+    if (!step) return;
+    this.editorDraft = step;
     this.selectedStepId = stepId;
     if (this.selectedIds.size <= 1) this.selectedIds = new Set([stepId]);
     this.detailOpen = true;
@@ -2033,6 +2703,7 @@ export class UiShell {
   private closeInspector(): void {
     if (!this.detailOpen && !this.saveNotice) return;
     this.detailOpen = false;
+    this.editorDraft = undefined;
     this.saveNotice = false;
     const pane = this.mount.querySelector('[data-detail]') as HTMLElement | null;
     this.mount.setAttribute('data-layout', this.layoutMode());
@@ -2053,6 +2724,7 @@ export class UiShell {
     this.packMenuIds = undefined;
     this.cfgPrimary = false;
     this.detailOpen = false;
+    this.editorDraft = undefined;
     this.saveNotice = false;
     if (this.selectedStepId) this.selectedIds = new Set([this.selectedStepId]);
     else this.selectedIds.clear();
@@ -2101,6 +2773,7 @@ export class UiShell {
     this.selectedStepId = stepId;
     this.selectedIds = new Set([stepId]);
     this.detailOpen = false;
+    this.editorDraft = undefined;
     this.saveNotice = false;
     this.packMenuIds = undefined;
     this.cfgPrimary = true;
@@ -2210,7 +2883,8 @@ export class UiShell {
     for (const node of canvas.querySelectorAll('[data-cfg-node]')) {
       const id = node.getAttribute('data-cfg-node');
       if (!id || !ids.includes(id)) continue;
-      const box = this.nodeBoxInCanvas(node as HTMLElement, canvas, cr);
+      const anchor = kind === 'detail' ? node.querySelector(':scope > .ui-shell-cfg-group-head') ?? node : node;
+      const box = this.nodeBoxInCanvas(anchor as HTMLElement, canvas, cr);
       minL = Math.min(minL, box.left);
       minT = Math.min(minT, box.top);
       maxR = Math.max(maxR, box.right);
@@ -2230,10 +2904,35 @@ export class UiShell {
       el.setAttribute('data-float-origin', 'fallback');
       return;
     }
-    const nodeBox: FloatBox = { left: minL, top: minT, right: maxR, bottom: maxB };
+    let nodeBox: FloatBox = { left: minL, top: minT, right: maxR, bottom: maxB };
     const ow = Math.max(el.offsetWidth || 0, kind === 'detail' ? 280 : 168);
-    const oh = Math.max(el.offsetHeight || 0, kind === 'detail' ? 180 : 32);
-    const pos = floatingChromePosition(nodeBox, { width: canvasW, height: canvasH }, { width: ow, height: oh }, kind);
+    let oh = Math.max(el.offsetHeight || 0, kind === 'detail' ? 180 : 32);
+    let pos = floatingChromePosition(nodeBox, { width: canvasW, height: canvasH }, { width: ow, height: oh }, kind);
+    const menu = kind === 'detail' ? canvas.querySelector<HTMLElement>('[data-pack-menu]') : null;
+    const menuBox = () => menu ? {
+      left: parseFloat(menu.style.left) || 0, top: parseFloat(menu.style.top) || 0,
+      right: (parseFloat(menu.style.left) || 0) + (menu.offsetWidth || 168),
+      bottom: (parseFloat(menu.style.top) || 0) + (menu.offsetHeight || 32),
+    } : undefined;
+    const proposed = { left: pos.left, top: pos.top, right: pos.left + ow, bottom: pos.top + oh };
+    const toolbarBox = menuBox();
+    const hitsNode = boxesIntersect(nodeBox, proposed);
+    const hitsToolbar = toolbarBox && boxesIntersect(toolbarBox, proposed);
+    if (kind === 'detail' && cr.height > 0 && !hitsNode && hitsToolbar && canvasH - toolbarBox.bottom - 16 >= Math.min(180, oh)) {
+      pos.top = toolbarBox.bottom + 8;
+      el.style.maxHeight = `${Math.min(520, canvasH - pos.top - 8)}px`;
+    } else if (kind === 'detail' && cr.height > 0 && (hitsNode || hitsToolbar)) {
+      this.cfgView?.panNodeToTop(ids[0]);
+      const node = [...canvas.querySelectorAll('[data-cfg-node]')].find(candidate => candidate.getAttribute('data-cfg-node') === ids[0]);
+      const anchor = node?.querySelector(':scope > .ui-shell-cfg-group-head') ?? node;
+      if (anchor) nodeBox = this.nodeBoxInCanvas(anchor as HTMLElement, canvas, cr);
+      if (menu) this.placePackMenu(menu, canvas);
+      const toolbarBottom = menuBox()?.bottom ?? 0;
+      const top = Math.max(nodeBox.bottom, toolbarBottom) + 8;
+      el.style.maxHeight = `${Math.max(64, canvasH - top - 8)}px`;
+      oh = el.offsetHeight || oh;
+      pos = { left: Math.min(Math.max(8, nodeBox.left), Math.max(8, canvasW - ow - 8)), top };
+    }
     el.style.left = `${pos.left}px`;
     el.style.top = `${pos.top}px`;
     el.setAttribute('data-float-origin', 'bbox');
@@ -2278,6 +2977,19 @@ export class UiShell {
     }
     const root = this.mount;
     root.innerHTML = '';
+    const currentScriptKey = scriptEvidenceKey(this.script);
+    if (this.renderedScriptKey !== undefined && this.renderedScriptKey !== currentScriptKey) {
+      this.sharedRunMatchesScript = false;
+      this.stepStatus.clear();
+      this.stoppedStep = undefined;
+      this.runNoticeText = undefined;
+      this.failureScene = undefined;
+      this.sharedFailure = undefined;
+    }
+    this.renderedScriptKey = currentScriptKey;
+    this.stepHasRegion.clear();
+    for (const step of this.flattenSteps()) this.stepHasRegion.set(step.id, !!shotLocatorOf(step));
+    for (const id of this.invalidatedShots.keys()) if (!this.stepHasRegion.has(id)) this.invalidatedShots.delete(id);
 
     // 持久横幅（演示模式/录制警告）：render 每次重建 DOM，故 banner 必须从实例字段重新渲染，
     // 否则 insertStep 等后续 render 会把它冲掉（此前 banner 在 render 外 prepend 即被此问题吞掉）。
@@ -2289,20 +3001,14 @@ export class UiShell {
     root.style.overflow = 'hidden';
     root.style.maxWidth = '100%';
     root.appendChild(this.renderFluidField());
-    if (this.bannerText) {
-      const bar = document.createElement('div');
-      bar.className = 'ui-shell-banner' + (this.bannerDemo ? ' banner--demo' : '');
-      bar.setAttribute('data-banner', 'true');
-      bar.textContent = this.bannerText;
-      root.appendChild(bar);
-    }
+    this.syncBanner();
 
     // 录制中提示（spec §2.2）：按钮文案之外再给一条横幅，避免「点了开始录制却像没反应」。
     if (this.recording) {
       const bar = document.createElement('div');
       bar.className = 'ui-shell-banner banner--recording';
       bar.setAttribute('data-recording-banner', 'true');
-      bar.textContent = '录制中：请到靶机里点击或输入，步骤会实时出现在工作台。再点「停止录制」结束。';
+      bar.textContent = '录制中：请在目标软件中操作，步骤会自动加入脚本。点击「停止录制」结束。';
       root.appendChild(bar);
     }
 
@@ -2331,20 +3037,19 @@ export class UiShell {
     const wordmark = document.createElement('div');
     wordmark.className = 'ui-shell-wordmark';
     wordmark.setAttribute('data-wordmark', 'true');
+    wordmark.appendChild(workbenchIcon('flow', 'ui-shell-brand-mark'));
     const titleText = document.createElement('span');
     titleText.className = 'ui-shell-wordmark-label';
     titleText.setAttribute('data-product-title', 'true');
     titleText.textContent = WORDMARK_TEXT;
     wordmark.appendChild(titleText);
     brand.appendChild(wordmark);
-    mountWordmark(wordmark);
 
     const conn = document.createElement('span');
     conn.className = 'ui-shell-conn';
     conn.setAttribute('data-conn-status', 'true');
+    conn.setAttribute('data-connected', String(this.connected));
     conn.textContent = this.connected ? '已连接' : '未连接';
-    const targetTitle = this.connectedTargetTitle();
-    if (targetTitle) conn.title = targetTitle;
     brand.appendChild(conn);
 
     if (typeof document !== 'undefined') document.title = WORDMARK_TEXT;
@@ -2352,9 +3057,12 @@ export class UiShell {
     const dot = document.createElement('span');
     dot.className = 'rec-dot' + (this.recording ? ' on' : '');
     brand.appendChild(dot);
+    if (this.recording) {
+      const label = document.createElement('span');
+      label.className = 'badge ui-shell-recording-label';
+      label.textContent = '录制中'; brand.appendChild(label);
+    }
 
-    // 注：原顶栏「当前窗口」target 下拉已移除——点选态改为向全部 target 注入（见
-    // src/cdp/adapter.ts 点选态说明），无需手动切窗口；手动 snapshot 默认取首层。
     header.appendChild(brand);
 
     // 操作栏进顶栏第二行，不再钉在窗口底。data-action 名不变。
@@ -2365,6 +3073,7 @@ export class UiShell {
       const b = document.createElement('button');
       b.className = cls;
       b.textContent = label;
+      if (action !== 'insert') b.prepend(workbenchIcon(action));
       b.setAttribute('data-action', action);
       b.disabled = disabled;
       actions.appendChild(b);
@@ -2373,11 +3082,12 @@ export class UiShell {
     {
       const rec = document.createElement('button');
       rec.textContent = this.recording ? '停止录制' : '开始录制';
+      rec.prepend(workbenchIcon('toggle-record'));
       rec.setAttribute('data-action', 'toggle-record');
       rec.setAttribute('data-recording', this.recording ? 'true' : 'false');
       rec.disabled = !this.connected && !this.recording;
       if (this.recording) rec.className = 'danger';
-      else rec.className = 'primary';
+      else rec.className = '';
       actions.appendChild(rec);
     }
     const insertBtn = addBtn('插入步骤 ▾', 'insert');
@@ -2386,7 +3096,7 @@ export class UiShell {
     insertWrap.setAttribute('data-insert-wrap', 'true');
     insertBtn.replaceWith(insertWrap);
     insertWrap.appendChild(insertBtn);
-    addBtn('运行全部', 'run-all');
+    addBtn('运行全部', 'run-all', 'primary');
     addBtn('导入', 'import');
     addBtn('导出', 'export');
     addBtn('清空', 'clear', 'danger');
@@ -2414,23 +3124,7 @@ export class UiShell {
     header.appendChild(actions);
     root.appendChild(header);
 
-    // 运行失败 / 未连接提醒（spec §2.3.4：失败要有 notice，不能静默禁用按钮）
-    const noticeText = (() => {
-      if (this.lastFailedStepId) {
-        const failed = this.flattenSteps().find((s) => s.id === this.lastFailedStepId);
-        return failed
-          ? `运行中断：第 ${this.flattenSteps().indexOf(failed) + 1} 步「${describeStep(failed)}」失败，请检查后重跑。`
-          : `运行中断：步骤 ${this.lastFailedStepId} 失败。`;
-      }
-      return this.runNoticeText;
-    })();
-    if (noticeText) {
-      const notice = document.createElement('div');
-      notice.className = 'ui-shell-run-notice';
-      notice.setAttribute('data-run-notice', 'true');
-      notice.textContent = noticeText;
-      root.appendChild(notice);
-    }
+    this.syncRunNotice();
 
     // 主体：步骤流图 | 预览舞台。详情是叠加层，不占常驻右栏。
     const body = document.createElement('div');
@@ -2444,7 +3138,8 @@ export class UiShell {
     cfg.style.overflow = 'hidden';
     const cfgTitle = document.createElement('div');
     cfgTitle.className = 'ui-shell-pane-title';
-    cfgTitle.innerHTML = '<span>步骤流图</span><span>拖拽调序 · 框选打包 · 单选编辑</span>';
+    cfgTitle.innerHTML = '<span class="ui-shell-pane-heading">步骤流图</span><span class="ui-shell-pane-subtitle"></span>';
+    cfgTitle.querySelector('.ui-shell-pane-subtitle')!.textContent = this.recording ? '正在捕获操作' : this.script.note || '拖拽调序 · 框选打包 · 单选编辑';
     cfg.appendChild(cfgTitle);
     const cfgTree = document.createElement('div');
     cfgTree.className = 'ui-shell-cfg-canvas';
@@ -2468,8 +3163,10 @@ export class UiShell {
           }
           this.selectForView(stepId);
         },
-        onReorder: (dragId, dropId) => {
-          this.script = ScriptEditor.relocate(this.script, dragId, dropId);
+        canReorder: () => !this.running && this.externalMode === 'idle' && !this.pickMode && !this.recordingStopping,
+        onReorder: (dragId, dropId, placement) => {
+          if (this.running || this.externalMode !== 'idle' || this.pickMode || this.recordingStopping) return;
+          this.script = ScriptEditor.relocate(this.script, dragId, dropId, placement);
           this.render();
         },
         onMarquee: (ids) => {
@@ -2549,6 +3246,15 @@ export class UiShell {
 
     const stageWrap = document.createElement('div');
     stageWrap.className = 'ui-shell-stage-wrap';
+    const stageTitle = document.createElement('div');
+    stageTitle.className = 'ui-shell-pane-title';
+    stageTitle.innerHTML = '<span class="ui-shell-pane-heading">步骤截图</span><span class="ui-shell-pane-subtitle">随步骤保存的画面</span>';
+    stageWrap.appendChild(stageTitle);
+    const previewContext = document.createElement('div');
+    previewContext.className = 'ui-shell-preview-context';
+    previewContext.setAttribute('data-preview-context', 'true');
+    previewContext.textContent = this.recording ? '最近录制步骤 · 截图' : '选择步骤查看截图';
+    stageWrap.appendChild(previewContext);
     const stage = document.createElement('div');
     stage.className = 'ui-shell-stage';
     stage.setAttribute('data-stage', 'true');
@@ -2585,6 +3291,7 @@ export class UiShell {
     this.repositionFloatingChrome();
     this.watchFloatingChrome(cfgTree);
     this.applyPreview();
+    this.syncActivityControls();
 
     this.stepsEl = undefined;
 
@@ -2611,6 +3318,23 @@ export class UiShell {
       const menu = document.createElement('div');
       menu.className = 'ui-shell-insert-menu';
       menu.setAttribute('data-insert-menu', 'true');
+      const position = document.createElement('label');
+      position.className = 'ui-shell-edit-field';
+      position.textContent = '插入位置';
+      const placement = document.createElement('select');
+      placement.setAttribute('data-insert-position', 'true');
+      if (this.selectedStepId) {
+        const option = document.createElement('option');
+        option.value = 'selected';
+        const branch = this.flattenSteps().some(s => s.control?.kind === 'if' && s.children?.some(c => c.id === this.selectedStepId));
+        option.textContent = branch ? '所选分支末尾' : '所选步骤之后';
+        placement.appendChild(option);
+      }
+      const end = document.createElement('option');
+      end.value = 'end'; end.textContent = '脚本末尾'; placement.appendChild(end);
+      placement.value = this.insertAtEnd ? 'end' : 'selected';
+      placement.addEventListener('change', () => { this.insertAtEnd = placement.value === 'end'; });
+      position.appendChild(placement); menu.appendChild(position);
       const kinds: { type: string; label: string }[] = [
         { type: 'wait', label: '等待时间' },
         { type: 'waitUntil', label: '等待元素出现' },
@@ -2661,7 +3385,7 @@ export class UiShell {
     this.markStepItemSelected(item, step.id === this.selectedStepId);
     const desc = document.createElement('span');
     desc.className = 'ui-shell-step-desc';
-    desc.textContent = `${idx + 1}. ${describeStep(step)}`;
+    desc.textContent = `${idx + 1}. ${describeStepBrief(step)}`;
     item.appendChild(desc);
 
     const ops = document.createElement('span');

@@ -52,12 +52,13 @@ describe('ScriptEditor 编辑操作', () => {
 });
 
 describe('触发编排（M3 组件对外：Recorder 产物 → 对目标软件响应）', () => {
-  function stubAdapter(): CdpAdapter {
+  function stubAdapter(trace: unknown[]): CdpAdapter {
     return {
       async connect() {}, async disconnect() {},
       listTargets: () => [{ id: 'w1', type: 'page', title: 'main', isMain: true }],
       selectTarget() {},
-      async click() {}, async fill() {}, async select() {}, async hover() {}, async wait() {},
+      async click(locator) { trace.push(['click', locator]); },
+      async fill(locator, value) { trace.push(['fill', locator, value]); }, async select() {}, async hover() {}, async wait() {},
       async eval() { return null; }, async snapshot() { return []; }, async query() { return null; },
       async pageText() { return null; },
     } as CdpAdapter;
@@ -72,7 +73,9 @@ describe('触发编排（M3 组件对外：Recorder 产物 → 对目标软件�
     evs.forEach((e) => rec.record(e));
     const script = rec.buildScript({ name: 'CodeBuddy' });
 
-    const res = await runCli({ adapter: stubAdapter(), script });
+    const trace: unknown[] = [];
+    const res = await runCli({ adapter: stubAdapter(trace), script });
+    expect(trace).toEqual([['fill', { name: 'Username' }, 'admin'], ['click', { role: 'button', name: 'Login' }]]);
     expect(res.ok).toBe(true);
   });
 
@@ -87,7 +90,9 @@ describe('触发编排（M3 组件对外：Recorder 产物 → 对目标软件�
       { id: 'pre', type: 'fill', locator: { name: 'Input' }, params: { value: '你好' }, source: 'recorded' },
       0,
     );
-    const res = await runCli({ adapter: stubAdapter(), script });
+    const trace: unknown[] = [];
+    const res = await runCli({ adapter: stubAdapter(trace), script });
+    expect(trace).toEqual([['fill', { name: 'Input' }, '你好'], ['click', { role: 'button', name: 'Send' }]]);
     expect(res.ok).toBe(true);
     expect(script.steps).toHaveLength(2);
   });

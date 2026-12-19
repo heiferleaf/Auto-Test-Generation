@@ -28,7 +28,7 @@ import type { StepProgress } from '../src/executor/executor';
  * 其余动作方法为空实现。目的是让 WS 线路上跑的是**真实进度事件流**，
  * 而非测试自己造的假事件。
  */
-type StubAdapter = BridgeAdapter & { calls: string[] };
+type StubAdapter = BridgeAdapter & Required<Pick<CdpAdapter, 'pageText'>> & { calls: string[] };
 
 function makeBridgeStubAdapter(failOnName?: string): StubAdapter {
   const calls: string[] = [];
@@ -153,26 +153,11 @@ class TestClient {
 
 let harness: Harness | undefined;
 let client: TestClient | undefined;
-/** 本文件里额外开出的 WsKernel 底层 ws 句柄，用例结束统一关，避免 vitest 挂住。 */
-let kernelSockets: WebSocket[] = [];
-
-/**
- * 用真实 WsKernel 建连，并返回关闭它底层 ws 的方法。
- * WsKernel 本身不暴露 close（浏览器侧单例，随页面生命周期走），
- * 故测试侧自己记住句柄——不为了测试给生产类加方法。
- */
-function openKernel(url: string): { kernel: WsKernel; close: () => void } {
-  const kernel = new WsKernel(url);
-  const ws = (kernel as unknown as { ws: WebSocket }).ws;
-  kernelSockets.push(ws);
-  return { kernel, close: () => { try { ws.close(); } catch { /* 已关闭 */ } } };
-}
+let kernel: WsKernel | undefined;
 
 afterEach(async () => {
-  for (const ws of kernelSockets) {
-    try { ws.close(); } catch { /* 已关闭 */ }
-  }
-  kernelSockets = [];
+  kernel?.close();
+  kernel = undefined;
   client?.close();
   client = undefined;
   await harness?.close();
@@ -231,10 +216,7 @@ describe('step-progress 经真实 WebSocket 端到端传输', () => {
   it('pageText 经真实 WS 往返：无参时不带 null 参数，有参时子树限定传到位', async () => {
     const adapter = makeBridgeStubAdapter();
     harness = await openHarness(adapter);
-    client = await TestClient.connect(harness.url);
-
-    // 走真实 WsKernel（浏览器侧实现），不是再造一个 mock 客户端。
-    const { kernel, close } = openKernel(harness.url);
+    kernel = new WsKernel(harness.url);
 
     await expect(kernel.pageText()).resolves.toBe('整页文本');
     // 桥端收到的是空 args，不是 [null]：这就是 WsKernel 里刻意不传 undefined 参数的原因。
@@ -243,21 +225,14 @@ describe('step-progress 经真实 WebSocket 端到端传输', () => {
     // 有参：selector 必须原样抵达，否则"只搜某子树"会静默退化成搜整页。
     await kernel.pageText('#result');
     expect(adapter.pageText).toHaveBeenLastCalledWith('#result');
-
-    close();
   });
 
   it('pageText 返回 null 时跨 WS 不被吞成 undefined（调用方能区分"取不到"）', async () => {
     const adapter = makeBridgeStubAdapter();
     adapter.pageText = vi.fn(async () => null);
     harness = await openHarness(adapter);
-    client = await TestClient.connect(harness.url);
-
-    const { kernel, close } = openKernel(harness.url);
-    const r = await kernel.pageText();
-    // JSON 往返后必须仍是 null：断言层靠 `!= null` 区分"取不到文本"与"空文本"。
-    expect(r === null || r === undefined).toBe(true);
-    close();
+    kernel = new WsKernel(harness.url);
+    await expect(kernel.pageText()).resolves.toBeNull();
   });
 
   it('textContains 经 WsKernel 走完整条兜底链路（快照不含目标文字时回落整页）', async () => {
@@ -266,9 +241,7 @@ describe('step-progress 经真实 WebSocket 端到端传输', () => {
     adapter.snapshot = vi.fn(async () => [{ role: 'button', name: '搜索', text: '搜索' }]);
     adapter.pageText = vi.fn(async () => '搜索完成，共 3 条记录');
     harness = await openHarness(adapter);
-    client = await TestClient.connect(harness.url);
-
-    const { kernel, close } = openKernel(harness.url);
+    kernel = new WsKernel(harness.url);
     const passed = await runAssertion(
       kernel as unknown as CdpAdapter,
       { kind: 'textContains', value: '共 3 条记录' },
@@ -276,7 +249,6 @@ describe('step-progress 经真实 WebSocket 端到端传输', () => {
     expect(passed.passed).toBe(true);
     // 证明确实走了兜底，不是碰巧在快照里找到的。
     expect(adapter.pageText).toHaveBeenCalled();
-    close();
   });
 
   it('进度事件载荷跨 JSON 往返后字段完好（stepId/status 均为字符串）', async () => {
@@ -288,7 +260,7 @@ describe('step-progress 经真实 WebSocket 端到端传输', () => {
 
     const first = client.events.find((e) => e.event === 'step-progress');
     expect(first).toBeDefined();
-    expect(first!.data).toEqual({ stepId: 'a', status: 'running' });
+    expect(first!.data).toEqual({ runId: expect.any(String), stepId: 'a', status: 'running' });
   });
 
   // 高亮截图的补拍时机：截图必须由桥端在**该步执行之前**拍，随 running 事件回传。
@@ -323,7 +295,7 @@ describe('step-progress 经真实 WebSocket 端到端传输', () => {
     expect(Buffer.from(shots[0] as string, 'base64').toString()).toBe('png-bytes');
   });
 
-  it('不传 shotPlan 时不拍图，running 载荷保持 { stepId, status }（旧路径不受影响）', async () => {
+  it('旧适配器未收到 shotPlan 时不额外拍图，running 仍带本轮 runId', async () => {
     const adapter = makeBridgeStubAdapter();
     harness = await openHarness(adapter);
     client = await TestClient.connect(harness.url);
@@ -332,7 +304,7 @@ describe('step-progress 经真实 WebSocket 端到端传输', () => {
 
     expect(adapter.screenshot).not.toHaveBeenCalled();
     expect(client.events.find((e) => e.event === 'step-progress')?.data)
-      .toEqual({ stepId: 'a', status: 'running' });
+      .toEqual({ runId: expect.stringMatching(/\S/), stepId: 'a', status: 'running' });
   });
 
   it('桥端截图失败时运行不被中断（截图是辅助能力）', async () => {
@@ -374,7 +346,7 @@ describe('step-progress 经真实 WebSocket 端到端传输', () => {
     const bad = {
       schema: SCRIPT_SCHEMA,
       app: { name: 'Bad', version: '1' },
-      steps: [{ id: 'g', type: 'click', control: { kind: 'sequence' }, children: [null] }],
+      steps: [{ id: 'g', type: 'click', source: 'manual', control: { kind: 'sequence' }, children: [null] }],
     };
     const res = await client.call('playback', bad);
 
@@ -392,6 +364,9 @@ describe('step-progress 经真实 WebSocket 端到端传输', () => {
     const afterFirst = client.progress().length;
     await client.call('playback', scriptOf([clickStep('b', 'B')]));
 
+    const ids = client.events.filter(event => event.event === 'step-progress').map(event => (event.data as { runId: string }).runId);
+    expect(ids.every(id => typeof id === 'string' && id.length > 0)).toBe(true);
+    expect(ids[0]).toBe(ids[1]); expect(ids[2]).toBe(ids[3]); expect(ids[0]).not.toBe(ids[2]);
     expect(afterFirst).toBe(2);
     expect(client.progress()).toEqual(['a:running', 'a:pass', 'b:running', 'b:pass']);
   });

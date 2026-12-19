@@ -1,16 +1,32 @@
 # 测试清单（M1–M3）
 
-> 本文档汇总 `test/` 目录下全部测试的内容与期待结果，供集成测试 / 系统测试参考。
-> 测试命令本身固定不变（见 CODEBUDDY.md §5.1）：日常 `npm test` 全量跑（真机用例自动 skip），
+> 本文档记录 M1–M3 的测试文件和本次更新的 WorkBuddy 验收用例，供集成测试和系统测试参考。
+> 项目约定见 AGENTS.md §5。日常使用 `npm test` 启动默认回归，真机用例按环境开关启用，
 > 真机测试靠 `CODEBUDDY_LIVE=1` / `WORKBUDDY_LIVE=1` 环境变量开启，命令仍是 `npm test -- <文件>`。
 
 ## 运行矩阵
+
+### 整合回归
+
+- 多窗口录制用真实 DOM 事件，分别延迟读取和回执。核对穿插点击、慢速填写、实时推送、停录回收与断线时已收到的历史。
+- 在工作台经运行按钮检查等待中、已通过和未执行的空配图文案。分支组的状态不得出现在未选子卡中。
+- 占用端口或发送非法端口，检查启动、连接和停止次数。用两个不同的浏览器端点模拟端口易主，确认关闭只到已验证的进程。跨平台启动替身提前退出或仅暴露后台任务时应拒绝接入。
+
+### 文件选择
+
+另测 Windows 独占读锁、非法引用的数组下标与路径脱敏、派发后丢失回执。锁定未选分支的文件时，前置操作计数必须为零。派发后未收到回执时，选择调用仅一次，运行状态应为结果未确认。
+
+合成夹具文件和同名目录外文件使用不同内容。先经过公开 MCP 导入、打开，在没有目录时仍可查看。执行前验证整稿，未选分支缺文件也应阻止第一步。实际应用读取所选文件的名字、顺序和正文，记录 input、change 事件及提交次数。检查隐藏输入、多选、同名歧义、禁用和错误控件，核对软件内移除后的附件数和后置失败不重发。工作台经应用入口验证展示及导出，产物不得写入宿主绝对路径。
+
+### 视觉判定失败
+
+模拟明确的布尔结果、无截图、空图、缺失配置、服务异常、无法解析或缺少布尔结果。只有明确布尔结果可以选择分支。故障时两侧动作计数都应为零，普通断言保留可读失败原因。默认测试隔离用户配置与外部网络。
 
 | 层级 | 默认 `npm test` | 真机（LIVE） |
 |---|---|---|
 | 单元 / 集成前基础层（1–12 号文件） | ✅ 全跑 | — |
 | `webview-cdp` 的 mock 部分 | ✅ 全跑 | 其真机用例需 `CODEBUDDY_LIVE=1` |
-| 集成 / 系统 / 录制（13–17 号文件） | ⏭ skip | ✅ 需 `CODEBUDDY_LIVE` / `WORKBUDDY_LIVE` |
+| 集成 / 系统 / 录制（13–17 号文件） | 运行离线契约检查，跳过各自的真机部分 | 依目标和夹具启用 `CODEBUDDY_LIVE` 或 `WORKBUDDY_LIVE` |
 
 **目录约定**
 - `test/fixtures/`：预期结果说明文件（`*-expected.md`），被集成测试读取作对照契约。
@@ -112,9 +128,9 @@
 |---|---|---|---|
 | 列出 contexts 并识别内层 UI | 推送 ctx1(默认)/ctx3(内层) | `findUiContext()===3` | 否 |
 | evaluate 转发内层 | — | 返回值 `'你好'` 且 `capturedCtx===3` | 否 |
-| fill contenteditable | — | 发出 `Input.insertText`，`text==='你好'` | 否 |
+| 填写富文本 | 应用允许、取消、重定向焦点或在微任务中改写 | 允许时只编辑指定对象一次。拒绝或改写时返回失败。 | 否 |
 | 原始 target 建 WebviewCdpTarget | 带 webSocketDebuggerUrl | entries 长 2、类型 page/webview | 否 |
-| CodeBuddy 内层输入框可达 | 连 9222，找 `[role=textbox]` 的 webview | fill `'你好'` 后读回含 `'你好'`（30s 超时） | **是** |
+| Electron 原生内嵌页编辑 | 自有实例，宿主有焦点，内嵌页存在两个编辑区 | 替换、清空、恢复的值均严格读回，可信输入各一次。邻居和宿主零写入。 | `ATG_RENDERED_TEXT_ELECTRON` |
 
 ### `test/targets.test.ts` — CDP target 分类（iframe→webview 偏差修正）
 | 用例 | 测试内容 | 期待结果 |
@@ -128,8 +144,8 @@
 
 ## 2. 集成 / 系统 / 录制测试（LIVE 门控）
 
-> 以下全部需要靶机 GUI 已启动（`node scripts/launch-target.mjs --name codebuddy --port 9222` / `--name workbuddy --port 9233`，跨平台）。
-> 无环境变量时整文件 skip。
+> 真机用例连接已启用调试端口的目标应用。使用项目 MCP 的 `launch-target` 时以返回的端口为准。未开启对应 LIVE 变量时仅运行离线用例。
+> 可用跨平台入口 `node scripts/launch-target.mjs --name codebuddy --port 9222` 或 `--name workbuddy --port 9233` 准备独立实例。
 
 ### `test/integration-codebuddy.test.ts` — CodeBuddy 真机（端口 9222）
 | 用例 | 测试内容 | 期待结果 | LIVE |
@@ -141,13 +157,18 @@
 | 步骤5 侧栏可见且在视口 | `locateVisual({name:'侧栏'})` | `visible===true` 且 `inViewport===true` | 是 |
 | 契约自查 | 读 `fixtures/codebuddy-expected.md` | 文件非空且含 `'预期'`（默认跑） | 否 |
 
-### `test/integration-workbuddy.test.ts` — WorkBuddy 真机（端口 9233）
+### `test/integration-workbuddy.test.ts` — WorkBuddy 公开 MCP 真机
 | 用例 | 测试内容 | 期待结果 | LIVE |
 |---|---|---|---|
-| 步骤1 连接+枚举多 webview | 连 9233 | `targets.length>0`、`pages.length>=1` | 是 |
-| 步骤2 截图非空白且落盘 | `screenshot({savePath})` | 字节 `>0` 且文件存在 | 是 |
-| 步骤3 webview 内层可达 | 找含 `[role=textbox]` 的 webview | `dialogWv` 为真（方案 C 跨应用） | 是 |
-| 契约自查 | 读 `fixtures/workbuddy-expected.md` | 文件非空且含 `'预期'`（默认跑） | 否 |
+| 识别目标 | 主窗口身份、品牌和新建任务控件 | 错误软件和只有同名标题的窗口不能通过操作前检查 | 否 |
+| 从维护稿选组 | 从当前 WorkBuddy 稿提取定时任务组 | 保留该组的全部步骤；缺少该组时报错 | 否 |
+| 解析端口 | 默认值、有效覆盖值和非法端口 | 默认连接 9233，显式值使用实际端口，非法输入在连接前报错 | 否 |
+| 主窗口截图 | 用标准输入输出 SDK 连接项目 MCP，调用 `page.screenshot` | PNG 有可见颜色变化，落盘内容与返回的图像一致 | 是 |
+| 定时任务搜索 | 默认在具备已暂停分组的账号上回放完整搜索流程 | 无匹配提示出现在结果区，清除后列表和新建任务页恢复 | 是 |
+| 更多操作（交互专项） | 设置 `WORKBUDDY_MENU_INTERACTION=1` 后检查展开、错误起点和收起 | 验证指定菜单的可见状态，此用例只覆盖菜单交互 | 是 |
+| 旧版内嵌编辑器 | 在有该界面的实例上设置 `WORKBUDDY_EMBEDDED_EDITOR=1` | 已枚举的 webview 中能读取可见输入框 | 是 |
+
+运行命令和各场景的起始条件见[WorkBuddy 真机测试说明](../../test/fixtures/workbuddy-expected.md)。
 
 ### `test/integration-recording.test.ts` — M3 真机录制监听
 | 用例 | 测试内容 | 期待结果 | LIVE |
@@ -181,12 +202,12 @@
 | `cli.test.ts` | 2 | 否 | CLI 成功/失败返回 |
 | `executor.test.ts` | 2 | 否 | 步骤执行器映射 + 断言失败抛错 |
 | `editor.test.ts` | 8 | 否 | ScriptEditor 编辑 + 录制回放 |
-| `webview-cdp.test.ts` | 5（1 LIVE） | 部分 | M2 方案 C webview 内层 |
+| `webview-cdp.test.ts` | 8（1 项独立 Electron） | 部分 | M2 方案 C webview 内层 |
 | `targets.test.ts` | 4 | 否 | CDP target 分类偏差修正 |
 | `integration-codebuddy.test.ts` | 6（5 LIVE + 1 自查） | 是 | CodeBuddy 真机 + 可视化 |
-| `integration-workbuddy.test.ts` | 4（3 LIVE + 1 自查） | 是 | WorkBuddy 真机（方案 C 通用） |
+| `integration-workbuddy.test.ts` | 7（3 离线、2 默认真机、2 专项） | 是 | WorkBuddy 主界面截图与定时任务搜索；菜单交互、旧版 webview 分别按需启用 |
 | `integration-recording.test.ts` | 1 | 是 | M3 真机录制→回放 |
 | `integration-dynamic-webview.test.ts` | 1 | 是 | M3 动态 target 监听与注入 |
 | `system-record-replay.test.ts` | 2 | 是 | M3 系统闭环 |
 
-**统计**：17 个文件、约 71 个 `it` 用例。默认 `npm test` 跑 1–12 号（含 `webview-cdp` 的 mock 部分与两集成文件的契约自查）；13–17 号及 `webview-cdp` 真机用例需 `CODEBUDDY_LIVE` / `WORKBUDDY_LIVE`。
+本节记录早期 17 个文件的测试清单。当前离线回归通过 `npm test` 执行，真机分组与启动条件见各软件对应的用例说明。

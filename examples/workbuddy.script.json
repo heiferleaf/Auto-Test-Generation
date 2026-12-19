@@ -1,0 +1,1315 @@
+{
+  "schema": "electron-auto-test/step/v2",
+  "app": {
+    "name": "WorkBuddy",
+    "version": "5.11.3"
+  },
+  "steps": [
+    {
+      "id": "search-scheduled-tasks",
+      "type": "wait",
+      "source": "agent",
+      "control": {
+        "kind": "sequence",
+        "name": "在定时任务中搜索，清除筛选并返回新建任务"
+      },
+      "meta": {
+        "note": "起点为新建任务页，当前中文定时任务列表显示“已暂停”状态分组。用预期无匹配的测试词检查搜索结果，清除后恢复列表。"
+      },
+      "children": [
+        {
+          "id": "require-task-home",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "role": "button",
+                "name": "创作文档"
+              }
+            },
+            "timeoutMs": 8000
+          },
+          "meta": {
+            "note": "确认起点为新建任务页"
+          }
+        },
+        {
+          "id": "open-schedules",
+          "type": "click",
+          "source": "agent",
+          "locator": {
+            "role": "tab",
+            "name": "定时任务"
+          },
+          "meta": {
+            "note": "打开定时任务"
+          }
+        },
+        {
+          "id": "require-schedule-list",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "textContains",
+              "locator": {
+                "testId": "automation-workspace"
+              },
+              "value": "已暂停"
+            },
+            "timeoutMs": 8000
+          },
+          "meta": {
+            "note": "确认已经显示任务状态分组"
+          }
+        },
+        {
+          "id": "open-search",
+          "type": "click",
+          "source": "agent",
+          "locator": {
+            "role": "button",
+            "name": "搜索定时任务/记录"
+          },
+          "meta": {
+            "note": "展开定时任务的搜索框"
+          }
+        },
+        {
+          "id": "enter-unmatched-query",
+          "type": "fill",
+          "source": "agent",
+          "locator": {
+            "role": "textbox"
+          },
+          "params": {
+            "value": "atg-no-scheduled-task-41738"
+          },
+          "meta": {
+            "note": "输入测试查询词"
+          }
+        },
+        {
+          "id": "verify-no-match",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "textContains",
+              "locator": {
+                "testId": "automation-workspace"
+              },
+              "value": "没有匹配的定时任务"
+            },
+            "timeoutMs": 8000
+          },
+          "meta": {
+            "note": "确认定时任务结果区显示无匹配"
+          }
+        },
+        {
+          "id": "clear-search",
+          "type": "click",
+          "source": "agent",
+          "locator": {
+            "role": "button",
+            "name": "清除"
+          },
+          "meta": {
+            "note": "清除查询词"
+          }
+        },
+        {
+          "id": "verify-list-restored",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "textContains",
+              "locator": {
+                "testId": "automation-workspace"
+              },
+              "value": "已暂停"
+            },
+            "timeoutMs": 8000
+          },
+          "meta": {
+            "note": "核对任务状态分组重新出现"
+          }
+        },
+        {
+          "id": "back-to-new-task",
+          "type": "click",
+          "source": "agent",
+          "locator": {
+            "role": "tab",
+            "name": "新建任务"
+          },
+          "meta": {
+            "note": "返回新建任务"
+          }
+        },
+        {
+          "id": "verify-home",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "role": "button",
+                "name": "创作文档"
+              }
+            },
+            "timeoutMs": 8000
+          },
+          "meta": {
+            "note": "核对新建任务页恢复"
+          }
+        }
+      ]
+    },
+    {
+      "id": "inspect-public-pdfkit",
+      "type": "wait",
+      "source": "agent",
+      "control": {
+        "kind": "sequence",
+        "name": "查看腾讯文档 PDFKit 的用途、版本与示例并返回新建任务"
+      },
+      "meta": {
+        "note": "前置为新建任务页已选中、编辑框可见且可打开在线公开技能目录。搜索词只填入技能搜索框。详情检查绑定 PDFKit 弹窗。"
+      },
+      "children": [
+        {
+          "id": "start-new-task",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "xpath": "//button[@role='tab' and normalize-space(.)='新建任务' and @aria-selected='true' and not(//*[@role='dialog' and contains(.,'腾讯文档 PDFKit')])]"
+              }
+            },
+            "timeoutMs": 12000
+          }
+        },
+        {
+          "id": "start-composer",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "css": "[role='textbox'][contenteditable='true']"
+              }
+            },
+            "timeoutMs": 12000
+          }
+        },
+        {
+          "id": "open-directory",
+          "type": "click",
+          "source": "agent",
+          "locator": {
+            "role": "tab",
+            "name": "专家·技能·连接器"
+          }
+        },
+        {
+          "id": "find-skills-menu-item",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "xpath": "//li[@role='menuitem' and normalize-space(.)='技能']"
+              }
+            },
+            "timeoutMs": 12000
+          }
+        },
+        {
+          "id": "choose-skills",
+          "type": "click",
+          "source": "agent",
+          "locator": {
+            "xpath": "//li[@role='menuitem' and normalize-space(.)='技能']"
+          }
+        },
+        {
+          "id": "find-skills-search",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "css": "input[placeholder='搜索技能']"
+              }
+            },
+            "timeoutMs": 12000
+          }
+        },
+        {
+          "id": "search-pdfkit",
+          "type": "fill",
+          "source": "agent",
+          "locator": {
+            "css": "input[placeholder='搜索技能']"
+          },
+          "params": {
+            "value": "腾讯文档 PDFKit"
+          }
+        },
+        {
+          "id": "find-unique-pdfkit",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "xpath": "//*[not(*) and normalize-space(.)='腾讯文档 PDFKit'][count(//*[not(*) and normalize-space(.)='腾讯文档 PDFKit'])=1]"
+              }
+            },
+            "timeoutMs": 12000
+          }
+        },
+        {
+          "id": "open-pdfkit-details",
+          "type": "click",
+          "source": "agent",
+          "locator": {
+            "xpath": "//*[not(*) and normalize-space(.)='腾讯文档 PDFKit'][count(//*[not(*) and normalize-space(.)='腾讯文档 PDFKit'])=1]"
+          }
+        },
+        {
+          "id": "see-pdfkit-dialog",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "xpath": "//*[@role='dialog' and contains(.,'腾讯文档 PDFKit')]"
+              }
+            },
+            "timeoutMs": 12000
+          }
+        },
+        {
+          "id": "check-purpose",
+          "type": "assert",
+          "source": "agent",
+          "expect": {
+            "kind": "textContains",
+            "locator": {
+              "xpath": "//*[@role='dialog' and contains(.,'腾讯文档 PDFKit')]"
+            },
+            "value": "PDF全能工具箱，覆盖阅读分析、自然语言编辑、格式转换、表单处理、加密签名、OCR、IR等全场景"
+          }
+        },
+        {
+          "id": "check-version",
+          "type": "assert",
+          "source": "agent",
+          "expect": {
+            "kind": "textContains",
+            "locator": {
+              "xpath": "//*[@role='dialog' and contains(.,'腾讯文档 PDFKit')]"
+            },
+            "value": "v1.0.1"
+          }
+        },
+        {
+          "id": "check-examples-heading",
+          "type": "assert",
+          "source": "agent",
+          "expect": {
+            "kind": "textContains",
+            "locator": {
+              "xpath": "//*[@role='dialog' and contains(.,'腾讯文档 PDFKit')]"
+            },
+            "value": "试试这样用"
+          }
+        },
+        {
+          "id": "check-convert-example",
+          "type": "assert",
+          "source": "agent",
+          "expect": {
+            "kind": "textContains",
+            "locator": {
+              "xpath": "//*[@role='dialog' and contains(.,'腾讯文档 PDFKit')]"
+            },
+            "value": "帮我把这份 PDF 转成 Word"
+          }
+        },
+        {
+          "id": "check-extract-example",
+          "type": "assert",
+          "source": "agent",
+          "expect": {
+            "kind": "textContains",
+            "locator": {
+              "xpath": "//*[@role='dialog' and contains(.,'腾讯文档 PDFKit')]"
+            },
+            "value": "提取这个 PDF 里的所有表格数据"
+          }
+        },
+        {
+          "id": "check-merge-example",
+          "type": "assert",
+          "source": "agent",
+          "expect": {
+            "kind": "textContains",
+            "locator": {
+              "xpath": "//*[@role='dialog' and contains(.,'腾讯文档 PDFKit')]"
+            },
+            "value": "把这两个 PDF 合并成一个，加上页码和水印"
+          }
+        },
+        {
+          "id": "close-pdfkit-details",
+          "type": "click",
+          "source": "agent",
+          "locator": {
+            "xpath": "//*[@role='dialog' and contains(.,'腾讯文档 PDFKit')]//button[@aria-label='Close' or @title='Close']"
+          }
+        },
+        {
+          "id": "clear-skills-search",
+          "type": "fill",
+          "source": "agent",
+          "locator": {
+            "css": "input[placeholder='搜索技能']"
+          },
+          "params": {
+            "value": ""
+          }
+        },
+        {
+          "id": "return-new-task",
+          "type": "click",
+          "source": "agent",
+          "locator": {
+            "role": "tab",
+            "name": "新建任务"
+          }
+        },
+        {
+          "id": "verify-new-task-selected",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "xpath": "//button[@role='tab' and normalize-space(.)='新建任务' and @aria-selected='true' and not(//*[@role='dialog' and contains(.,'腾讯文档 PDFKit')])]"
+              }
+            },
+            "timeoutMs": 12000
+          }
+        },
+        {
+          "id": "verify-composer-visible",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "css": "[role='textbox'][contenteditable='true']"
+              }
+            },
+            "timeoutMs": 12000
+          }
+        }
+      ]
+    },
+    {
+      "id": "inspect-automotive-editorial-team",
+      "type": "wait",
+      "source": "agent",
+      "control": {
+        "kind": "sequence",
+        "name": "查找能写汽车深度评测的专家团并核对撰稿和质检分工"
+      },
+      "meta": {
+        "note": "从新建任务页开始，专家目录初始为“专家”分类且搜索框为空。在公开专家团详情核对撰稿角色、质检角色和一项车型评测示例，随后清空搜索并恢复原分类和新建任务页。"
+      },
+      "children": [
+        {
+          "id": "team-require-new-task",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "xpath": "//button[@role='tab' and normalize-space(.)='新建任务' and @aria-selected='true' and not(//*[@role='dialog' and contains(.,'汽车行业内容创作专家团')])]"
+              }
+            },
+            "timeoutMs": 12000
+          }
+        },
+        {
+          "id": "team-open-directory",
+          "type": "click",
+          "source": "agent",
+          "locator": {
+            "role": "tab",
+            "name": "专家·技能·连接器"
+          }
+        },
+        {
+          "id": "team-find-expert-menu",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "xpath": "//li[@role='menuitem' and normalize-space(.)='专家']"
+              }
+            },
+            "timeoutMs": 12000
+          }
+        },
+        {
+          "id": "team-open-expert-directory",
+          "type": "click",
+          "source": "agent",
+          "locator": {
+            "xpath": "//li[@role='menuitem' and normalize-space(.)='专家']"
+          }
+        },
+        {
+          "id": "team-initial-category",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "xpath": "//*[@role='tablist'][.//button[normalize-space(.)='专家团']]//button[@role='tab' and normalize-space(.)='专家'][count(//*[@role='tablist'][.//button[normalize-space(.)='专家团']]//button[@role='tab' and normalize-space(.)='专家'])=1][@aria-selected='true']"
+              }
+            },
+            "timeoutMs": 12000
+          }
+        },
+        {
+          "id": "team-initial-search-empty",
+          "type": "assert",
+          "source": "agent",
+          "expect": {
+            "kind": "expr",
+            "value": "(()=>{const f=document.querySelector(\"input[placeholder='搜索专家']\");return !!f && f.value === ''})()"
+          }
+        },
+        {
+          "id": "team-search-automotive",
+          "type": "fill",
+          "source": "agent",
+          "locator": {
+            "css": "input[placeholder='搜索专家']"
+          },
+          "params": {
+            "value": "汽车行业内容创作专家团"
+          }
+        },
+        {
+          "id": "team-choose-team-category",
+          "type": "click",
+          "source": "agent",
+          "locator": {
+            "xpath": "//button[@role='tab' and normalize-space(.)='专家团']"
+          }
+        },
+        {
+          "id": "team-find-automotive-card",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "xpath": "//article[contains(.,'汽车行业内容创作专家团') and contains(.,'汽车行业垂类图文创作团队')][count(//article[contains(.,'汽车行业内容创作专家团') and contains(.,'汽车行业垂类图文创作团队')])=1]"
+              }
+            },
+            "timeoutMs": 12000
+          }
+        },
+        {
+          "id": "team-open-automotive-team",
+          "type": "click",
+          "source": "agent",
+          "locator": {
+            "xpath": "//article[contains(.,'汽车行业内容创作专家团') and contains(.,'汽车行业垂类图文创作团队')][count(//article[contains(.,'汽车行业内容创作专家团') and contains(.,'汽车行业垂类图文创作团队')])=1]"
+          }
+        },
+        {
+          "id": "team-see-automotive-details",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "xpath": "//*[@role='dialog' and contains(.,'汽车行业内容创作专家团')]"
+              }
+            },
+            "timeoutMs": 12000
+          }
+        },
+        {
+          "id": "team-check-writer",
+          "type": "assert",
+          "source": "agent",
+          "expect": {
+            "kind": "textContains",
+            "locator": {
+              "xpath": "//*[@role='dialog' and contains(.,'汽车行业内容创作专家团')]"
+            },
+            "value": "汽车主笔"
+          }
+        },
+        {
+          "id": "team-check-quality-review",
+          "type": "assert",
+          "source": "agent",
+          "expect": {
+            "kind": "textContains",
+            "locator": {
+              "xpath": "//*[@role='dialog' and contains(.,'汽车行业内容创作专家团')]"
+            },
+            "value": "内容质检官"
+          }
+        },
+        {
+          "id": "team-check-road-test-example",
+          "type": "assert",
+          "source": "agent",
+          "expect": {
+            "kind": "textContains",
+            "locator": {
+              "xpath": "//*[@role='dialog' and contains(.,'汽车行业内容创作专家团')]"
+            },
+            "value": "比亚迪汉EV的深度评测图文文章"
+          }
+        },
+        {
+          "id": "team-close-details",
+          "type": "click",
+          "source": "agent",
+          "locator": {
+            "xpath": "//*[@role='dialog' and contains(.,'汽车行业内容创作专家团')]//button[@aria-label='关闭' or @title='关闭']"
+          }
+        },
+        {
+          "id": "team-clear-search",
+          "type": "fill",
+          "source": "agent",
+          "locator": {
+            "css": "input[placeholder='搜索专家']"
+          },
+          "params": {
+            "value": ""
+          }
+        },
+        {
+          "id": "team-restore-expert-category",
+          "type": "click",
+          "source": "agent",
+          "locator": {
+            "xpath": "//*[@role='tablist'][.//button[normalize-space(.)='专家团']]//button[@role='tab' and normalize-space(.)='专家'][count(//*[@role='tablist'][.//button[normalize-space(.)='专家团']]//button[@role='tab' and normalize-space(.)='专家'])=1]"
+          }
+        },
+        {
+          "id": "team-verify-expert-category",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "xpath": "//*[@role='tablist'][.//button[normalize-space(.)='专家团']]//button[@role='tab' and normalize-space(.)='专家'][count(//*[@role='tablist'][.//button[normalize-space(.)='专家团']]//button[@role='tab' and normalize-space(.)='专家'])=1][@aria-selected='true']"
+              }
+            },
+            "timeoutMs": 12000
+          }
+        },
+        {
+          "id": "team-verify-search-cleared",
+          "type": "assert",
+          "source": "agent",
+          "expect": {
+            "kind": "expr",
+            "value": "(()=>{const f=document.querySelector(\"input[placeholder='搜索专家']\");return !!f && f.value === ''})()"
+          }
+        },
+        {
+          "id": "team-return-new-task",
+          "type": "click",
+          "source": "agent",
+          "locator": {
+            "role": "tab",
+            "name": "新建任务"
+          }
+        },
+        {
+          "id": "team-verify-new-task",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "xpath": "//button[@role='tab' and normalize-space(.)='新建任务' and @aria-selected='true' and not(//*[@role='dialog' and contains(.,'汽车行业内容创作专家团')])]"
+              }
+            },
+            "timeoutMs": 12000
+          }
+        }
+      ]
+    },
+    {
+      "id": "configure-ask-mode-in-empty-draft",
+      "type": "wait",
+      "source": "agent",
+      "control": {
+        "kind": "sequence",
+        "name": "在空白新任务中启用仅问答，再恢复默认模式"
+      },
+      "meta": {
+        "note": "起点为已选中的新建任务页，编辑区为空且处于默认模式。开启仅问答后核对编辑区标识和模式说明，随后关闭该模式并还原空白编辑区。"
+      },
+      "children": [
+        {
+          "id": "mode-require-new-task",
+          "type": "assert",
+          "source": "agent",
+          "expect": {
+            "kind": "visible",
+            "locator": {
+              "xpath": "//button[@role='tab' and normalize-space(.)='新建任务' and @aria-selected='true']"
+            }
+          }
+        },
+        {
+          "id": "mode-require-empty-draft",
+          "type": "assert",
+          "source": "agent",
+          "expect": {
+            "kind": "expr",
+            "value": "(() => { const editors = document.querySelectorAll(\"[role='textbox'][contenteditable='true']\"); if (editors.length !== 1) return false; const editor = editors[0]; const hint = editor.querySelector('[data-slate-placeholder]'); return !!hint?.textContent.trim() && editor.textContent.replace(/[\\uFEFF\\u200B]/gu, '').trim() === hint.textContent.trim(); })()"
+          },
+          "meta": {
+            "note": "编辑器应当只显示占位提示，以免改动已有草稿。"
+          }
+        },
+        {
+          "id": "mode-require-idle-composer",
+          "type": "assert",
+          "source": "agent",
+          "expect": {
+            "kind": "visible",
+            "locator": {
+              "xpath": "//*[@role='textbox' and @contenteditable='true']/ancestor::*[.//button[@aria-label='更多操作']][1][.//button[@aria-label='发送' and @disabled]][not(.//*[@role='status' and (normalize-space(.)='仅问答' or normalize-space(.)='计划')])]//button[@aria-label='更多操作' and @aria-expanded='false']"
+            }
+          },
+          "meta": {
+            "note": "编辑区的发送按钮须禁用，模式标识须为空，更多操作菜单须收起。"
+          }
+        },
+        {
+          "id": "mode-open-more",
+          "type": "click",
+          "source": "agent",
+          "locator": {
+            "xpath": "//*[@role='textbox' and @contenteditable='true']/ancestor::*[.//button[@aria-label='更多操作']][1][.//button[@aria-label='发送' and @disabled]]//button[@aria-label='更多操作' and @aria-expanded='false']"
+          }
+        },
+        {
+          "id": "mode-wait-for-mode-entry",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "xpath": "//*[@role='menu']//*[@role='menuitem' and normalize-space(.)='模式']"
+              }
+            },
+            "timeoutMs": 12000
+          },
+          "meta": {
+            "note": "菜单展开后等“模式”实际出现，再进入模式选择。"
+          }
+        },
+        {
+          "id": "mode-open-mode-options",
+          "type": "click",
+          "source": "agent",
+          "locator": {
+            "xpath": "//*[@role='menu']//*[@role='menuitem' and normalize-space(.)='模式']"
+          }
+        },
+        {
+          "id": "mode-verify-initial-default",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "textContains",
+              "locator": {
+                "xpath": "//*[@role='menu'][.//*[@role='menuitemcheckbox' and contains(.,'仅问答')]]"
+              },
+              "value": "当前为默认模式"
+            },
+            "timeoutMs": 5000
+          }
+        },
+        {
+          "id": "mode-enable-ask",
+          "type": "click",
+          "source": "agent",
+          "locator": {
+            "xpath": "//*[@role='menuitemcheckbox' and contains(.,'仅问答') and contains(.,'Ask')][@aria-checked='false'][count(//*[@role='menuitemcheckbox' and contains(.,'仅问答') and contains(.,'Ask')])=1]"
+          }
+        },
+        {
+          "id": "mode-verify-ask-badge",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "xpath": "//*[@role='textbox' and @contenteditable='true']/ancestor::*[.//button[@aria-label='更多操作']][1]//*[@role='status' and normalize-space(.)='仅问答']"
+              }
+            },
+            "timeoutMs": 5000
+          }
+        },
+        {
+          "id": "mode-verify-ask-description",
+          "type": "assert",
+          "source": "agent",
+          "expect": {
+            "kind": "textContains",
+            "locator": {
+              "xpath": "//*[@role='menu'][.//*[@role='menuitemcheckbox' and contains(.,'仅问答')]]"
+            },
+            "value": "当前为问答模式"
+          }
+        },
+        {
+          "id": "mode-disable-ask",
+          "type": "click",
+          "source": "agent",
+          "locator": {
+            "xpath": "//*[@role='menuitemcheckbox' and contains(.,'仅问答') and contains(.,'Ask')][@aria-checked='true'][count(//*[@role='menuitemcheckbox' and contains(.,'仅问答') and contains(.,'Ask')])=1]"
+          }
+        },
+        {
+          "id": "mode-verify-restored-default",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "textContains",
+              "locator": {
+                "xpath": "//*[@role='menu'][.//*[@role='menuitemcheckbox' and contains(.,'仅问答')]]"
+              },
+              "value": "当前为默认模式"
+            },
+            "timeoutMs": 5000
+          }
+        },
+        {
+          "id": "mode-close-more",
+          "type": "click",
+          "source": "agent",
+          "locator": {
+            "css": "button[aria-label='更多操作'][aria-expanded='true']"
+          }
+        },
+        {
+          "id": "mode-verify-idle-composer",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "xpath": "//*[@role='textbox' and @contenteditable='true']/ancestor::*[.//button[@aria-label='更多操作']][1][.//button[@aria-label='发送' and @disabled]][not(.//*[@role='status' and (normalize-space(.)='仅问答' or normalize-space(.)='计划')])]//button[@aria-label='更多操作' and @aria-expanded='false']"
+              }
+            },
+            "timeoutMs": 5000
+          },
+          "meta": {
+            "note": "确认模式标识消失、更多操作菜单收起，发送仍不可用。"
+          }
+        },
+        {
+          "id": "mode-verify-empty-draft",
+          "type": "assert",
+          "source": "agent",
+          "expect": {
+            "kind": "expr",
+            "value": "(() => { const editors = document.querySelectorAll(\"[role='textbox'][contenteditable='true']\"); if (editors.length !== 1) return false; const editor = editors[0]; const hint = editor.querySelector('[data-slate-placeholder]'); return !!hint?.textContent.trim() && editor.textContent.replace(/[\\uFEFF\\u200B]/gu, '').trim() === hint.textContent.trim(); })()"
+          }
+        }
+      ]
+    },
+    {
+      "id": "attach-installed-pdf-skill",
+      "type": "wait",
+      "source": "agent",
+      "control": {
+        "kind": "sequence",
+        "name": "为空白任务选择已安装的 PDF 技能并移除"
+      },
+      "meta": {
+        "note": "在默认模式的空白新建任务中，通过技能选择器附加 workbuddy-pdf，核对技能标签及发送状态，再用标签的移除图标恢复原草稿。"
+      },
+      "children": [
+        {
+          "id": "draft-skill-home",
+          "type": "assert",
+          "source": "agent",
+          "expect": {
+            "kind": "visible",
+            "locator": {
+              "xpath": "//button[@role='tab' and @aria-selected='true' and normalize-space(.)='新建任务']"
+            }
+          }
+        },
+        {
+          "id": "draft-skill-blank",
+          "type": "assert",
+          "source": "agent",
+          "expect": {
+            "kind": "expr",
+            "value": "(() => {\n  const editors = document.querySelectorAll('[role=\"textbox\"][contenteditable=\"true\"]');\n  if (editors.length !== 1) return false;\n  const editor = editors[0], hint = editor.querySelector('[data-slate-placeholder]');\n  if (!hint?.textContent.trim() || !hint.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return false;\n  if (editor.querySelector('[data-slate-void], img, video, audio, iframe, input, textarea')) return false;\n  const text = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT);\n  while (text.nextNode()) {\n    if (!hint.contains(text.currentNode) && text.currentNode.nodeValue.replace(/[\\u200B\\uFEFF]/gu, '').trim()) return false;\n  }\n  return true;\n})()"
+          }
+        },
+        {
+          "id": "draft-skill-idle",
+          "type": "assert",
+          "source": "agent",
+          "expect": {
+            "kind": "visible",
+            "locator": {
+              "xpath": "//*[@role='textbox' and @contenteditable='true']/ancestor::*[.//button[@aria-label='更多操作']][1][.//button[@aria-label='发送' and @disabled]][not(.//*[@role='status' and (normalize-space(.)='仅问答' or normalize-space(.)='计划')])]//button[@aria-label='更多操作' and @aria-expanded='false']"
+            }
+          }
+        },
+        {
+          "id": "draft-skill-open-menu",
+          "type": "click",
+          "source": "agent",
+          "locator": {
+            "xpath": "//*[@role='textbox' and @contenteditable='true']/ancestor::*[.//button[@aria-label='更多操作']][1][.//button[@aria-label='发送' and @disabled]][not(.//*[@role='status' and (normalize-space(.)='仅问答' or normalize-space(.)='计划')])]//button[@aria-label='更多操作' and @aria-expanded='false']"
+          }
+        },
+        {
+          "id": "draft-skill-menu-ready",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "xpath": "//*[@role='menu']//*[@role='menuitem' and normalize-space(.)='技能']"
+              }
+            },
+            "timeoutMs": 10000
+          }
+        },
+        {
+          "id": "draft-skill-open-picker",
+          "type": "click",
+          "source": "agent",
+          "locator": {
+            "xpath": "//*[@role='menu']//*[@role='menuitem' and normalize-space(.)='技能']"
+          }
+        },
+        {
+          "id": "draft-skill-search-ready",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "css": "[role='dialog'] input[role='combobox'][placeholder='搜索技能']"
+              }
+            },
+            "timeoutMs": 10000
+          }
+        },
+        {
+          "id": "draft-skill-filter",
+          "type": "fill",
+          "source": "agent",
+          "locator": {
+            "css": "[role='dialog'] input[role='combobox'][placeholder='搜索技能']"
+          },
+          "params": {
+            "value": "PDF"
+          }
+        },
+        {
+          "id": "draft-skill-unique-result",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "xpath": "//*[@role='dialog' and .//input[@role='combobox' and @placeholder='搜索技能']]//*[@role='row'][.//*[normalize-space(.)='workbuddy-pdf']][count(//*[@role='dialog' and .//input[@role='combobox' and @placeholder='搜索技能']]//*[@role='row'][.//*[normalize-space(.)='workbuddy-pdf']])=1]"
+              }
+            },
+            "timeoutMs": 10000
+          }
+        },
+        {
+          "id": "draft-skill-attach",
+          "type": "click",
+          "source": "agent",
+          "locator": {
+            "xpath": "//*[@role='dialog' and .//input[@role='combobox' and @placeholder='搜索技能']]//*[@role='row'][.//*[normalize-space(.)='workbuddy-pdf']][count(//*[@role='dialog' and .//input[@role='combobox' and @placeholder='搜索技能']]//*[@role='row'][.//*[normalize-space(.)='workbuddy-pdf']])=1]"
+          }
+        },
+        {
+          "id": "draft-skill-attached",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "expr",
+              "value": "(() => {\n  const editors = document.querySelectorAll('[role=\"textbox\"][contenteditable=\"true\"]');\n  if (editors.length !== 1) return false;\n  const editor = editors[0], widgets = editor.querySelectorAll('[data-slate-void=\"true\"]');\n  if (widgets.length !== 1 || editor.querySelector('[data-slate-placeholder], img, video, audio, iframe, input, textarea')) return false;\n  const chip = widgets[0].querySelector('[contenteditable=\"false\"]') ?? (widgets[0].matches('[contenteditable=\"false\"]') ? widgets[0] : null);\n  const clean = text => text.replace(/[\\u200B\\uFEFF]/gu, '').trim();\n  if (!chip || !chip.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) || clean(chip.innerText) !== 'workbuddy-pdf' || clean(editor.textContent) !== 'workbuddy-pdf') return false;\n  let composer = editor.parentElement;\n  while (composer && composer !== document.body && !composer.querySelector('button[aria-label=\"更多操作\"]')) composer = composer.parentElement;\n  if (!composer || composer === document.body) return false;\n  return composer.querySelector('button[aria-label=\"发送\"]')?.disabled === false;\n})()"
+            },
+            "timeoutMs": 10000
+          }
+        },
+        {
+          "id": "draft-skill-show-remove",
+          "type": "click",
+          "source": "agent",
+          "locator": {
+            "xpath": "//*[@role='textbox' and @contenteditable='true'][count(.//*[@data-slate-void='true'])=1][normalize-space(translate(.,'\u200B\uFEFF',''))='workbuddy-pdf']//*[@data-slate-void='true']/descendant-or-self::*[@contenteditable='false']//*[@role='button' and normalize-space(.)='workbuddy-pdf']"
+          },
+          "meta": {
+            "note": "点击技能标签文字，让指针停在标签内。此时左端的技能图标会变为 ×。"
+          }
+        },
+        {
+          "id": "draft-skill-remove-ready",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "xpath": "//*[@role='textbox' and @contenteditable='true'][count(.//*[@data-slate-void='true'])=1][normalize-space(translate(.,'\u200B\uFEFF',''))='workbuddy-pdf']//*[@data-slate-void='true']/descendant-or-self::*[@contenteditable='false']//*[@role='button' and normalize-space(.)='workbuddy-pdf']//*[local-name()='svg' and count(.//*[local-name()='path'])=2]"
+              }
+            },
+            "timeoutMs": 10000
+          }
+        },
+        {
+          "id": "draft-skill-remove",
+          "type": "click",
+          "source": "agent",
+          "locator": {
+            "xpath": "//*[@role='textbox' and @contenteditable='true'][count(.//*[@data-slate-void='true'])=1][normalize-space(translate(.,'\u200B\uFEFF',''))='workbuddy-pdf']//*[@data-slate-void='true']/descendant-or-self::*[@contenteditable='false']//*[@role='button' and normalize-space(.)='workbuddy-pdf']//*[local-name()='svg' and count(.//*[local-name()='path'])=2]"
+          },
+          "meta": {
+            "note": "点击该标签左端已显示的 ×。选择器限定为草稿中唯一的 workbuddy-pdf 技能。"
+          }
+        },
+        {
+          "id": "draft-skill-restored",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "expr",
+              "value": "(() => {\n  const editors = document.querySelectorAll('[role=\"textbox\"][contenteditable=\"true\"]');\n  if (editors.length !== 1) return false;\n  const editor = editors[0], hint = editor.querySelector('[data-slate-placeholder]');\n  if (!hint?.textContent.trim() || !hint.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return false;\n  if (editor.querySelector('[data-slate-void], img, video, audio, iframe, input, textarea')) return false;\n  const text = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT);\n  while (text.nextNode()) {\n    if (!hint.contains(text.currentNode) && text.currentNode.nodeValue.replace(/[\\u200B\\uFEFF]/gu, '').trim()) return false;\n  }\n  return true;\n})()"
+            },
+            "timeoutMs": 10000
+          }
+        },
+        {
+          "id": "draft-skill-idle-again",
+          "type": "assert",
+          "source": "agent",
+          "expect": {
+            "kind": "visible",
+            "locator": {
+              "xpath": "//*[@role='textbox' and @contenteditable='true']/ancestor::*[.//button[@aria-label='更多操作']][1][.//button[@aria-label='发送' and @disabled]][not(.//*[@role='status' and (normalize-space(.)='仅问答' or normalize-space(.)='计划')])]//button[@aria-label='更多操作' and @aria-expanded='false']"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "preview-weekly-report-template",
+      "type": "wait",
+      "source": "agent",
+      "control": {
+        "kind": "sequence",
+        "name": "预览每周工作周报的定时任务模板并取消"
+      },
+      "meta": {
+        "note": "从默认空草稿进入定时任务，查看模板预填的任务内容、星期和时间；取消后回到原列表和草稿。前置为列表中没有同名任务。"
+      },
+      "children": [
+        {
+          "id": "weekly-home",
+          "type": "assert",
+          "source": "agent",
+          "expect": {
+            "kind": "visible",
+            "locator": {
+              "xpath": "//button[@role='tab' and @aria-selected='true' and normalize-space(.)='新建任务']"
+            }
+          }
+        },
+        {
+          "id": "weekly-empty",
+          "type": "assert",
+          "source": "agent",
+          "expect": {
+            "kind": "expr",
+            "value": "(() => {\n  const editors = document.querySelectorAll('[role=\"textbox\"][contenteditable=\"true\"]');\n  if (editors.length !== 1) return false;\n  const editor = editors[0], hint = editor.querySelector('[data-slate-placeholder]');\n  if (!hint?.textContent.trim() || !hint.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return false;\n  if (editor.querySelector('[data-slate-void], img, video, audio, iframe, input, textarea')) return false;\n  const text = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT);\n  while (text.nextNode()) {\n    if (!hint.contains(text.currentNode) && text.currentNode.nodeValue.replace(/[\\u200B\\uFEFF]/gu, '').trim()) return false;\n  }\n  return true;\n})()"
+          }
+        },
+        {
+          "id": "weekly-idle",
+          "type": "assert",
+          "source": "agent",
+          "expect": {
+            "kind": "visible",
+            "locator": {
+              "xpath": "//*[@role='textbox' and @contenteditable='true']/ancestor::*[.//button[@aria-label='更多操作']][1][.//button[@aria-label='发送' and @disabled]][not(.//*[@role='status' and (normalize-space(.)='仅问答' or normalize-space(.)='计划')])]//button[@aria-label='更多操作' and @aria-expanded='false']"
+            }
+          }
+        },
+        {
+          "id": "weekly-schedules",
+          "type": "click",
+          "source": "agent",
+          "locator": {
+            "role": "tab",
+            "name": "定时任务"
+          }
+        },
+        {
+          "id": "weekly-list-before",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "expr",
+              "value": "(() => { const p = document.querySelector('[data-testid=\"automation-workspace\"]'); return !!p?.checkVisibility() && p.innerText.includes('全部') && p.innerText.includes('已暂停') && !p.innerText.includes('每周工作周报'); })()"
+            },
+            "timeoutMs": 8000
+          }
+        },
+        {
+          "id": "weekly-new-menu",
+          "type": "click",
+          "source": "agent",
+          "locator": {
+            "xpath": "//*[@data-testid='titlebar-row'][.//button[normalize-space(.)='新建']]//button[(@aria-label='新建' or @title='新建') and not(normalize-space(.))]"
+          }
+        },
+        {
+          "id": "weekly-template-menu-ready",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "role": "menuitem",
+                "name": "从模板新建"
+              }
+            },
+            "timeoutMs": 8000
+          }
+        },
+        {
+          "id": "weekly-templates",
+          "type": "click",
+          "source": "agent",
+          "locator": {
+            "role": "menuitem",
+            "name": "从模板新建"
+          }
+        },
+        {
+          "id": "weekly-card-ready",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "xpath": "//*[@data-testid='automation-workspace']//*[@role='button'][.//*[normalize-space(.)='每周工作周报']]"
+              }
+            },
+            "timeoutMs": 8000
+          }
+        },
+        {
+          "id": "weekly-preview",
+          "type": "click",
+          "source": "agent",
+          "locator": {
+            "xpath": "//*[@data-testid='automation-workspace']//*[@role='button'][.//*[normalize-space(.)='每周工作周报']]"
+          }
+        },
+        {
+          "id": "weekly-title",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "expr",
+              "value": "(() => { const d = [...document.querySelectorAll('[role=\"dialog\"]')].filter(x => x.checkVisibility()); return d.length === 1 && d[0].innerText.includes('新建定时任务') && [...d[0].querySelectorAll('input')].filter(x => x.checkVisibility() && x.value === '每周工作周报').length === 1; })()"
+            },
+            "timeoutMs": 8000
+          }
+        },
+        {
+          "id": "weekly-prompt",
+          "type": "assert",
+          "source": "agent",
+          "expect": {
+            "kind": "textContains",
+            "locator": {
+              "xpath": "//*[@role='dialog']//*[@role='textbox']"
+            },
+            "value": "梳理本周仓库中的 PR 与 Issue 情况，包括新增、已关闭及重点讨论。输出一份周报，涵盖主要进展、关键变更和待关注事项。"
+          }
+        },
+        {
+          "id": "weekly-friday",
+          "type": "assert",
+          "source": "agent",
+          "expect": {
+            "kind": "visible",
+            "locator": {
+              "xpath": "//*[@role='dialog']//button[contains(normalize-space(.),'每周 周五')]"
+            }
+          }
+        },
+        {
+          "id": "weekly-clock",
+          "type": "assert",
+          "source": "agent",
+          "expect": {
+            "kind": "visible",
+            "locator": {
+              "xpath": "//*[@role='dialog']//button[contains(normalize-space(.),'17:00')]"
+            }
+          }
+        },
+        {
+          "id": "weekly-cancel",
+          "type": "click",
+          "source": "agent",
+          "locator": {
+            "xpath": "//*[@role='dialog']//button[normalize-space(.)='取消']"
+          }
+        },
+        {
+          "id": "weekly-gallery-back",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "expr",
+              "value": "(() => { const p = document.querySelector('[data-testid=\"automation-workspace\"]'); return !!p?.checkVisibility() && p.innerText.includes('每周工作周报') && ![...document.querySelectorAll('[role=\"dialog\"]')].some(x => x.checkVisibility()); })()"
+            },
+            "timeoutMs": 8000
+          }
+        },
+        {
+          "id": "weekly-back-to-list",
+          "type": "click",
+          "source": "agent",
+          "locator": {
+            "xpath": "//*[@data-testid='titlebar-row'][contains(normalize-space(.),'从模板添加')]//button[@aria-label='从模板添加' or @title='从模板添加']"
+          }
+        },
+        {
+          "id": "weekly-list-after",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "expr",
+              "value": "(() => { const p = document.querySelector('[data-testid=\"automation-workspace\"]'); return !!p?.checkVisibility() && p.innerText.includes('全部') && p.innerText.includes('已暂停') && !p.innerText.includes('每周工作周报'); })()"
+            },
+            "timeoutMs": 8000
+          }
+        },
+        {
+          "id": "weekly-back-home",
+          "type": "click",
+          "source": "agent",
+          "locator": {
+            "role": "tab",
+            "name": "新建任务"
+          }
+        },
+        {
+          "id": "weekly-home-restored",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "xpath": "//button[@role='tab' and @aria-selected='true' and normalize-space(.)='新建任务']"
+              }
+            },
+            "timeoutMs": 8000
+          }
+        },
+        {
+          "id": "weekly-empty-restored",
+          "type": "assert",
+          "source": "agent",
+          "expect": {
+            "kind": "expr",
+            "value": "(() => {\n  const editors = document.querySelectorAll('[role=\"textbox\"][contenteditable=\"true\"]');\n  if (editors.length !== 1) return false;\n  const editor = editors[0], hint = editor.querySelector('[data-slate-placeholder]');\n  if (!hint?.textContent.trim() || !hint.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return false;\n  if (editor.querySelector('[data-slate-void], img, video, audio, iframe, input, textarea')) return false;\n  const text = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT);\n  while (text.nextNode()) {\n    if (!hint.contains(text.currentNode) && text.currentNode.nodeValue.replace(/[\\u200B\\uFEFF]/gu, '').trim()) return false;\n  }\n  return true;\n})()"
+          }
+        },
+        {
+          "id": "weekly-idle-restored",
+          "type": "assert",
+          "source": "agent",
+          "expect": {
+            "kind": "visible",
+            "locator": {
+              "xpath": "//*[@role='textbox' and @contenteditable='true']/ancestor::*[.//button[@aria-label='更多操作']][1][.//button[@aria-label='发送' and @disabled]][not(.//*[@role='status' and (normalize-space(.)='仅问答' or normalize-space(.)='计划')])]//button[@aria-label='更多操作' and @aria-expanded='false']"
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

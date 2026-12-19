@@ -1,0 +1,109 @@
+import type { CdpAdapter, ConnectOptions, TargetInfo, ScreenshotOptions, SelectOptions, CdpConnectionState } from '../cdp/adapter';
+import type { Script, Locator } from '../types/step';
+import type { InteractionEvent } from '../recorder/recorder';
+import { RpcTransportError, type RpcClient } from '../transport/rpc-client';
+import type { RunResult, RunResultWithProgress } from '../types/run';
+
+/** MCP delegates to the workbench's adapter; it does not create a second CDP connection. */
+export class WorkbenchAdapter implements CdpAdapter {
+  private targets: TargetInfo[] = [];
+  private client?: RpcClient;
+  private recordingConnection = {};
+  private recording?: { client: RpcClient; connection: object };
+  private connection: CdpConnectionState = { connected: false };
+  constructor(private rpc: () => Promise<RpcClient>, private defaultPort: () => number | undefined) {}
+  getConnectionState(): CdpConnectionState { return { ...this.connection }; }
+  private applyState = (raw: unknown): void => {
+    const state = raw as { connected?: boolean; connectedPort?: number; targets?: TargetInfo[] } | null;
+    if (typeof state?.connected !== 'boolean') return;
+    const changedPort = this.connection.connected && this.connection.connectedPort !== undefined
+      && typeof state.connectedPort === 'number' && this.connection.connectedPort !== state.connectedPort;
+    if (!state.connected || changedPort) {
+      this.recordingConnection = {};
+      this.recording = undefined;
+    }
+    this.connection = state.connected
+      ? { connected: true, ...(typeof state.connectedPort === 'number' ? { connectedPort: state.connectedPort } : {}) }
+      : { connected: false };
+    this.targets = state.connected && Array.isArray(state.targets) ? state.targets : [];
+  };
+  private transportClosed = (): void => {
+    this.connection = { connected: false }; this.targets = [];
+    this.recordingConnection = {}; this.recording = undefined;
+  };
+  private async getClient(): Promise<RpcClient> {
+    const client = await this.rpc();
+    if (client !== this.client) {
+      this.client?.off('session-state', this.applyState);
+      this.client?.off('transport-close', this.transportClosed);
+      this.client = client;
+      client.on('session-state', this.applyState);
+      client.on('transport-close', this.transportClosed);
+    }
+    return client;
+  }
+  private async call<T>(method: string, ...args: unknown[]): Promise<T> { return (await this.getClient()).call<T>(method, args); }
+  async connect(options?: ConnectOptions): Promise<void> {
+    const opts = options ?? {};
+    this.applyState(await this.call('session.state'));
+    // A launch hint chooses a first connection; it cannot replace a live connection implicitly.
+    const port = opts.port ?? (this.connection.connected && !opts.appPath ? undefined : this.defaultPort());
+    await this.call('connect', { ...opts, ...(port !== undefined ? { port } : {}) });
+    this.applyState(await this.call('session.state'));
+    await this.refreshTargets();
+  }
+  async disconnect(): Promise<void> { await this.call('disconnect'); this.applyState(await this.call('session.state')); }
+  listTargets(): TargetInfo[] { return this.targets; }
+  async refreshTargets(): Promise<TargetInfo[]> { return this.targets = (await this.call<TargetInfo[]>('refreshTargets')) ?? []; }
+  selectTarget(id: string): Promise<void> { return this.call('selectTarget', id); }
+  click(locator: Locator): Promise<void> { return this.call('click', locator); }
+  fill(locator: Locator, value: string): Promise<void> { return this.call('fill', locator, value); }
+  select(locator: Locator, option: string, options?: SelectOptions): Promise<void> { return options === undefined ? this.call('select', locator, option) : this.call('select', locator, option, options); }
+  hover(locator: Locator): Promise<void> { return this.call('hover', locator); }
+  wait(options: { text?: string; durationMs?: number }): Promise<void> { return this.call('wait', options); }
+  eval(code: string): Promise<unknown> { return this.call('eval', code); }
+  snapshot(): ReturnType<CdpAdapter['snapshot']> { return this.call('snapshot'); }
+  async snapshotTarget(id: string): ReturnType<CdpAdapter['snapshot']> {
+    try { return await this.call('snapshotTarget', id); }
+    catch (error) {
+      if (error instanceof Error && error.message === '未知方法: snapshotTarget') {
+        throw new Error('当前工作台未支持指定界面的快照，请用更新后的版本重新启动工作台');
+      }
+      throw error;
+    }
+  }
+  query(locator: Locator): Promise<unknown> { return this.call('query', locator); }
+  async screenshot(options?: ScreenshotOptions): Promise<Buffer> {
+    const result = await this.call<{ __base64?: string }>('screenshot', options);
+    if (!result || typeof result.__base64 !== 'string') throw new Error('工作台截图响应缺少 PNG');
+    return Buffer.from(result.__base64, 'base64');
+  }
+  async startRecording(): Promise<void> {
+    const client = await this.getClient();
+    const binding = { client, connection: this.recordingConnection };
+    await client.call('startRecording');
+    // An initial true snapshot may arrive late; only observed loss invalidates this pending binding.
+    if (client.isClosed || this.client !== client || binding.connection !== this.recordingConnection) {
+      throw new RpcTransportError('RECORDING_CONNECTION_CHANGED', 'unknown', 'startRecording');
+    }
+    this.recording = binding;
+  }
+  async stopRecording(): Promise<InteractionEvent[]> {
+    const owner = this.recording;
+    if (!owner || owner.client.isClosed || owner.connection !== this.recordingConnection) {
+      throw new RpcTransportError('RECORDING_CONNECTION_CHANGED', 'not-sent', 'stopRecording');
+    }
+    const client = await this.getClient();
+    if (client !== owner.client || owner.client.isClosed || owner.connection !== this.recordingConnection) {
+      throw new RpcTransportError('RECORDING_CONNECTION_CHANGED', 'not-sent', 'stopRecording');
+    }
+    // Never resolve a fresh connection for an old capture or retry a possibly delivered stop.
+    const events = await owner.client.call<InteractionEvent[]>('stopRecording');
+    if (this.recording === owner) this.recording = undefined;
+    return events;
+  }
+  async execute(script: Script, fromStepId?: string, kind: 'script' | 'probe' = 'script', includeProgress = false) {
+    const options = includeProgress ? { kind, includeProgress } : { kind };
+    return (await this.getClient()).call<RunResult | RunResultWithProgress>('playback', [script, fromStepId, options], 900_000);
+  }
+}

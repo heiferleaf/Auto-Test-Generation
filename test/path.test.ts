@@ -1,7 +1,9 @@
 import { describe, it, expect } from 'vitest';
 import { resolveAssetPath } from '../src/util/path';
-import { dirname, basename } from 'node:path';
-import { mkdirSync, writeFileSync, readFileSync, rmSync, existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { pathToFileURL } from 'node:url';
+import { dirname, basename, join } from 'node:path';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync } from 'node:fs';
 
 // 回归护栏：捕获 Windows 下 "new URL(...).pathname" 产出 /D:/... 伪 POSIX 路径，
 // 与 cwd 拼接导致 "D:\D:\..." 双重盘符 ENOENT 的 bug（原 integration 真机才暴露）。
@@ -19,16 +21,17 @@ describe('resolveAssetPath (Windows 路径归一化回归)', () => {
   });
 
   it('dirname 后可直接 mkdirSync + writeFileSync 不报 ENOENT', () => {
-    const p = resolveAssetPath('./reports/__path_probe__/probe.txt', import.meta.url);
-    const dir = dirname(p);
-    expect(() => {
-      mkdirSync(dir, { recursive: true });
+    const owned = mkdtempSync(join(tmpdir(), 'atg-path-'));
+    try {
+      const p = resolveAssetPath('./reports/probe.txt', pathToFileURL(join(owned, 'caller.ts')).href);
+      expect(p).toBe(join(owned, 'reports', 'probe.txt'));
+      mkdirSync(dirname(p), { recursive: true });
       writeFileSync(p, 'ok');
-    }).not.toThrow();
-    expect(existsSync(p)).toBe(true);
-    expect(readFileSync(p, 'utf-8')).toBe('ok');
-    // 清理
-    rmSync(dirname(p), { recursive: true, force: true });
+      expect(existsSync(p)).toBe(true);
+      expect(readFileSync(p, 'utf-8')).toBe('ok');
+    } finally {
+      rmSync(owned, { recursive: true, force: true });
+    }
   });
 
   it('basename 正确反映文件名', () => {

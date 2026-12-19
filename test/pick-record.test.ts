@@ -123,7 +123,7 @@ describe('B1 嵌入式点选录制（§2.3）', () => {
     expect(mount.querySelector('[data-pick-mode]')).toBeTruthy();
   });
 
-  it('点选回写：模拟靶机点击 → waitUntil 的 assertion.locator 被完整 locator 覆盖 → 退出点选态', async () => {
+  it('点选回填草稿：模拟靶机点击 → 表单显示完整目标 → 确定后写回 waitUntil.locator', async () => {
     const { shell, mount } = bootShell(kernel, {
       schema: 'electron-auto-test/step/v1', app: { name: 'T' }, steps: [waitUntilStep],
     });
@@ -133,6 +133,9 @@ describe('B1 嵌入式点选录制（§2.3）', () => {
     click(mount.querySelector('[data-action="pick"]'));
     const picked: Locator = { role: 'button', name: '确定', testId: 'ok-btn', css: 'div.x > button' };
     kernel.__emitPick(picked);
+    expect(mount.querySelector('[data-locator-human]')?.textContent).toContain(picked.name);
+    expect((shell.getScript().steps.find((s: Step) => s.id === 'wu') as Step).params?.assertion?.locator).toEqual(waitUntilStep.params?.assertion?.locator);
+    click(mount.querySelector('[data-action="save-edit"]'));
     const step = shell.getScript().steps.find((s: Step) => s.id === 'wu') as Step;
     expect(step.params?.assertion?.locator).toEqual(picked);
     expect(mount.querySelector('[data-pick-mode]')).toBeNull();
@@ -163,6 +166,9 @@ describe('B1 嵌入式点选录制（§2.3）', () => {
     click(mount.querySelector('[data-action="pick"]'));
     const picked: Locator = { role: 'textbox', name: '搜索框', testId: 'q' };
     kernel.__emitPick(picked);
+    expect(mount.querySelector('[data-locator-human]')?.textContent).toContain(picked.name);
+    expect((shell.getScript().steps.find((s: Step) => s.id === 'as') as Step).params?.assertion?.locator).toEqual(assertStep.params?.assertion?.locator);
+    click(mount.querySelector('[data-action="save-edit"]'));
     const step = shell.getScript().steps.find((s: Step) => s.id === 'as') as Step;
     expect(step.params?.assertion?.locator).toEqual(picked);
   });
@@ -175,6 +181,9 @@ describe('B1 嵌入式点选录制（§2.3）', () => {
     click(mount.querySelector('[data-action="pick"]'));
     const picked: Locator = { role: 'checkbox', name: '同意', testId: 'agree' };
     kernel.__emitPick(picked);
+    expect(mount.querySelector('[data-locator-human]')?.textContent).toContain(picked.name);
+    expect((shell.getScript().steps[0] as Step).control?.condition?.locator).toEqual(ifGroupScript.steps[0].control?.condition?.locator);
+    click(mount.querySelector('[data-action="save-edit"]'));
     const grp = shell.getScript().steps[0] as Step;
     expect(grp.control?.condition?.locator).toEqual(picked);
   });

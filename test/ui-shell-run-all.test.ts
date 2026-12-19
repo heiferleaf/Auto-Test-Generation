@@ -7,10 +7,12 @@
 // 本文件为新增独立测试，自带 mock kernel，不修改既有 ui-shell.test.ts / ui-shell-live-recording.test.ts
 // 的 mock 契约（CODEBUDDY.md：测试代码权威性，既有基建不得为迁就实现而改）。
 
-import { describe, it, expect, vi } from 'vitest';
+import { afterEach, describe, it, expect, vi } from 'vitest';
 import type { Locator, Script, Step } from '../src/types/step';
 import { SCRIPT_SCHEMA } from '../src/types/step';
+import { runCli } from '../src/cli';
 import { UiShell, type StepRunStatus } from '../src/ui/shell';
+import { bootAppFixture } from './helpers/boot-app-fixture';
 
 /** 构造一个 N 步脚本（click 步，便于按 index 断言）。 */
 function makeScript(n: number): Script {
@@ -202,12 +204,22 @@ describe('R3 步骤态渲染', () => {
   });
 });
 
-describe('R3 运行跟随：该步截图（高亮已画进图），不再 locateVisual 叠框', () => {
-  it('运行全部不调用 locateVisual（坐标映射会随舞台缩放对不齐）', async () => {
-    const k = makeRunAllKernel();
-    const { shell } = mountShell(makeScript(3), k);
-    await shell.runAll();
-    expect(k.locateCalls).toEqual([]);
+describe('R3 运行跟随与失败现场', () => {
+  afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
+
+  it('点击运行全部并成功后，各步显示通过且没有请求失败对象定位', async () => {
+    const app = await bootAppFixture();
+    await app.load(makeScript(2));
+    app.click('run-all');
+
+    await vi.waitFor(() => {
+      for (const id of ['s0', 's1']) {
+        expect(document.querySelector(`[data-cfg-node="${id}"]`)?.getAttribute('data-cfg-status')).toBe('pass');
+      }
+    });
+    expect(app.requests.filter(request => request.method === 'playback')).toHaveLength(1);
+    expect(app.requests.filter(request => request.method === 'locateVisual')).toHaveLength(0);
+    expect(document.querySelector('[data-run-notice]')).toBeNull();
   });
 
   it('运行中与结束后舞台都不叠 [data-highlight] overlay', async () => {
@@ -233,19 +245,85 @@ describe('R3 运行跟随：该步截图（高亮已画进图），不再 locate
     expect(shell.getStepStatus('w0')).toBe('pass');
   });
 
-  it('locateVisual 抛错时不应中断运行全部（高亮是辅助能力）', async () => {
-    const k = makeRunAllKernel();
-    k.locateVisual = vi.fn(async () => {
-      throw new Error('元素已消失');
-    }) as any;
-    const { shell } = mountShell(makeScript(2), k);
-    const res = await shell.runAll();
-    expect(res.ok).toBe(true);
-    expect(shell.getStepStatus('s1')).toBe('pass');
+  it('失败现场定位抛错后，工作台仍显示原失败步和回放错误，后续步保持待执行', async () => {
+    const app = await bootAppFixture();
+    const script = makeScript(3);
+    await app.load(script);
+    const { WsKernel } = await import('../src/ui/ws-kernel');
+    const locate = vi.spyOn(WsKernel.prototype, 'locateVisual').mockRejectedValue(new Error('元素已消失'));
+    app.state.playbackResult = { ok: false, failedStepId: 's1', error: '提交操作超时' };
+    app.click('run-all');
+
+    await vi.waitFor(() => expect(locate).toHaveBeenCalledWith(script.steps[1].locator));
+    await vi.waitFor(() => expect(document.querySelector<HTMLButtonElement>('[data-action="run-all"]')?.disabled).toBe(false));
+    expect(app.requests.filter(request => request.method === 'playback')).toHaveLength(1);
+    const statuses = ['s0', 's1', 's2'].map(id => document.querySelector(`[data-cfg-node="${id}"]`)?.getAttribute('data-cfg-status'));
+    expect(statuses).toEqual(['pass', 'fail', 'pending']);
+    const notice = document.querySelector('[data-run-notice]')?.textContent;
+    expect(notice).toContain('按钮1');
+    expect(notice).toContain('提交操作超时');
+    const stage = document.querySelector('[data-stage]');
+    expect(stage?.getAttribute('data-preview-step')).toBe('s1');
+    expect(stage?.querySelector('[data-scene-notice]')?.textContent).toContain('不可定位');
+    expect(stage?.querySelector('[data-highlight]')).toBeNull();
   });
 });
 
 describe('R3 向后兼容（OCP）', () => {
+  const clickStep = (id: string): Step => ({ id, type: 'click', source: 'agent', locator: { name: id } });
+  const group = (id: string, control: NonNullable<Step['control']>, children: Step[]): Step =>
+    ({ id, type: 'repeat', source: 'agent', control, children });
+  const branches: Script = {
+    ...makeScript(0), steps: [
+      group('choose', { kind: 'if', condition: { kind: 'exists', locator: { name: 'ready' } } }, [
+        group('then', { kind: 'sequence' }, [clickStep('approve')]),
+        group('else', { kind: 'sequence' }, [clickStep('decline')]),
+      ]),
+      group('zero', { kind: 'while', loopCount: 0 }, [clickStep('repeat-submit')]),
+    ],
+  };
+  const cfgStatus = (mount: Element, id: string) =>
+    mount.querySelector(`[data-cfg-node="${id}"]`)?.getAttribute('data-cfg-status');
+
+  it.each([true, false])('summary-only branch success keeps unproven choices and zero-iteration actions pending (ready=%s)', async ready => {
+    const base = makeRunAllKernel({ streaming: false });
+    const adapter = { ...base, query: async () => ready ? {} : null };
+    const kernel = { ...base, playback: (script: Script) => runCli({ adapter, script }) };
+    const { shell, mount } = mountShell(branches, kernel);
+    expect(await shell.runAll()).toMatchObject({ ok: true });
+    expect(base.click.mock.calls.map(([locator]) => locator.name)).toEqual([ready ? 'approve' : 'decline']);
+    expect(['approve', 'decline', 'repeat-submit'].map(id => cfgStatus(mount, id))).toEqual(['pending', 'pending', 'pending']);
+  });
+
+  it.each([false, true])('aggregate failure identifies the failed leaf while preserving only observed branch progress (progress=%s)', async progress => {
+    const base = makeRunAllKernel({ streaming: progress });
+    base.click.mockImplementation(async locator => {
+      if (locator.name === 'decline') throw new Error('拒绝操作失败');
+    });
+    const adapter = { ...base, query: async () => null };
+    const kernel = { ...base, playback: (script: Script) => runCli({ adapter, script, onStep(id, status) {
+      if (progress && id === 'before') base.emit('step-progress', { stepId: id, status });
+    } }) };
+    const { shell, mount } = mountShell({ ...branches, steps: [clickStep('before'), ...branches.steps] }, kernel);
+    expect(await shell.runAll()).toMatchObject({ ok: false, failedStepId: 'decline' });
+    expect(base.click.mock.calls.map(([locator]) => locator.name)).toEqual(['before', 'decline']);
+    expect(['approve', 'decline', 'repeat-submit'].map(id => cfgStatus(mount, id))).toEqual(['pending', 'fail', 'pending']);
+    if (progress) expect(cfgStatus(mount, 'before')).toBe('pass');
+  });
+
+  it.each([false, true])('summary-only linear execution from the middle leaves the skipped prefix untouched (fail=%s)', async fail => {
+    const base = makeRunAllKernel({ streaming: false });
+    base.click.mockImplementation(async locator => {
+      if (fail && locator.name === '按钮2') throw new Error('按钮2失败');
+    });
+    const kernel = { ...base, playback: (script: Script, fromStepId?: string) => runCli({ adapter: base, script, fromStepId }) };
+    const { shell, mount } = mountShell(makeScript(4), kernel);
+    const result = await shell.runAll('s1');
+    expect(result.ok).toBe(!fail);
+    expect(base.click.mock.calls.map(([locator]) => locator.name)).toEqual(fail ? ['按钮1', '按钮2'] : ['按钮1', '按钮2', '按钮3']);
+    expect(['s0', 's1', 's2', 's3'].map(id => cfgStatus(mount, id))).toEqual(['pending', 'pass', fail ? 'fail' : 'pass', fail ? 'pending' : 'pass']);
+  });
+
   it('旧内核（playback 忽略 onStepResult）仍能 runAll，汇总态据结果回填', async () => {
     const k = makeRunAllKernel({ streaming: false, failAt: 1 });
     const { shell } = mountShell(makeScript(3), k);
@@ -296,15 +374,15 @@ describe('R3 运行不再异步 locateVisual，故无乱序幽灵框', () => {
     expect(k.playback).toHaveBeenCalledWith(script, undefined);
   });
 
-  it('运行结束后退订进度监听，多次 runAll 不叠加回调', async () => {
+  it('运行级监听退订，共享会话的长期监听保持单份且不叠加', async () => {
     const k = makeRunAllKernel();
     const { shell } = mountShell(makeScript(2), k);
     await shell.runAll();
     await shell.runAll();
     await shell.runAll();
-    // 每次运行订阅一次、退订一次 → 监听器集合最终为空
-    expect(k.listeners['step-progress']?.size ?? 0).toBe(0);
-    expect(k.on?.mock.calls.filter((c: unknown[]) => c[0] === 'step-progress')).toHaveLength(3);
+    // One permanent subscriber follows external runs; each local run's temporary subscriber is removed.
+    expect(k.listeners['step-progress']?.size ?? 0).toBe(1);
+    expect(k.on?.mock.calls.filter((c: unknown[]) => c[0] === 'step-progress')).toHaveLength(4);
     expect(k.off?.mock.calls.filter((c: unknown[]) => c[0] === 'step-progress')).toHaveLength(3);
   });
 

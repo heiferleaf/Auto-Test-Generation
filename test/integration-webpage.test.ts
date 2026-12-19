@@ -3,8 +3,7 @@
 // 为什么要有这个测试：本平台原本只为 Electron 桌面壳设计。但 CDP 是浏览器通用协议，
 // `chromium.connectOverCDP` 连用户自起的 Chrome 与连 Electron 走的是同一条路。
 // 这个夹具要钉死"普通网页也能跑通"，并回答一个评估点名的风险：
-//   `src/cdp/targets.ts` 的 fillOnPage 兜底（挑"看得见、空的、较宽"的可填节点）
-//   是为 VS Code 多 textbox 布局调的，在普通网页上可能挑错输入框。
+//   旧版按宽度挑选可填节点，可能把未定位成功的内容误填进另一个输入框。
 //
 // 所以 fixture 刻意放**多个输入框**，且让"错误的那个"更宽——如果兜底挑错，测试会红。
 //
@@ -13,9 +12,12 @@
 // 跑法：
 //   set WEBPAGE_LIVE=1 && npm test -- test/integration-webpage.test.ts
 
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, beforeEach, afterAll } from 'vitest';
 import { writeFileSync, mkdirSync, existsSync } from 'node:fs';
-import { chromium, type Browser } from 'playwright';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { chromium, type BrowserContext, type Page } from 'playwright';
 import { PlaywrightCdpAdapter } from '../src/cdp/adapter';
 import { runScript } from '../src/executor/executor';
 import { SCRIPT_SCHEMA } from '../src/types/step';
@@ -25,10 +27,9 @@ import { resolveAssetPath } from '../src/util/path';
 const LIVE = process.env.WEBPAGE_LIVE === '1';
 const live = LIVE ? describe : describe.skip;
 
-/** 测试专用调试端口。不复用 9222/9244 等靶机口，避免和真机靶机抢。 */
-const PORT = Number(process.env.WEBPAGE_CDP_PORT ?? 9333);
-
-let browser: Browser;
+let profile: string;
+let context: BrowserContext;
+let page: Page;
 let adapter: PlaywrightCdpAdapter;
 const report: string[] = [];
 
@@ -44,10 +45,7 @@ function reportPath(): string {
 /**
  * 测试用 fixture：一个带搜索框的普通网页。
  *
- * 关键设计（针对 fillOnPage 兜底的风险）：
- *   #wide-note 是最宽的输入框，但它**不是**语义上的目标输入框——
- *   fillOnPage 的兜底按 (empty, width) 排序，若它挑错就会填进 #wide-note。
- *   真实目标 #q 比它窄，只有走 role/name/css 语义路径才能填对。
+ * #q 比 #wide-note 窄。定位失败时两者都要保持原值，连短暂的错误输入也不能发生。
  */
 const FIXTURE_HTML = `<!doctype html>
 <html lang="zh-CN">
@@ -72,12 +70,13 @@ const FIXTURE_HTML = `<!doctype html>
     <input id="wide-note" name="note" type="text" placeholder="备注" />
   </div>
 
-  <!-- role="status" 不是装饰：textContains 只搜 snapshot 节点，而 SNAPSHOT_COLLECT
-       只挑交互元素/带 role 的元素。纯 div 文字永远进不了断言视野（见下方"已知限制"用例）。 -->
   <div id="result" role="status" hidden>搜索完成</div>
   <div id="echo" role="status"></div>
+  <div id="plain-result"></div>
 
   <script>
+    window.inputEvents = [];
+    document.addEventListener('input', event => window.inputEvents.push(event.target.id));
     document.getElementById('go').addEventListener('click', () => {
       document.getElementById('result').hidden = false;
       document.getElementById('echo').textContent = '你搜了：' + document.getElementById('q').value;
@@ -86,50 +85,66 @@ const FIXTURE_HTML = `<!doctype html>
 </body>
 </html>`;
 
-/** 把 fixture 写到 test/reports/（已被 gitignore），返回文件路径。 */
-function writeFixture(): string {
-  const dir = resolveAssetPath('./reports/', import.meta.url);
-  if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
-  const file = resolveAssetPath('./reports/webpage-fixture.html', import.meta.url);
-  writeFileSync(file, FIXTURE_HTML, 'utf8');
-  return file;
+/** 用独立浏览器连接检查两个实际输入框和事件记录，避免通过被测定位器自证。 */
+async function inputs() {
+  return {
+    q: await page.locator('#q').inputValue(),
+    note: await page.locator('#wide-note').inputValue(),
+    events: await page.evaluate('window.inputEvents'),
+  };
 }
 
 beforeAll(async () => {
   if (!LIVE) return;
-  // 起浏览器时必须显式带 --remote-debugging-port：
-  // 适配器走 connectOverCDP('http://127.0.0.1:<port>')，它先要 HTTP 的 /json/version
-  // 拿 browser ws，再用 /json 枚举 target。
-  // 而 chromium.launchServer() 只给一个浏览器级 ws，不监听 HTTP——
-  // 拿它的端口去 /json 会 ECONNREFUSED（实测）。故这里用 launch + 显式端口。
-  browser = await chromium.launch({ args: [`--remote-debugging-port=${PORT}`] });
-  report.push(`- launched chromium with --remote-debugging-port=${PORT}`);
-
-  // launch 出来的浏览器默认没有 context/page，/json 会是空数组，
-  // 适配器 connect 会抛 CDP_NO_TARGET。所以先开一个页面并导航到 fixture。
-  const ctx = await browser.newContext();
-  const page = await ctx.newPage();
-  await page.goto(new URL(`file:///${writeFixture().replace(/\\/g, '/')}`).href);
-  report.push(`- navigated, title=${await page.title()}`);
-
+  const requestedPort = Number(process.env.WEBPAGE_CDP_PORT ?? 0);
+  if (!Number.isInteger(requestedPort) || requestedPort < 0 || requestedPort > 65535) throw new Error('Invalid WEBPAGE_CDP_PORT');
+  const executablePath = process.env.INDEPENDENT_CHROME_EXE || process.env.ATG_CHROME_PATH ||
+    ['C:/Program Files/Google/Chrome/Application/chrome.exe', chromium.executablePath()].find(path => existsSync(path));
+  profile = await mkdtemp(join(tmpdir(), 'atg-webpage-'));
+  context = await chromium.launchPersistentContext(profile, {
+    executablePath, headless: true, args: [`--remote-debugging-port=${requestedPort}`],
+  });
+  page = context.pages()[0] ?? await context.newPage();
+  await page.setContent(FIXTURE_HTML);
+  const port = requestedPort || Number((await readFile(join(profile, 'DevToolsActivePort'), 'utf8')).split('\n')[0]);
+  // 指定的端口可能已有别的浏览器在监听。先核对本次启动页的实际 ID，再允许适配器连接。
+  const local = await context.newCDPSession(page);
+  try {
+    const { targetInfo } = await local.send('Target.getTargetInfo');
+    const response = await fetch(`http://127.0.0.1:${port}/json/list`, { redirect: 'error', signal: AbortSignal.timeout(3000) });
+    const targets = await response.json() as { id: string }[];
+    expect(targets.map(t => t.id)).toContain(targetInfo.targetId);
+  } finally { await local.detach(); }
+  report.push(`- chromium port=${port}, title=${await page.title()}`);
   adapter = new PlaywrightCdpAdapter();
-  await adapter.connect({ port: PORT });
+  await adapter.connect({ port });
 }, 60_000);
 
 afterAll(async () => {
   if (!LIVE) return;
-  writeFileSync(reportPath(), `# 网页靶机\n\n${report.join('\n')}\n`);
-  await adapter?.disconnect().catch(() => undefined);
-  await browser?.close().catch(() => undefined);
+  try {
+    await adapter?.disconnect();
+  } finally {
+    try { await context?.close(); }
+    finally {
+      if (profile) await rm(profile, { recursive: true, force: true, maxRetries: 3 });
+      writeFileSync(reportPath(), `# 网页靶机\n\n${report.join('\n')}\n`);
+    }
+  }
 });
 
 live('网页靶机：连接 / snapshot / fill / click / waitUntil', () => {
+  beforeEach(async () => {
+    await page.goto('about:blank');
+    await page.setContent(FIXTURE_HTML);
+  });
+
   it('连上后能枚举出 page 目标，且主目标就是 fixture 页', () => {
     const targets = adapter.listTargets();
     report.push(`- targets: ${targets.length}`);
     targets.slice(0, 12).forEach((t) => report.push(`  - ${t.type} ${t.title}`));
     expect(targets.length).toBeGreaterThan(0);
-    expect(targets.some((t) => t.type === 'page')).toBe(true);
+    expect(targets.filter(t => t.type === 'page').map(t => t.title)).toEqual(['ATG 网页夹具']);
   });
 
   it('snapshot 能列出 fixture 上的控件（含搜索框与按钮）', async () => {
@@ -140,7 +155,7 @@ live('网页靶机：连接 / snapshot / fill / click / waitUntil', () => {
     );
     expect(nodes.length).toBeGreaterThan(0);
     // 语义控件必须在快照里：搜索输入框 + 搜索按钮 + 备注输入框。
-    expect(nodes.some((n) => n.tag === 'input')).toBe(true);
+    expect(nodes.filter(n => n.tag === 'input' && n.visible)).toHaveLength(2);
     expect(nodes.some((n) => n.tag === 'button')).toBe(true);
   });
 
@@ -149,39 +164,25 @@ live('网页靶机：连接 / snapshot / fill / click / waitUntil', () => {
     // 若 fillOnPage 走兜底（按宽度挑），会填进 #wide-note —— 这是评估点名的风险。
     await adapter.fill({ role: 'textbox', name: '搜索' }, 'atg-web');
 
-    const values = await adapter.eval(`(() => ({
-      q: document.getElementById('q').value,
-      note: document.getElementById('wide-note').value,
-    }))()`) as { q: string; note: string };
+    const values = await inputs();
     report.push(`- after fill: q="${values.q}" note="${values.note}"`);
 
-    expect(values.q).toBe('atg-web');
-    // 兜底若按"最宽"挑，值会落在 note 里而不是 q 里。
-    expect(values.note).toBe('');
+    expect(values).toEqual({ q: 'atg-web', note: '', events: ['q'] });
   }, 20_000);
 
-  it('对照：无语义 locator 时，兜底确实会挑中更宽的 #wide-note', async () => {
-    // 上一条用例只在"语义路径命中"时成立。它要能证明兜底挑错，
-    // 前提是兜底本身确实挑 #wide-note。这里直接验一次兜底，证明确有此风险：
-    // 给一个页面里不存在的 name，语义候选全落空 → 走兜底 → 按 (empty, width) 排序。
-    await adapter.fill({ name: '页面上不存在的输入框' }, 'fallback-hit');
-
-    const values = await adapter.eval(`(() => ({
-      q: document.getElementById('q').value,
-      note: document.getElementById('wide-note').value,
-    }))()`) as { q: string; note: string };
-    report.push(`- 兜底对照: q="${values.q}" note="${values.note}"`);
-
-    // 兜底挑了更宽的那个，证明确有挑错风险——所以"必须给语义 locator"是硬要求，
-    // 不能指望兜底。若将来有人让兜底变聪明，这条会红，提醒重估。
-    expect(values.note).toBe('fallback-hit');
-    expect(values.q).not.toBe('fallback-hit');
-
-    // 复原，避免影响后续用例。
-    await adapter.eval(`(() => { document.getElementById('wide-note').value = ''; return true; })()`);
+  it('找不到指定输入框时拒绝填充，两个输入框均不接收输入', async () => {
+    await page.locator('#q').evaluate(input => { (input as HTMLInputElement).value = '保留原文'; });
+    const before = await inputs();
+    expect(before).toEqual({ q: '保留原文', note: '', events: [] });
+    await expect(adapter.fill({ name: '页面上不存在的输入框' }, 'fallback-hit')).rejects.toThrow(/FILL|定位|未找到/);
+    const after = await inputs();
+    report.push(`- 未命中输入框后 ${JSON.stringify(after)}`);
+    expect(after).toEqual(before);
   }, 20_000);
 
   it('click 按钮后 waitUntil(textContains) 能通过——验证操作带来的新结果', async () => {
+    await adapter.fill({ role: 'textbox', name: '搜索' }, 'atg-web');
+    expect(await page.locator('#result').isVisible()).toBe(false);
     await adapter.click({ role: 'button', name: '搜索' });
 
     const script: Script = {
@@ -196,6 +197,7 @@ live('网页靶机：连接 / snapshot / fill / click / waitUntil', () => {
       }],
     };
     await runScript(adapter, script);
+    expect(await page.locator('#result').isVisible()).toBe(true);
     report.push('- waitUntil textContains 搜索完成: ok');
 
     // 断言的是操作产生的新结果，不是自己刚做的事：echo 来自输入框的值。
@@ -230,13 +232,7 @@ live('网页靶机：连接 / snapshot / fill / click / waitUntil', () => {
   // 兜底一次全 DOM 文本查询（见 src/executor/assert.ts）。
   it('textContains 能看到纯 div 里的文字（snapshot 未命中时回落到整页文本）', async () => {
     // 往一个无 role 的 div 里写文字，模拟网页上最常见的"操作结果提示"。
-    await adapter.eval(`(() => {
-      const d = document.createElement('div');
-      d.id = 'plain-result';
-      d.textContent = '纯DIV提示语';
-      document.body.appendChild(d);
-      return true;
-    })()`);
+    await page.locator('#plain-result').evaluate(el => { el.textContent = '纯DIV提示语'; });
 
     // 页面上确实有这段字。
     const bodyText = String(await adapter.eval(`document.body.innerText`));
@@ -278,6 +274,8 @@ live('网页靶机：连接 / snapshot / fill / click / waitUntil', () => {
   // 有 locator 时语义是"只搜该节点"，此时**不能**因为整页能找到就判通过，
   // 否则 locator 的限定作用被架空，textContains 会退化成整页包含。
   it('textContains 带 locator 时仍只搜该节点，不被整页兜底架空', async () => {
+    await page.locator('#plain-result').evaluate(el => { el.textContent = '纯DIV提示语'; });
+    expect(await page.locator('#plain-result').innerText()).toBe('纯DIV提示语');
     const script: Script = {
       schema: SCRIPT_SCHEMA,
       app: { name: 'webpage-fixture', version: 'live' },
@@ -285,7 +283,7 @@ live('网页靶机：连接 / snapshot / fill / click / waitUntil', () => {
         id: 'wu-loc', type: 'waitUntil', source: 'manual',
         params: {
           timeoutMs: 1200,
-          // 页面上"纯DIV提示语"确实存在（上一条用例写进去的），但它在 div#plain-result 里，
+          // 页面上"纯DIV提示语"确实存在，但它在 div#plain-result 里，
           // 不在 button 里。若兜底不看 locator 就会误判通过。
           assertion: {
             kind: 'textContains',

@@ -4,23 +4,11 @@
 // 覆盖用户 2026-08-28 拍板的决策 4（环境变量优先 + 用户级本地文件兜底）
 // 与决策 3（失败一律 fail 并明确报错，不静默 skip）。
 
-import { describe, it, expect, afterEach } from 'vitest';
-import { readFileSync, writeFileSync, mkdirSync, rmSync, existsSync } from 'node:fs';
-import { join } from 'node:path';
-import { tmpdir } from 'node:os';
+import { setVisionFile } from './helpers/isolated-vision';
+import { describe, it, expect } from 'vitest';
+import { loadVisionConfig } from '../src/vision/config';
 import { createOpenAICompatibleJudge } from '../src/vision/openai-compatible';
 import type { VisionJudgeRequest } from '../src/vision/judge';
-
-const ENV_KEYS = ['VISION_API_KEY', 'VISION_API_BASE', 'VISION_MODEL', 'VISION_NO_API_KEY'] as const;
-const saved: Record<string, string | undefined> = {};
-
-afterEach(() => {
-  for (const k of ENV_KEYS) {
-    if (saved[k] === undefined) delete process.env[k];
-    else process.env[k] = saved[k];
-  }
-});
-for (const k of ENV_KEYS) saved[k] = process.env[k];
 
 const req = (prompt = '有登录按钮吗'): VisionJudgeRequest => ({
   prompt,
@@ -221,14 +209,10 @@ describe('环境变量优先于本地配置文件', () => {
 
 describe('用户级配置文件读取（决策 4 的兜底通道）', () => {
   it('配置文件存在时能被读到（JSON 形状稳定）', () => {
-    const dir = join(tmpdir(), 'vision-cfg-test');
-    const file = join(dir, 'vision.json');
-    if (existsSync(dir)) rmSync(dir, { recursive: true, force: true });
-    mkdirSync(dir, { recursive: true });
-    writeFileSync(file, JSON.stringify({ apiKey: 'sk-from-file', baseUrl: 'https://gw.local/v1', model: 'qwen-vl' }));
-    const parsed = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
-    expect(parsed.apiKey).toBe('sk-from-file');
-    expect(parsed.baseUrl).toBe('https://gw.local/v1');
-    rmSync(dir, { recursive: true, force: true });
+    const file = { apiKey: 'sk-from-file', baseUrl: 'https://gw.local/v1', model: 'qwen-vl' };
+    setVisionFile(file);
+    expect(loadVisionConfig()).toMatchObject(file);
+    process.env.VISION_API_KEY = 'from-env';
+    expect(loadVisionConfig()).toMatchObject({ ...file, apiKey: 'from-env' });
   });
 });

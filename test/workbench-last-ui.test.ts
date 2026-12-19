@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-// 末轮 UI：底缝不随选中变化、CFG 无静止点阵、详情 X、打包立刻建组、
+// 末轮 UI：底缝不随选中变化、点阵限定在 CFG、详情 X、打包立刻建组、
 // 顶栏安静产品名 + 动作条（不再钉窗口底）。
 
 import { describe, it, expect, beforeEach, vi } from 'vitest';
@@ -93,6 +93,18 @@ describe('工作台外沿留白不随选中/layout 变', () => {
 
     click(mount.querySelector('[data-inspector-close]'));
     expect(insetOf(mount)).toEqual(idle);
+  });
+});
+
+describe('CFG 点阵符合当前 UI 规格 §2.1', () => {
+  it('点阵 canvas 只在流图画布，顶栏没有点阵，页面壳雾块仍在', () => {
+    const kernel = makeKernel();
+    const { mount } = boot(kernel);
+    expect(mount.querySelector('[data-cfg] [data-cfg-dots] canvas[data-cfg-dots-canvas]')).toBeTruthy();
+    expect(mount.querySelector('.ui-shell-header [data-cfg-dots]')).toBeNull();
+    expect(mount.querySelectorAll('[data-cfg-dot]').length).toBe(0);
+    expect(mount.querySelector('[data-cfg] .ui-shell-cfg-canvas')).toBeTruthy();
+    expect(mount.querySelector('[data-app-field] [data-fluid-blob]')).toBeTruthy();
   });
 });
 

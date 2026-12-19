@@ -5,6 +5,9 @@
 // 其余：仅打包顺序组 / 组命名 / 拆包 / 设循环次数 / 选中组改 kind。
 
 import { describe, it, expect } from 'vitest';
+import type { CdpAdapter } from '../src/cdp/adapter';
+import { makeMockKernel } from './mock-kernel';
+import { runScript } from '../src/executor/executor';
 import { ScriptEditor } from '../src/editor/editor';
 import type { Script, Step } from '../src/types/step';
 
@@ -27,40 +30,15 @@ describe('B2 ScriptEditor 组操作（§2.5）', () => {
     expect(trueBranch.children?.map((c) => c.id)).toEqual(['a', 'b']);
   });
 
-  it('A2 执行语义：mock 执行器 passed=true 跑 True 体内两步、passed=false 跳过（不丢第 2 步）', () => {
-    const s = script([leaf('a'), leaf('b')]);
-    const out = ScriptEditor.wrap(s, ['a', 'b'], 'if');
-    const grp = out.steps[0];
-    const ran: string[] = [];
-    const runNode = (node: Step) => {
-      if (node.control?.kind === 'sequence') {
-        for (const c of node.children ?? []) runNode(c);
-        return;
-      }
-      if (node.control?.kind === 'if') {
-        const passed = true; // 模拟条件成立
-        const chosen = passed ? node.children![0] : node.children![1];
-        if (chosen) runNode(chosen);
-        return;
-      }
-      ran.push(node.id);
-    };
-    runNode(grp);
-    expect(ran).toEqual(['a', 'b']); // True：两步都跑（旧 bug 会只跑 a）
-    // False 分支：空，跑不到任何叶子
-    const ran2: string[] = [];
-    const runNode2 = (node: Step) => {
-      if (node.control?.kind === 'sequence') { for (const c of node.children ?? []) runNode2(c); return; }
-      if (node.control?.kind === 'if') {
-        const passed = false;
-        const chosen = passed ? node.children![0] : node.children![1];
-        if (chosen) runNode2(chosen);
-        return;
-      }
-      ran2.push(node.id);
-    };
-    runNode2(grp);
-    expect(ran2).toEqual([]); // False：空体，不跑
+  it.each([true, false])('wrapped steps execute in the real executor only when the condition is %s', async present => {
+    const out = ScriptEditor.wrap(script([leaf('a'), leaf('b')]), ['a', 'b'], 'if');
+    const group = out.steps[0];
+    group.control!.condition = { kind: 'exists', locator: { testId: 'ready' } };
+    const adapter = makeMockKernel();
+    adapter.query.mockResolvedValue(present ? { visible: true } : null);
+    await runScript(adapter as unknown as CdpAdapter, out);
+    expect(adapter.query).toHaveBeenCalledWith({ testId: 'ready' });
+    expect(adapter.click.mock.calls.map(([loc]) => loc.name)).toEqual(present ? ['a', 'b'] : []);
   });
 
   it('仅打包顺序组：多选 → sequence 组，子为原步骤（保持相对序），未选步骤留在原位', () => {
@@ -85,6 +63,9 @@ describe('B2 ScriptEditor 组操作（§2.5）', () => {
   it('拆包：嵌套组也回到正确父层级（不摊平到顶层）', () => {
     const inner = ScriptEditor.wrap(script([leaf('a'), leaf('b')]), ['a', 'b'], 'sequence');
     const outer = ScriptEditor.wrap({ ...inner, steps: [...inner.steps, leaf('c')] }, [inner.steps[0].id], 'sequence');
+    const nested = ScriptEditor.unpack(outer, inner.steps[0].id);
+    expect(nested.steps.map(step => step.id)).toEqual([outer.steps[0].id, 'c']);
+    expect(nested.steps[0].children?.map(step => step.id)).toEqual(['a', 'b']);
     const outerGrpId = outer.steps[0].id;
     const out = ScriptEditor.unpack(outer, outerGrpId);
     // 拆外层后：内层 sequence 组 + c 回到顶层

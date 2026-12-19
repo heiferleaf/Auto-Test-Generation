@@ -26,13 +26,15 @@ describe('truncateCss', () => {
 });
 
 describe('describeLocator：role + name + 截断 css', () => {
-  it('同时有 role/name/css 时拼成一句人话，name 用方括号', () => {
+  it('有 role/name 时主摘要只展示语义名称，完整CSS留在详情', () => {
     const text = describeLocator({
       role: 'button', name: '确定', css: longCss,
     });
     expect(text).toContain('button');
     expect(text).toContain('[确定]');
-    expect(text).toContain('…');
+    expect(text).not.toContain('…');
+    expect(text).not.toContain('html >');
+    expect(text).not.toContain('textarea.inputarea');
     expect(text).not.toContain(longCss);
   });
 

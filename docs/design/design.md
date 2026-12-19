@@ -1,21 +1,25 @@
 ﻿# 测试步骤中台 — M3 软件设计
 
 > 配套：`docs/requirements/requirements.md`（产品目标与用例）、`docs/architecture/architecture.md`（技术选型与模块边界）、`docs/design/visual-mask-ui-spec.md`（工作台交互基线）。
-> 本文描述 **当前已经落地的实现**，不是 2025 年「M1 只有 CLI、MCP 留到以后」的承诺。不改 Script schema；注释写行为与原因。
+> 本文维护当前执行契约；描述代码现状不等于需求验收。2026-11-06 独立需求反推审查不通过，见 `docs/audit/2026-11-06-requirements-design-review.md`；修复状态见 `docs/audit/2026-11-06-design-correctness-status.md`。已确认的用户补充、`electron-coverage-and-replay.md` §5.2/§5.5 和最新 UI 时序优先于残留历史描述；冲突须登记并消解，不能由现有代码或绿测试决定正确性。不改 Script schema；注释写行为与原因。
 
 ---
 
 ## 1 现在的 M3 是什么
 
+默认操作归属已通过独立审查、回归和单款 Electron 软件实测。运行时逐步确定界面，观察操作可独立切换，运行会话持续至获取现场。多候选主界面、显式 ID 的跨启动重绑定及其它软件的兼容性见[验证范围](default-operation-context-20261106.md)。
+
+需求主线以 `docs/requirements/requirements.md` §1.1 的 S1–S4 为准：常用的是 Agent 经 MCP 分析/生成/增量维护功能脚本、稳定功能回归，以及辅助两者的工作台理解与高亮；Agent 准备后由用户亲自录制是低频增强，复用前三类能力。录制不是生成/回归的前置；自动监听版本更新和专用建议/修复 Tool 是后续增强，应用更新后的脚本维护本身属于当前主场景。以下既有接口说明不代表四类场景已完整交付。
+
 产品名是 **测试步骤中台**。当前交付叠在同一套内核上，不是三套互不相通的系统：
 
 1. **工作台（CFG 中台）**：本地网页。人在这里看/编控制流图、导入导出脚本、运行全部、在节点旁打开详情。开始录制之后，操作发生在 **真实软件窗口**，不发生在网页截图上。
-2. **stdio MCP**：`npm run mcp` 把同一套内核（连接、快照、录制、执行、把脚本推进当前会话）暴露给 Cursor Agent。MCP 是遥控，不是第二套执行器。
-3. **Skill**（`.codebuddy/skills/electron-cdp-test`）：教模型走「观察 → 把步骤写进 Script JSON → `script.open` + `actions.execute_steps`」，让每一步都留在可回放、可编辑的脚本里，而不是把一串裸点击当产物（点完即弃，无法复跑与润色）。
+2. **stdio MCP**：`npm run mcp` 把同一套内核（连接、快照、录制、执行、把脚本推进当前会话）暴露给 Codex 等 MCP 宿主。MCP 是遥控，不是第二套执行器。
+3. **Skill**（`.agents/skills/electron-cdp-test`、`.codebuddy/skills/electron-cdp-test`）：教模型走「观察 → 把步骤写进 Script JSON → `script.open` + `actions.execute_steps`」，而不是连调 `page.click` 当产物。
 
-人录制与模型写 JSON 是同一条步骤模型、同一份工作台会话。嵌套页面（外层 `page` 与内层 `webview`）对人：点哪里就录哪一层，不用选手动选层。对模型：没有鼠标，必须先 `app.list_targets`，再对需要的层 `page.snapshot`，并把该层 `id` 写进步骤已有的 `target` 字段。不要为此改 schema。
+人工录制与 Agent 编写 JSON 共用步骤模型和工作台会话。用户在软件里操作，录制器识别操作归属。Agent 从用户要完成的任务出发，用 `app.list_targets` 和 `page.snapshot` 观察实际界面。唯一可信主界面的步骤可省略 `target`，内嵌页的步骤绑定其当前实际 ID。不同入口实现同一业务效果时归入原功能组，应用变化时据新观察维护同一 Script。
 
-**明确不在本设计里**：截图 + 提示词交给模型做视觉断言、脚本版本控制。这两项是以后的插件，见 `docs/requirements/requirements.md` 的「以后的插件 / 非本轮」。内核里已有可选的 `version-store` 与像素基线 `screenshotMatches`，不等于那两项产品能力已经作为 v1 MCP Tool 或当前 Skill 内容交付。
+可选的模型视觉断言通过已有 `visionPrompt` 策略提供，需先配置判定能力。脚本版本控制仍为后续插件。
 
 ---
 
@@ -25,8 +29,10 @@
 
 | 谁 | 怎么得到步骤 | 怎么跑 |
 |---|---|---|
-| 人 | 工作台「开始录制」，在已连接的真实窗口里点/填 | 「运行全部」（内核 `playback` → `runCli`） |
-| 模型 | `list_targets` + `snapshot`（必要时截图）后，把 click/fill/waitUntil 写成步骤 | `script.open` 推进当前中台会话，再 `actions.execute_steps` |
+| 模型（常用） | `list_targets` + `snapshot`（必要时截图），结合已有脚本分析功能，将真实操作、等待、分支和循环写成可维护 Script | `script.open` 推进当前中台会话，再 `actions.execute_steps`；应用更新后维护相关序列并回归稳定功能 |
+| 人（低频录制） | Agent 准备软件和工作台，按录制意图开始捕获，人在真实软件里点/填 | 复用同一 Script、CFG 编辑、MCP 回放或「运行全部」（内核 `playback` → `runCli`） |
+
+录制中的 `fill` 表示用户编辑字段。点击按钮的同步处理过程中，原输入框可以持续保持焦点或重新获得焦点。若按钮此时改变同一字段并通知页面，只回放该点击即可重现结果。用户自己删除到空值仍产生 `fill("")`，点击后继续输入仍要记录新值。点击派发结束后的异步更新可能来自独立编辑，缺少因果依据时保留原有采集语义。验收同时比较脚本动作、业务终态和实际输入事件次数，并以键盘选择、中文输入法提交和缺少标准输入事件的编辑器作对照。
 
 `page.click` / `page.fill` / `page.wait` / `page.waitUntil` 是可选的 **单步探针**：locator 不确定时试一次。它们和脚本步骤用同一套原子（同一 `Step`、同一执行器）。产品路径是把步骤写进 Script，再 open + execute，不是再发明一条「只点不写脚本」的模型。
 
@@ -38,7 +44,7 @@
 
 ```
 ┌──────────────────────────────────────────────────────────┐
-│  Cursor Agent + Skill（electron-cdp-test）                 │
+│  Codex / MCP 宿主 + Skill（electron-cdp-test）             │
 │  stdio MCP：npm run mcp  →  src/mcp/main.ts               │
 ├──────────────────────────────────────────────────────────┤
 │  测试步骤中台网页：src/ui/（app.ts / shell.ts / cfg-view） │
@@ -52,7 +58,7 @@
 └──────────────────────────────────────────────────────────┘
 ```
 
-浏览器跑不了 Playwright，所以真机必须走 Node 桥。演示模式 `?demo=1` 用内存内核看交互，默认打开是连真机。MCP 进程自己持有一份 `PlaywrightCdpAdapter` 与工作台子进程句柄（`src/mcp/session.ts`），`script.open` 通过已启动的工作台 URL 做 RPC，而不是在 MCP 里再画一套 UI。
+浏览器跑不了 Playwright，所以真机必须走 Node 桥。演示模式 `?demo=1` 用内存内核看交互，默认打开是连真机。按已确认的共享会话方案，工作台服务持有唯一 `PlaywrightCdpAdapter`；MCP 使用 `WorkbenchAdapter` 经 RPC 调同一服务，持有自己启动的工作台进程句柄，不再构造第二个 CDP 内核。`script.open` 通过该服务推进同一会话。
 
 跨 JSON / WS / CDP 边界：入参一律 `args = args ?? {}`。`targetId: null` 当缺省（当前页），不要把 `null` 当成 id。函数默认参数在 `null` 传到服务端时不会生效。
 
@@ -66,13 +72,15 @@
 
 定位 `Locator`：优先 `role` + `name` / `text` / `testId`，脆了再 `css` / `xpath`。回放不要用某一款 App 的 class 当知识。
 
-断言 `kind` 现有：`exists` `visible` `textContains` `titleIs` `urlMatches` `expr` `elementVisibleInViewport` `screenshotMatches`。`textContains` 的 `locator` 可选：有则只搜匹配到的节点，无则把 snapshot 里各节点的 `text` / `name` / `role` 拼成 haystack。原因：嵌套 `listitem` 上的字可能不在父节点截断后的 200 字里，整页拼接才能等到弹层里那句独特的话。
+当点击步骤同时指定 CSS 范围和精确可见文字，并省略 XPath 时，在该范围内核对完整文字及其余已填写的身份条件。只对一个符合条件的可见对象派发点击，截图和对象读取使用同一选择规则。详见[定位时序及反例](electron-coverage-and-replay.md#511-以范围和精确文字点击一个业务对象)。
 
-可选根字段 `shots`：`stepId → png data URL`。步骤对象本身不加 png。导入后未连接也能在舞台看图；无配图且已连接则按叶子补拍。这不是第二种 schema。
+断言 `kind` 现有：`exists` `visible` `textContains` `titleIs` `urlMatches` `expr` `elementVisibleInViewport` `screenshotMatches` `visionPrompt`。`textContains` 的 `locator` 可选：有则读取该元素的实际文本，无则读取指定目标的真实页面文本；普通只读段落也必须可读，交互快照的截断文本或辅助名称不能代替它。混合 locator 字段和多匹配基数规则仍有 RD-07 缺口；任意 `expr` 不具备已证明只读的轮询保证（RD-06）。
+
+可选根字段 `shots`：`stepId → png data URL`。步骤对象本身不加 png。本地导入与连接都不会自动拍摄软件。共享会话打开稿件时，可为缺图的步骤采集当前界面。执行时的配图和失败现场分别标明对应步骤。
 
 `source`：`manual` | `agent` | `repaired` | `recorded`。模型写的步骤用 `agent`。
 
-`target`：window/webview 标识，缺省=当前主目标。执行器按步切换。模型必须把 `list_targets` 的 id 写在这里；人录制时由注入脚本带上事件所在层。
+`target` 是步骤所属界面的运行期标识。执行开始时捕获本次连接的界面。省略标识的界面操作使用唯一可信主界面；需要主界面却无法确定时，在派发前报告失败。显式标识仅作用于当前操作。Agent 根据当前观察填写内嵌界面的标识，人工录制由系统识别操作归属。应用重启后需重新识别显式绑定。具体时序与证据见[默认操作归属](default-operation-context-20261106.md)。
 
 运行态 `pending/running/pass/fail` **不进 Step**，只存在工作台的 Map 里。原因：Step 要导出落盘，瞬时 UI 态混进去会污染脚本文件。
 
@@ -80,9 +88,11 @@
 
 ## 5 MCP：会话、观察、回放
 
-入口：`npm run mcp` → `src/mcp/main.ts`。在 **仓库根** 跑，不依赖 worktree。配置见仓库里的 `.codebuddy/mcp.json`，`cwd` 必须是 `${workspaceFolder}`，**不要**写成某台机器的绝对路径，也**不要**写成 `.codebuddy/worktree/...`。对方克隆后打开克隆根目录即可，`${workspaceFolder}` 会指向那份克隆。
+入口：`package.json` 的 `npm run mcp` → `src/mcp/main.ts`。Codex 项目配置为 `.codex/config.toml`，`command` 为 `npm`、`args` 为 `["--silent", "run", "mcp"]`。打开克隆根目录使用；npm 可从项目子目录向上找到 `package.json`，并在包根执行脚本，因此不用写死 cwd 或本机 Desktop 路径。`--silent` 避免 npm 启动横幅进入协议输出。stdout 只给 JSON-RPC，诊断打 stderr。
 
-**启动命令必须抑制 npm 横幅**：`command` 用 `npm`、`args` 用 `["run", "--silent", "mcp"]`。若写成 `["run", "mcp"]`，npm 会往 stdout 注入 4 行横幅（`> electron-auto-test@0.1.0 mcp` 等），违反「stdout 只走 JSON-RPC」的约定，客户端会连上却显示 0 个 tool。诊断信息一律走 stderr。
+Windows 手动入口 `scripts/launch-workbuddy.cmd` 与 `scripts/launch-codebuddy.cmd` 按目标名称调用同一启动程序，与 MCP 共用安装发现、端口选择、CDP 就绪及进程归属检查。成功时输出本次实例的实际调试地址，并将控制权交还调用方，应用保持运行供后续 `app.connect` 接入。失败时保留具体原因并返回非零退出码。可分别用 `WORKBUDDY_EXE` 或 `CODEBUDDY_EXE` 指定安装位置，用 `CDP_PORT` 指定端口。
+
+CodeBuddy 通过 `.codebuddy/mcp.json` 在工作区根目录启动同一服务。详细 Codex 接入步骤见 `docs/architecture/architecture.md` §3-C。
 
 Tool 是对已有内核的 1:1 封装（`src/mcp/dispatch.ts` 调 `src/index.ts` 导出的能力），不重写 CDP。
 
@@ -90,10 +100,10 @@ Tool 是对已有内核的 1:1 封装（`src/mcp/dispatch.ts` 调 `src/index.ts`
 
 | Tool | 行为 |
 |---|---|
-| `launch-target` | 按当前平台跑 `scripts/launch-target.mjs` + 读 `scripts/targets.json` 的平台分支，返回 **实际** 调试端口。VS Code 目录默认 9244，遇幽灵口会 +1。不要口播「试试 9222」。软件装在非默认位置时改用 `app.connect` 的 `appPath`。 |
-| `target.stop` | 按该端口停被测进程。 |
+| `launch-target` | 读取 `scripts/targets.json` 的平台配置。非 Windows 平台复用 `scripts/launch-target.mjs`。Windows 解析本机 exe 并直接启动独立测试实例；CDP/目标与 browser PID 核实后返回**实际**端口。默认端口占用时递增，显式端口占用则拒绝。若子进程在 CDP 就绪前以 0 退出，说明这次尝试未接入，并提示可连接已有实例的调试端口，或保存工作、完整退出应用后重试。非零退出及信号须带回真实原因。 |
+| `target.stop` | 端口仅索引本会话保存的启动句柄；只停止本会话启动的应用，拒绝停止外部连接的应用。 |
 | `workbench.start` / `workbench.stop` | 等价 `npm run ui`，返回打印出来的 URL（占用时可能不是 5173）。已在听则复用；stop 不杀外部实例。 |
-| `app.connect` / `app.disconnect` / `app.list_targets` | CDP 连接、断开、列出外层 page 与嵌套 webview。`connect` 的 port 用 launch-target 的返回值。 |
+| `app.connect` / `app.disconnect` / `app.list_targets` | 使用受测软件已授权的调试端口或本次启动返回的端口建立 CDP 连接，列出当前连接的外层 page 与嵌套 webview，使用后可断开连接。 |
 
 ### 5.2 观察 + 跑脚本
 
@@ -103,11 +113,15 @@ Tool 是对已有内核的 1:1 封装（`src/mcp/dispatch.ts` 调 `src/index.ts`
 | `page.screenshot` | 返回 png base64；可选 highlight / 落盘。不改 Script schema。 |
 | `script.import` / `script.export` | 校验解析 / 序列化。 |
 | `script.open` | `loadScript` 推进当前工作台会话。 |
-| `actions.execute_steps` | 内核 `runCli`。步骤上已有 `target` 会被执行器遵守。可带 `fromStepId`。 |
+| `actions.execute_steps` | 执行整份 Script，遵守步骤的 `target`。`fromStepId` 精确引用旧稿中的步骤 ID。省略或 null 从头执行。空白或不存在的 ID 在派发前报错。可选 `includeProgress: true` 在原结果上附本次 `runId` 和按步骤 ID 记录最后实际状态的 `progress`。 |
 
 ### 5.3 可选单步探针（与脚本步骤同一套原子）
 
 `page.click` / `page.fill` / `page.wait` / `page.waitUntil`、`assert.run`、`record.start` / `record.stop` / `record.get_steps`。
+
+`record.get_steps` 读取当前 MCP 会话最近一次已完成的录制。反复读取同一段录制应得到相同的步骤 ID、顺序和参数，使第一次导出的稿件仍能用这些 ID 指向同一动作。本会话成功开始并正常停止新一轮录制时才替换上一批，录得零步也要生效。没有在本会话开启新一轮时，`record.stop` 返回本会话上次完成的结果，首次为空。并用同一工作台的其他 Agent 各自保有结果。用户通过工作台按钮开录时，在工作台停录并保存稿件，需要交给 Agent 时可导出同一份 Script。
+
+正在录制时关闭或更换工作台，或者断开受测软件，本轮采集结果可能缺失。停录只发给成功开录时所用的工作台和软件连接。原连接已失效时应提示失败，上次完成的步骤仍可取回。连接新的工作台或软件后可重新开始录制，由新的一轮产生下一批步骤。
 
 Agent 默认不要替人按录制。人要自己在窗口里点时，告诉他去已连接的真实软件里操作。
 
@@ -117,13 +131,19 @@ Agent 默认不要替人按录制。人要自己在窗口里点时，告诉他�
 
 ## 6 录制、回放、等待
 
-**录制**：`startRecording` 向 **全部已枚举 CDP target**（主 page + 每个 webview）注入监听，并听 `Target.targetCreated`，中途新开的层也会注入。顶栏「当前窗口」下拉在录制中隐藏：人不必先选层。事件带所在 `target`，停止后写入步骤。空 fill 丢弃；同一 locator 连续输入只留最终文本。可交互祖先走到 button/link/input 等，不把 `presentation` / 屏幕阅读器长文案当 `name`。
+命令行连入已有调试端口录制时，端口本身无法证明应用名称或版本，导出稿使用中性名称，省略未知版本。显式传入可执行文件时，先检查所选端口可用于新实例；待新进程就绪，核实 CDP 服务属于该进程后才开始录制或回放。在别的进程占用端口或无法确认归属时，保留已有应用状态并返回启动失败。已确认的录制以可执行文件名（去除扩展名）标识目标。工作台启动消息只需给出用于连接目标应用的调试端口。
+
+**录制**：`startRecording` 向已枚举、具备注入能力的 CDP target（主 page 与 webview）注入监听，并听 `Target.targetCreated` 处理新目标；这不证明所有 Electron 表面可达。当前顶栏的技术身份显示/录制锁定只是兼容实现，普通用户不必先理解或选择窗口，自动归属契约仍按 RD-09/11 补齐。事件带所在 `target`，停止后写入步骤。空串 fill 是清空，必须保留；同一 target/locator 的连续输入只留最终值。动作对象提升至 button/link/input 等可交互祖先，不把 `presentation` / 屏幕阅读器长文案当 `name`。条件点选保留实际观察 Element，两者只共用 locator 编码，详细时序见 UI §2.3。
 
 **回放**：主窗口走 Playwright **真实指针**（`clickOnPage` / `fillOnPage` 的 `page.mouse`），不是 DOM `element.click()`。原因：许多 Electron 壳只认鼠标，合成 click 会「步骤成功、界面不动」。webview 走 CDP 坐标点击。
 
-**waitUntil**：按 `timeoutMs` 轮询 `runAssertion`，默认间隔 200ms。没有 assertion 时退化为死等时长。产品路径里「等到弹层出现某句独特的话」用 `kind: textContains`，不要用刚填进输入框的原文，也不要只调 `page.wait` 干等。
+**waitUntil** 按 `timeoutMs` 轮询 `runAssertion`，默认间隔 200ms。缺少有效条件在派发前失败。元素出现和可见分别使用 exists 和 visible；整页或指定元素内文本使用 textContains。业务终态须有对应结果。固定延时使用 wait 步骤。脚本省略 timeoutMs 时，执行器、CFG 与表单使用 10000ms。显式设置保持原值，修改其它字段时继续保留缺省字段的省略状态。
 
-**textContains**：见 §4。有 locator 则只搜该节点；无则搜交互 haystack。
+常规轮询间隔为 200ms，短预算在时窗中途安排一次复查，为计时器唤醒延迟留出余量。最后一次等待受剩余时间约束。正超时要求在截止时刻或之前取得满足条件的读数，迟到的结果不能放行下一步。已发出的读取沿用适配器自身的超时，结束后再返回本步结果。显式 0ms 只观察一次。
+
+旧稿 `wait.params.key` 与 MCP 的 `page.wait(text, durationMs)` 都等待整页呈现给定的非空文本。`durationMs` 是上限，缺省 10000 ms。精确匹配保留空格和换行，工作台分别展示文本和时限。无文本字段时，`durationMs` 是固定延时。显式空串在整稿校验时失败，单步 MCP 调用报告工具错误。
+
+**textContains**：见 §4。整页条件读取当前目标界面呈现的文字；指定元素时，读取范围限于该元素。异步提示预先存在于隐藏模板、样式或脚本源码中，或相同提示只出现在邻近区域时，等待应继续。提示对用户呈现后才能推进下一步，超时则停在等待步骤。兼容旧适配器的快照时，只能按节点报告的正文判断，并排除明确报告为隐藏的节点。元素的角色和辅助名称用于定位。
 
 ---
 
@@ -183,7 +203,7 @@ src/
 
 连接与枚举、`snapshot` 列控件、`fill` 填对输入框、`click` + `waitUntil(textContains)` 验证操作带来的新结果（含纯 `div` 里的无 role 文本）、`selectTarget` 逐层快照、未知 target id 报 `CDP_TARGET_NOT_FOUND` 不静默。
 
-其中「`fill` 填对输入框」有一条**对照用例**刻意证明风险真实存在：给一个页面上不存在的 name，语义候选全落空后，`fillOnPage` 的兜底会按 (empty, width) 挑中更宽但语义错误的输入框。所以「必须给语义 locator」是硬要求，不能指望兜底。
+网页和 Electron 使用同一套输入定位规则。具有明确名称的输入框未命中时，保留失败原因。不能改填页面里更宽的输入框。
 
 ### 已修的真缺陷：`textContains` 只能看见 snapshot 里的节点
 
@@ -193,23 +213,19 @@ src/
 
 这不是网页拓展引入的，而是主分支就有的缺陷：平台的 Skill 铁律要求「断言必须验证操作产生的新结果」，而最常见的"新结果"就是一段纯文本提示，所以 Electron 靶机上同样会踩（只是被测壳的控件多带 role，暴露得晚）。
 
-**修法**：不改 `SNAPSHOT_COLLECT`（它是"可操作控件清单"语义，扩大它会让 snapshot 变臃肿并影响录制/点选），而是给断言补一层视野——`CdpAdapter` 新增语义方法 `pageText(selector?)`（各 `CdpTarget` 实现，取 `document.body.innerText` 或指定子树），`textContains` 在 snapshot 未命中时兜底查一次。
+**文本来源**。优先读取渲染后的页面或指定元素正文。已获得明确的渲染器结果时，不再用名称、隐藏节点或其他区域的文字代替。兼容适配器可以提供元素查询、语义快照和 `pageText`。没有语义定位能力时，不能将查找范围扩展到整页。
 
-职责边界：文本查询属于适配层（怎么取值、走哪个 execution context），断言层只消费语义结果，不自己拼 CDP 表达式。`assertionHandlers` 仍是 OCP 注册表，新增逻辑以独立函数 `textContainsPassed` 承载，没有引入分支判断。
-
-**三条边界**（各有用例钉死，见 `test/assert.test.ts` 与 `test/integration-webpage.test.ts`）：
-
-1. 兜底判据是"snapshot 没搜到目标文字"，不是"snapshot 为空"。页面上通常既有控件又有纯文本节点，snapshot 非空但不含目标文字才是常态——按"空才兜底"写，缺陷照旧。
-2. `locator` 的限定不被架空：只有能表达为 CSS 选择器的 locator 才降级到子树查询；`role`/`name` 这类无法可靠映射的语义 locator 不降级，宁可不兜底也不把"只搜该节点"变成"整页随便哪处有就算过"。
-3. 兜底只**补视野**、不放宽判定：页面取不到文本（`pageText` 返回 `null`）时判负，不判通过。
-
-**顺带**：`waitUntil` 超时信息现在带"最后一次为何不匹配"（期望值 + 页面上当前的实际文本 / 标题 / URL / 节点是否存在）。只报"超时 5000ms"没法区分「目标还没渲染，该调大超时」和「判定来源不对，找错地方」两种完全不同的故障。
+超时诊断沿用最后一次观察的结果，零超时只读取一次。参见 `test/assert.test.ts` 与 `test/integration-webpage.test.ts`。
 
 ---
 
+### 视觉判断和流程控制
+
+明确的布尔值决定分支。没有截图、缺少配置、模型调用失败、非 JSON 响应或缺少布尔结果都属于无法判断。判定器在进程内区分无法判断的结果，保留原有 `passed: false` 与 `reason` 返回格式。流程控制读取这种结果时中止执行，失败归属条件组，两个分支均不得派发。普通断言和有期限的等待仍按既有接口返回失败原因。
+
 ## 9 与后续阶段的边界
 
-M5（Agent 根据页面生成覆盖步骤、按已有脚本改写）和 M6（安装包版本更新后自动触发一次任务）仍是产品方向，见计划与需求用例，不在本文展开接口。不要把它们和「脚本版本控制插件」「模型视觉断言插件」混成一件事：前者是调度与生成，后者是中台里的可插拔增强。
+脚本生成和改版维护由 Agent 使用 Skill 和公开 MCP 完成。自动调度和独立脚本版本库为后续增强。
 
 ### 待决策（网页拓展相关的 C 类决策点）
 

@@ -131,6 +131,7 @@ describe('CFG 脚本 IO', () => {
     };
     const round = importScript(exportScript(s));
     expect(round.schema).toBe('electron-auto-test/step/v2');
+    expect(round).toEqual(s);
     expect(round.steps[0].children).toHaveLength(2);
     expect(round.steps[0].control?.kind).toBe('sequence');
   });

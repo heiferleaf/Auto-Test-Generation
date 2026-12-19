@@ -1,0 +1,110 @@
+{
+  "schema": "electron-auto-test/step/v2",
+  "app": { "name": "云汀样品室", "version": "2.0" },
+  "note": "专用冷藏测试班次，两次现场读数均为 4 °C。仅空班次可登记；已有记录时核对数量和读数。",
+  "steps": [
+    {
+      "id": "identify-version",
+      "type": "assert",
+      "source": "agent",
+      "expect": { "kind": "titleIs", "value": "云汀样品室 · 2.0" }
+    },
+    {
+      "id": "wait-for-shift-log",
+      "type": "waitUntil",
+      "source": "agent",
+      "params": {
+        "timeoutMs": 3000,
+        "assertion": { "kind": "exists", "locator": { "css": "ol#entries" } }
+      }
+    },
+    {
+      "id": "wait-for-temperature-form",
+      "type": "waitUntil",
+      "source": "agent",
+      "params": {
+        "timeoutMs": 3000,
+        "assertion": { "kind": "visible", "locator": { "role": "button", "name": "登记冷藏温度", "textExact": true } }
+      }
+    },
+    {
+      "id": "choose-shift-path",
+      "type": "wait",
+      "source": "agent",
+      "control": {
+        "kind": "if",
+        "name": "班次为空才登记，否则核对已有记录",
+        "condition": { "kind": "exists", "locator": { "xpath": "//ol[@id='entries' and not(*)]" } }
+      },
+      "children": [
+        {
+          "id": "record-both-readings",
+          "type": "repeat",
+          "source": "agent",
+          "control": { "kind": "while", "name": "登记两次 4 °C 读数", "loopCount": 2 },
+          "children": [
+            {
+              "id": "enter-reading",
+              "type": "fill",
+              "source": "agent",
+              "locator": { "role": "spinbutton", "name": "冷藏温度（°C）", "textExact": true },
+              "params": { "value": "4" }
+            },
+            {
+              "id": "submit-reading",
+              "type": "click",
+              "source": "agent",
+              "locator": { "role": "button", "name": "登记冷藏温度", "textExact": true }
+            },
+            {
+              "id": "settle-after-reading",
+              "type": "wait",
+              "source": "agent",
+              "params": { "durationMs": 120 }
+            },
+            {
+              "id": "wait-for-latest-reading",
+              "type": "waitUntil",
+              "source": "agent",
+              "params": {
+                "timeoutMs": 3000,
+                "assertion": { "kind": "textContains", "locator": { "css": "#entries > li:last-child" }, "value": "已登记冷藏温度 4 °C" }
+              }
+            }
+          ]
+        },
+        {
+          "id": "existing-shift-needs-two-rows",
+          "type": "assert",
+          "source": "agent",
+          "expect": { "kind": "exists", "locator": { "xpath": "//ol[@id='entries' and count(*)=2 and count(li)=2]" } },
+          "meta": { "note": "已有记录时不再登记。班次条数与两笔不符，需值班员核对。" }
+        }
+      ]
+    },
+    {
+      "id": "both-rows-must-match-four",
+      "type": "assert",
+      "source": "agent",
+      "expect": {
+        "kind": "exists",
+        "locator": { "xpath": "//ol[@id='entries' and count(*)=2 and count(li[normalize-space(.)='已登记冷藏温度 4 °C'])=2]" }
+      },
+      "meta": { "note": "核对整份班次记录。应恰有两行，每行完整内容都是本次的 4 °C 登记结果。" }
+    },
+    {
+      "id": "first-reading-visible",
+      "type": "assert",
+      "source": "agent",
+      "expect": { "kind": "visible", "locator": { "css": "#entries > li:first-child" } },
+      "meta": { "note": "值班员能看到第一笔记录。" }
+    },
+    {
+      "id": "second-reading-visible",
+      "type": "assert",
+      "source": "agent",
+      "expect": { "kind": "visible", "locator": { "css": "#entries > li:nth-child(2)" } },
+      "meta": { "note": "值班员能看到第二笔记录。" }
+    }
+  ]
+}

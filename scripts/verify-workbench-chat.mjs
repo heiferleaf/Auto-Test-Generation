@@ -1,188 +1,169 @@
-// 网页级验收：Playwright 点 5173 的 [data-action]，对 9246 上的独立 VS Code 做真实输入。
-// 不把 adapter.click 当成「运行全部」成功。
-
+// ATG_CHAT_ALLOW_SEND=record-and-replay 明确授权在指定测试聊天中各发送一次录制和回放消息。
+// ATG_CHAT_SCENARIO 为 JSON；下列字段由验收者从专属测试工作台及受控窗口填写。
+import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
+import { WebSocket } from 'ws';
+import { tsImport } from 'tsx/esm/api';
 
-const UI = process.env.UI_URL ?? 'http://127.0.0.1:5173/?live=1&cdp=9246';
-const CDP = process.env.CDP_URL ?? 'http://127.0.0.1:9246';
+const { RpcClient } = await tsImport('../src/transport/rpc-client.ts', import.meta.url);
 
-function log(...a) { console.log(...a); }
-
-async function cfgSteps(wb) {
-  return wb.evaluate(() => {
-    const nodes = [...document.querySelectorAll('[data-cfg-node]')];
-    return nodes.map((n) => ({
-      id: n.getAttribute('data-cfg-node'),
-      text: (n.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 160),
-    }));
-  });
+function readScenario() {
+  assert.equal(process.env.ATG_CHAT_ALLOW_SEND, 'record-and-replay', '需要显式授权在受控聊天中录制和回放发送');
+  const spec = JSON.parse(process.env.ATG_CHAT_SCENARIO || '{}');
+  for (const key of ['uiUrl', 'cdpUrl', 'sessionId', 'targetId', 'scopeSelector', 'inputName', 'sendName', 'newChatName', 'transcriptSelector', 'userTextSelector']) {
+    assert.ok(typeof spec[key] === 'string' && spec[key].trim(), '缺少测试场景字段 ' + key);
+  }
+  for (const endpoint of [new URL(spec.uiUrl), new URL(spec.cdpUrl)]) {
+    assert.ok(endpoint.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(endpoint.hostname) && endpoint.port, '请指定带端口的本机测试实例');
+  }
+  spec.port = Number(new URL(spec.cdpUrl).port);
+  assert.equal(Number(new URL(spec.uiUrl).searchParams.get('cdp')), spec.port);
+  return spec;
 }
 
-async function countNihao(page) {
-  return page.evaluate(() => {
-    const items = [...document.querySelectorAll('[role="listitem"]')];
-    return items.filter((e) => ((e.getAttribute('aria-label') || e.textContent || '').trim().startsWith('你好'))).length;
-  });
+function checkSession(state, spec) {
+  assert.equal(state.sessionId, spec.sessionId);
+  assert.equal(state.connected, true);
+  assert.equal(state.connectedPort, spec.port);
+  assert.equal(state.mode, 'idle');
+  assert.deepEqual(state.targets.filter(t => t.type === 'page').map(t => t.id), [spec.targetId]);
 }
 
-async function clickNamed(page, pattern) {
-  const hit = await page.evaluate((pat) => {
-    const re = new RegExp(pat);
-    const els = [...document.querySelectorAll('a, button, [role="button"], [role="tab"]')];
-    for (const e of els) {
-      const name = (e.getAttribute('aria-label') || e.textContent || '').trim();
-      const r = e.getBoundingClientRect();
-      if (r.width < 8 || r.height < 8) continue;
-      if (re.test(name)) {
-        e.click();
-        return { name: name.slice(0, 60), x: r.left, y: r.top };
-      }
+async function uniqueVisible(locator, description) {
+  assert.equal(await locator.count(), 1, '必须唯一匹配 ' + description);
+  assert.ok(await locator.isVisible(), '控件不可见 ' + description);
+  return locator;
+}
+
+async function chatControls(page, spec) {
+  const scope = await uniqueVisible(page.locator(spec.scopeSelector), '授权聊天');
+  async function control(role, name) {
+    const query = { name, exact: true };
+    await uniqueVisible(page.getByRole(role, query), name);
+    return uniqueVisible(scope.getByRole(role, query), name);
+  }
+  const input = await control('textbox', spec.inputName);
+  const send = await control('button', spec.sendName);
+  const fresh = await control('button', spec.newChatName);
+  const transcript = await uniqueVisible(scope.locator(spec.transcriptSelector), '聊天记录');
+  assert.equal(await input.evaluate(node => (node.value ?? node.textContent ?? '').trim()), '', '测试输入框已有草稿');
+  return { input, send, fresh, messages: transcript.locator(spec.userTextSelector) };
+}
+
+async function expectMessages(messages, expected) {
+  const deadline = Date.now() + 10_000;
+  while (await messages.count() < expected.length && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  const texts = await messages.evaluateAll(nodes => nodes.map(node => node.textContent.trim()));
+  assert.deepEqual(texts, expected, '当前测试对话的用户消息次序与数量');
+}
+
+async function checkRecordedControl(page, control, locator, role, name) {
+  assert.ok(locator && Object.keys(locator).length, '录制步骤缺少定位对象');
+  const exact = !!locator.textExact;
+  const candidates = [];
+  if (locator.css) candidates.push(page.locator(locator.css));
+  if (locator.xpath) candidates.push(page.locator(locator.xpath.startsWith('xpath=') ? locator.xpath : 'xpath=' + locator.xpath));
+  if (locator.testId) candidates.push(page.getByTestId(locator.testId));
+  if (locator.role && !['generic', 'presentation', 'none'].includes(locator.role)) {
+    assert.equal(locator.role, role);
+    const label = role === 'button' ? locator.text || locator.name : locator.name;
+    candidates.push(page.getByRole(role, label ? { name: label, exact } : {}));
+  }
+  if (locator.name) candidates.push(page.getByLabel(locator.name, { exact }));
+  const text = locator.text || (role === 'button' ? locator.name : undefined);
+  if (text) candidates.push(page.getByText(text, { exact }));
+  const expected = await control.elementHandle();
+  let matched = false;
+  try {
+    for (const candidate of candidates) {
+      if (await candidate.count() === 0) continue;
+      await uniqueVisible(candidate, name);
+      matched = true;
+      assert.equal(await candidate.evaluate((node, authorized) => node === authorized, expected), true);
     }
-    return null;
-  }, pattern);
-  if (!hit) throw new Error('未找到控件: ' + pattern);
-  log('  click', hit.name);
-  await page.waitForTimeout(400);
-  return hit;
-}
-
-async function clickChatInput(page) {
-  const box = await page.evaluate(() => {
-    const nodes = [...document.querySelectorAll('[role="textbox"], textarea')];
-    const vis = nodes.map((e) => {
-      const r = e.getBoundingClientRect();
-      return {
-        tag: e.tagName,
-        role: e.getAttribute('role'),
-        name: (e.getAttribute('aria-label') || '').slice(0, 40),
-        x: r.left + r.width / 2,
-        y: r.top + r.height / 2,
-        w: r.width,
-        h: r.height,
-      };
-    }).filter((x) => x.w > 80 && x.h > 12 && x.x > 500);
-    vis.sort((a, b) => b.w - a.w);
-    return vis[0] || null;
-  });
-  if (!box) throw new Error('未找到聊天输入框');
-  log('  chat input', JSON.stringify(box));
-  await page.mouse.click(box.x, box.y);
-  await page.waitForTimeout(200);
+    assert.ok(matched, '录制定位没有命中授权控件 ' + name);
+  } finally { await expected.dispose(); }
 }
 
 async function main() {
-  const report = { stepsBefore: [], stepsAfter: [], runAll: 'unknown', nihaoAfter: 0, locators: [] };
-  const vs = await chromium.connectOverCDP(CDP);
-  const vpage = vs.contexts()[0]?.pages()[0];
-  if (!vpage) throw new Error('VS Code 无 page');
-  log('[0] VS Code title', await vpage.title());
+  const spec = readScenario();
+  const message = '你好 ' + randomUUID();
+  const endpoint = new URL('/kernel-ws', spec.uiUrl);
+  endpoint.protocol = 'ws:';
+  const rpc = new RpcClient(endpoint.href, { createSocket: url => new WebSocket(url) });
+  let targetBrowser, uiBrowser;
+  try {
+    const previous = await rpc.call('session.state');
+    checkSession(previous, spec);
+    assert.equal(previous.script?.steps.length ?? 0, 0, '测试工作台须使用空草稿');
+    targetBrowser = await chromium.connectOverCDP(spec.cdpUrl);
+    const pages = targetBrowser.contexts().flatMap(context => context.pages());
+    assert.equal(pages.length, 1);
+    const page = pages[0];
+    const session = await page.context().newCDPSession(page);
+    try { assert.equal((await session.send('Target.getTargetInfo')).targetInfo.targetId, spec.targetId); }
+    finally { await session.detach(); }
+    let controls = await chatControls(page, spec);
+    uiBrowser = await chromium.launch({ headless: true, channel: process.env.ATG_UI_BROWSER_CHANNEL || undefined });
+    const wb = await uiBrowser.newPage();
+    await wb.goto(spec.uiUrl, { waitUntil: 'domcontentloaded' });
+    await wb.getByText('已连接', { exact: true }).first().waitFor();
+    checkSession(await rpc.call('session.state'), spec);
+    assert.equal(await wb.locator('[data-cfg-node]').count(), 0);
+    await controls.fresh.click();
+    controls = await chatControls(page, spec);
+    await expectMessages(controls.messages, []);
+    await wb.locator('[data-action="toggle-record"]').click();
+    await wb.locator('[data-action="toggle-record"][data-recording="true"]').waitFor();
+    await controls.input.fill(message);
+    await controls.send.click();
+    await expectMessages(controls.messages, [message]);
+    await wb.locator('[data-action="toggle-record"]').click();
+    await wb.locator('[data-action="toggle-record"][data-recording="false"]').waitFor();
 
-  const uiBrowser = await chromium.launch({ headless: true });
-  const wb = await uiBrowser.newPage();
-  await wb.goto(UI, { waitUntil: 'domcontentloaded' });
-  await wb.waitForTimeout(1500);
-  const connected = await wb.getByText('已连接').first().isVisible().catch(() => false);
-  log('[1] workbench connected', connected);
-  if (!connected) {
-    const reconnect = wb.locator('[data-action="connect"], [data-action="reconnect"]');
-    if (await reconnect.count()) await reconnect.first().click();
-    await wb.waitForTimeout(2000);
-  }
+    const download = wb.waitForEvent('download');
+    await wb.locator('[data-action="export"]').click();
+    const { steps } = JSON.parse(readFileSync(await (await download).path(), 'utf8'));
+    assert.deepEqual(steps.map(step => step.type), ['fill', 'click']);
+    assert.ok(steps.every(step => step.target === spec.targetId));
+    assert.equal(steps[0].params?.value, message);
+    const ids = steps.map(step => step.id);
+    assert.ok(ids.every(id => typeof id === 'string' && id.length > 0));
+    assert.equal(new Set(ids).size, ids.length);
 
-  log('[2] 新建聊天（录制前清场）');
-  await clickNamed(vpage, '新建聊天').catch(() => clickNamed(vpage, '切换聊天'));
-  await vpage.waitForTimeout(800);
-
-  log('[3] 工作台开始录制');
-  await wb.locator('[data-action="toggle-record"]').click();
-  await wb.waitForTimeout(800);
-  const rec = await wb.locator('[data-recording="true"]').count();
-  log('  recording attr', rec);
-
-  log('[4] VS Code：点输入框、打 你好、点发送');
-  await clickChatInput(vpage);
-  await vpage.keyboard.type('你好', { delay: 40 });
-  await vpage.waitForTimeout(300);
-  await clickNamed(vpage, '^发送');
-  await vpage.waitForTimeout(1200);
-
-  log('[5] 工作台停止录制');
-  await wb.locator('[data-action="toggle-record"]').click();
-  await wb.waitForTimeout(1200);
-  report.stepsAfter = await cfgSteps(wb);
-  log('  CFG steps:');
-  for (const s of report.stepsAfter) log('   -', s.text);
-  const locDump = [];
-  for (const s of report.stepsAfter) {
-    await wb.locator(`[data-cfg-node="${s.id}"]`).click();
-    await wb.waitForTimeout(200);
-    const fields = await wb.evaluate(() => {
-      const out = {};
-      document.querySelectorAll('[data-edit-field]').forEach((el) => {
-        out[el.getAttribute('data-edit-field')] = el.value || el.textContent;
-      });
-      return out;
-    });
-    locDump.push({ id: s.id, text: s.text, fields });
-    log('   loc', s.id, JSON.stringify(fields));
-  }
-  report.locators = locDump;
-  const blob = report.stepsAfter.map((s) => s.text).join('\n');
-  const emptyFill = report.stepsAfter.filter((s) => /填充/.test(s.text) && /=\s*$/.test(s.text));
-  const pres = report.stepsAfter.filter((s) => /<presentation>/.test(s.text));
-  const cssDump = report.stepsAfter.filter((s) => /\.reveal|display:\s*none/.test(s.text));
-  const overlayName = /无法访问编辑器|屏幕阅读器|Shift\+Alt\+F1/.test(blob);
-  report.okRecord = emptyFill.length === 0 && pres.length === 0 && cssDump.length === 0 && !overlayName
-    && report.stepsAfter.some((s) => /你好/.test(s.text))
-    && report.stepsAfter.some((s) => /发送|button/.test(s.text));
-  log('  emptyFill', emptyFill.length, 'presentation', pres.length, 'cssDump', cssDump.length, 'overlayName', overlayName, 'okRecord', report.okRecord);
-
-  log('[6] 再建新聊天，使回放可观察');
-  await clickNamed(vpage, '新建聊天').catch(() => undefined);
-  await vpage.waitForTimeout(1500);
-  const beforeRun = await countNihao(vpage);
-  log('  nihao bubbles before run-all', beforeRun);
-
-  log('[7] 工作台点击 运行全部');
-  await wb.locator('[data-action="run-all"]').click();
-  const deadline = Date.now() + 45000;
-  let notice = '';
-  while (Date.now() < deadline) {
-    notice = (await wb.locator('[data-run-notice]').textContent().catch(() => '')) || '';
-    const fail = await wb.locator('[data-cfg-status="fail"]').count();
-    const running = await wb.locator('[data-cfg-status="running"]').count();
-    if (fail > 0 || /中断|失败/.test(notice)) {
-      report.runAll = 'fail';
-      break;
+    await controls.fresh.click();
+    controls = await chatControls(page, spec);
+    await expectMessages(controls.messages, []);
+    await checkRecordedControl(page, controls.input, steps[0].locator, 'textbox', spec.inputName);
+    await checkRecordedControl(page, controls.send, steps[1].locator, 'button', spec.sendName);
+    const beforeRun = await rpc.call('session.state');
+    checkSession(beforeRun, spec);
+    await wb.locator('[data-action="run-all"]').click();
+    const deadline = Date.now() + 45_000;
+    let run;
+    while (Date.now() < deadline) {
+      const snapshot = await rpc.call('session.state');
+      if (snapshot.run && snapshot.run.id !== beforeRun.run?.id && snapshot.run.status !== 'running') {
+        run = snapshot.run;
+        break;
+      }
+      await new Promise(resolve => setTimeout(resolve, 100));
     }
-    if (running === 0 && Date.now() > deadline - 40000) {
-      const any = await wb.locator('[data-cfg-status="pass"]').count();
-      if (any > 0) { report.runAll = 'pass'; break; }
-    }
-    await wb.waitForTimeout(500);
-  }
-  if (report.runAll === 'unknown') {
-    const fail = await wb.locator('[data-cfg-status="fail"]').count();
-    const pass = await wb.locator('[data-cfg-status="pass"]').count();
-    report.runAll = fail ? 'fail' : (pass ? 'pass' : 'timeout');
-  }
-  notice = (await wb.locator('[data-run-notice]').textContent().catch(() => '')) || notice;
-  log('  run-all', report.runAll, 'notice', notice.slice(0, 200));
-
-  await vpage.waitForTimeout(1500);
-  report.nihaoAfter = await countNihao(vpage);
-  log('  nihao bubbles after run-all', report.nihaoAfter, 'delta', report.nihaoAfter - beforeRun);
-
-  await uiBrowser.close();
-  // 不断开 VS Code，只松 Playwright 客户端
-  vs.close().catch(() => undefined);
-
-  const replayed = report.nihaoAfter > beforeRun;
-  log('\n=== REPORT ===');
-  log(JSON.stringify({ ...report, replayed }, null, 2));
-  if (!report.okRecord || report.runAll !== 'pass' || !replayed) {
-    process.exitCode = 1;
+    assert.ok(run, '未观察到本轮完成');
+    assert.equal(run.status, 'passed', run.error || '本轮回放未通过');
+    assert.equal(run.result?.ok, true);
+    assert.deepEqual(Object.keys(run.steps).sort(), [...ids].sort());
+    for (const id of ids) assert.equal(run.steps[id], 'pass', '缺少本轮完成证据 ' + id);
+    await expectMessages(controls.messages, [message]);
+    console.log(JSON.stringify({ runId: run.id, steps: ids, recorded: 1, replayed: 1 }));
+  } finally {
+    try { await uiBrowser?.close(); }
+    finally { rpc.close(); await targetBrowser?.close(); }
   }
 }
 
-main().catch((e) => { console.error(e); process.exit(1); });
+main().catch(error => { console.error(error); process.exitCode = 1; });

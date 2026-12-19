@@ -7,6 +7,7 @@ import { parseLoadScriptArg } from '../ui/bridge-server';
 
 export function httpToKernelWs(httpUrl: string): string {
   const u = new URL(httpUrl);
+  if (u.hostname === 'localhost') u.hostname = '127.0.0.1';
   const proto = u.protocol === 'https:' ? 'wss:' : 'ws:';
   return `${proto}//${u.host}/kernel-ws`;
 }

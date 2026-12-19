@@ -6,7 +6,7 @@
 // 设计依据：docs/design/design.md §8-5（失败路径输出明确错误）。
 
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { dirname, parse } from 'node:path';
 import { PlaywrightCdpAdapter, CdpError } from './cdp/adapter';
 import { runCli } from './cli';
 import { Recorder } from './recorder/recorder';
@@ -110,7 +110,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     const rec = new Recorder();
     events.forEach((e) => rec.record(e));
     const finalScript = rec.buildScript(
-      { name: 'CodeBuddy', version: 'recorded' },
+      { name: args.app ? parse(args.app).name : 'Unnamed' },
       args.auto ? 'auto-recorded' : 'manual-recorded',
     );
     const json = JSON.stringify(finalScript, null, 2);

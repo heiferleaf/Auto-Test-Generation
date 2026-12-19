@@ -1,0 +1,137 @@
+{
+  "schema": "electron-auto-test/step/v2",
+  "app": {
+    "name": "CodeBuddy CN",
+    "version": "4.12.4.43368774"
+  },
+  "steps": [
+    {
+      "id": "personalize-theme",
+      "control": {
+        "kind": "sequence",
+        "name": "在首次设置中切换到浅色外观"
+      },
+      "type": "wait",
+      "source": "agent",
+      "children": [
+        {
+          "id": "welcome-ready",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "role": "button",
+                "name": "开始使用"
+              }
+            },
+            "timeoutMs": 10000
+          }
+        },
+        {
+          "id": "open-personalization",
+          "type": "click",
+          "source": "agent",
+          "locator": {
+            "role": "button",
+            "name": "开始使用"
+          }
+        },
+        {
+          "id": "require-dark-onboarding",
+          "type": "assert",
+          "expect": {
+            "kind": "expr",
+            "value": "(() => {\n  const button = Array.from(document.querySelectorAll('button')).find(el => el.textContent.trim() === '继续' && el.getClientRects().length);\n  if (!button) return false;\n  let region = button.parentElement;\n  while (region && region !== document.body && !region.innerText.includes('选择您的风格')) {\n    region = region.parentElement;\n  }\n  if (!region || region === document.body) return false;\n  const label = Array.from(region.querySelectorAll('*')).find(el => el.childElementCount === 0 && el.textContent.trim() === '浅色');\n  if (!label || !label.getClientRects().length) return false;\n  const rgb = getComputedStyle(label).color.match(/[\\d.]+/g).map(Number);\n  return rgb.slice(0,3).every(value => value > 135);\n})()"
+          },
+          "source": "agent"
+        },
+        {
+          "id": "choose-light",
+          "type": "click",
+          "locator": {
+            "text": "浅色",
+            "textExact": true
+          },
+          "source": "agent"
+        },
+        {
+          "id": "observe-light",
+          "type": "waitUntil",
+          "params": {
+            "timeoutMs": 3000,
+            "assertion": {
+              "kind": "expr",
+              "value": "(() => {\n  const button = Array.from(document.querySelectorAll('button')).find(el => el.textContent.trim() === '继续' && el.getClientRects().length);\n  if (!button) return false;\n  let region = button.parentElement;\n  while (region && region !== document.body && !region.innerText.includes('选择您的风格')) {\n    region = region.parentElement;\n  }\n  if (!region || region === document.body) return false;\n  const label = Array.from(region.querySelectorAll('*')).find(el => el.childElementCount === 0 && el.textContent.trim() === '浅色');\n  if (!label || !label.getClientRects().length) return false;\n  const rgb = getComputedStyle(label).color.match(/[\\d.]+/g).map(Number);\n  return rgb.slice(0,3).every(value => value < 135);\n})()"
+            }
+          },
+          "source": "agent"
+        },
+        {
+          "id": "continue-to-import",
+          "type": "click",
+          "source": "agent",
+          "locator": {
+            "role": "button",
+            "name": "继续"
+          }
+        },
+        {
+          "id": "can-skip-import",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "role": "button",
+                "name": "跳过"
+              }
+            },
+            "timeoutMs": 10000
+          }
+        },
+        {
+          "id": "skip-import",
+          "type": "click",
+          "source": "agent",
+          "locator": {
+            "role": "button",
+            "name": "跳过"
+          }
+        },
+        {
+          "id": "require-sign-in",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "role": "button",
+                "name": "登录"
+              }
+            },
+            "timeoutMs": 10000
+          }
+        },
+        {
+          "id": "verify-onboarding-summary",
+          "type": "assert",
+          "source": "agent",
+          "expect": {
+            "kind": "visible",
+            "locator": {
+              "text": "一切准备就绪",
+              "textExact": true
+            }
+          }
+        }
+      ],
+      "meta": {
+        "note": "从首次使用欢迎页开始。选择浅色，核对前景色随主题切换，再跳过导入，停在登录入口。"
+      }
+    }
+  ]
+}

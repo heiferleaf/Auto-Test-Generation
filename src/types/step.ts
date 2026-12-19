@@ -14,6 +14,9 @@ export type StepType = typeof STEP_TYPES[number];
 export const CONTROL_KINDS = ['sequence', 'if', 'while'] as const;
 export type ControlKind = typeof CONTROL_KINDS[number];
 
+/** The time budget for a condition wait when a script omits its explicit timeout. */
+export const DEFAULT_WAIT_UNTIL_TIMEOUT_MS = 10_000;
+
 /**
  * 步骤运行态（M3-R3）：**瞬时 UI 状态，刻意不作为 `Step` 的字段**。
  * 理由（SRP）：`Step` 是持久化数据（导出写盘、进 R5 版本层 diff），
@@ -61,7 +64,7 @@ export type AssertionKind = typeof ASSERTION_KINDS[number];
 
 export type Assertion = {
   kind: AssertionKind;
-  // exists/visible 必填；textContains 可选（缺省=整页文本；先搜快照控件，未命中回落到整页）
+  // exists/visible 必填；textContains 可选（缺省读取整页呈现的文本，指定定位时仅搜索该元素）
   locator?: Locator;
   /** textContains/titleIs/urlMatches/expr 用；visionPrompt 用它承载提示词。 */
   value?: string;
@@ -69,12 +72,13 @@ export type Assertion = {
   waitMs?: number;
 };
 
-export type StepSource = 'manual' | 'agent' | 'repaired' | 'recorded';
+export const STEP_SOURCES = ['manual', 'agent', 'repaired', 'recorded'] as const;
+export type StepSource = typeof STEP_SOURCES[number];
 
 export type Step = {
   id: string;
   type: StepType;
-  target?: string;     // window/webview 标识；缺省=主目标
+  target?: string;     // 工具识别的实际上下文标识；省略时的自动绑定仍在整改，不保证跨步切回主界面。
   locator?: Locator;
   params?: {
     value?: string;            // fill 文本 / select option
@@ -106,6 +110,30 @@ export type Step = {
     note?: string;
   };
 };
+
+/** Omitted children marks an atomic action; an explicit array is a container, even when empty. */
+export function isLeafStep(step: Step): boolean {
+  return !step.control || (step.control.kind === 'sequence' && step.children === undefined);
+}
+
+/** A fixed delay has no renderer condition; an explicit target can still be validated at its start. */
+export function isPureTimer(step: Step): boolean {
+  return step.type === 'wait' && step.params?.key === undefined && step.expect === undefined;
+}
+
+/** 和执行器一致的条件入口；assert.expect 优先，waitUntil 用 params.assertion。 */
+export function stepAssertion(step: Step): Assertion | undefined {
+  if (step.type === 'assert') return step.expect ?? step.params?.assertion;
+  if (step.type === 'waitUntil') return step.params?.assertion;
+  return step.expect;
+}
+
+/** 视觉证据应指向真正执行/判断的对象，不能被断言步上的冗余 action locator 覆盖。 */
+export function stepLocator(step: Step): Locator | undefined {
+  if (step.control?.kind === 'if') return step.control.condition?.locator;
+  if (step.type === 'assert' || step.type === 'waitUntil') return stepAssertion(step)?.locator;
+  return step.locator;
+}
 
 export type Script = {
   schema: 'electron-auto-test/step/v1' | 'electron-auto-test/step/v2';

@@ -1,19 +1,14 @@
 // @vitest-environment jsdom
-// B5 ?? DOM ?? + ???????spec �2.2.1 / ????????
-// ??? jsdom ????????????????????
-//   - ???? span/i ? ???????? + ? css ???
-//   - ??? input ????? fill
-//   - ???????????
-//   - ????? PICK_INJECT ????
+// 通过 jsdom 的 DOM 事件验证动作目标、合并输入和条件点选。
 
 import { describe, it, expect, beforeEach } from 'vitest';
 import { RECORD_INJECT, RECORD_DRAIN, PICK_INJECT, PICK_DRAIN, PICK_STOP, REC_BUF, PICK_RESULT } from '../src/recorder/inject';
 
 function setupNestedButton() {
-  // ?????button > span.icon > i??? i ???? button?
+  // 点击图标时，动作录制归属外层按钮。
   const btn = document.createElement('button');
   btn.id = 'submit-btn';
-  btn.setAttribute('aria-label', '??');
+  btn.setAttribute('aria-label', '提交');
   const span = document.createElement('span');
   span.className = 'icon';
   const i = document.createElement('i');
@@ -24,14 +19,13 @@ function setupNestedButton() {
   return { btn, span, i };
 }
 
-// ? new Function ?????????????jsdom ? window.eval ????
-// ????? IIFE ???????????helpers ? recorder ?????????
+// 在 window 环境中执行录制注入脚本。
 function runInWindow(code: string): void {
   // eslint-disable-next-line no-new-func
   new Function(code)();
 }
 
-// ????????? DRAIN ??????? IIFE??
+// DRAIN 返回本轮录制结果。
 function evalInWindow(code: string): unknown {
   // eslint-disable-next-line no-new-func
   return new Function('return ' + code)();
@@ -46,47 +40,43 @@ function fireInput(el: HTMLInputElement, value: string) {
   el.dispatchEvent(new InputEvent('input', { bubbles: true }));
 }
 
-describe('B5 ??????????�2.2.1?', () => {
+describe('B5 DOM 录制与条件点选', () => {
   beforeEach(() => {
     document.body.innerHTML = '';
-    // ????????? __recInstalled / __atgLocatorHelpers ??
-    // ????????????? return???????? RECORD_INJECT ????????
-    // ???????????????????????? guard ???????
+    // 同一个 document 复用监听器，每次单独清空缓冲。
     (window as any)[REC_BUF] = [];
   });
 
-  it('?? DOM ?????? <i> ? locator ??? button ?? + ? css', () => {
+  it('点击嵌套图标时记录按钮的名称和 ID 定位', () => {
     const { i } = setupNestedButton();
     runInWindow(RECORD_INJECT);
     fireClick(i);
     const events = evalInWindow(RECORD_DRAIN) as any[];
     expect(events).toHaveLength(1);
     const loc = events[0].locator;
-    // name ?? button ? aria-label
-    expect(loc.name).toBe('??');
-    // button ? id?css ?????? #id???????
+    expect(loc.name).toBe('提交');
     expect(loc.css).toBe('#submit-btn');
   });
 
-  it('???????? input?n?ni?ni ????????? fill?value=??', () => {
+  it('连续输入拼音和中文终值，保留一个 fill 及正确输入框', () => {
     const inp = document.createElement('input');
     inp.id = 'msg';
-    inp.setAttribute('aria-label', '??');
+    inp.setAttribute('aria-label', '消息正文');
     document.body.appendChild(inp);
     runInWindow(RECORD_INJECT);
     fireInput(inp, 'n');
     fireInput(inp, 'ni');
     fireInput(inp, 'ni ');
-    fireInput(inp, '??');
+    fireInput(inp, '你好');
     const events = evalInWindow(RECORD_DRAIN) as any[];
     expect(events).toHaveLength(1);
     expect(events[0].type).toBe('fill');
-    expect(events[0].params.value).toBe('??');
-    expect(events[0].locator.name).toBe('??');
-    expect(events[0].locator.css).toBeTruthy();
+    expect(events[0].params.value).toBe('你好');
+    expect(events[0].locator.name).toBe('消息正文');
+    expect(events[0].locator.css).toBe('#msg');
   });
 
-  it('??????????? A ?? B ? ?? fill?css ???', () => {
+  it('切换输入框时分别记录两个 fill', () => {
     const a = document.createElement('input');
     a.id = 'a'; a.setAttribute('aria-label', 'A');
     const b = document.createElement('input');
@@ -102,9 +92,9 @@ describe('B5 ??????????�2.2.1?', () => {
     expect(events[1].locator.name).toBe('B');
   });
 
-  it('????????click ? fill ?? click ??', () => {
+  it('先点击再填值，事件保持原有顺序', () => {
     const btn = document.createElement('button');
-    btn.setAttribute('aria-label', '??');
+    btn.setAttribute('aria-label', '提交');
     const inp = document.createElement('input');
     inp.id = 'x'; inp.setAttribute('aria-label', 'X');
     document.body.appendChild(btn);
@@ -116,21 +106,30 @@ describe('B5 ??????????�2.2.1?', () => {
     expect(events.map((e) => e.type)).toEqual(['click', 'fill']);
   });
 
-  it('PICK_INJECT ???????? <i> ? ?? button?locator ? css ? name', () => {
+  it('PICK_INJECT keeps the exact icon selected as a condition, while action recording retains its button ancestor', () => {
     const { i } = setupNestedButton();
+    i.setAttribute('aria-label', 'Picked condition icon');
+    i.setAttribute('data-testid', 'picked-condition-icon');
+    // jsdom has no layout; this fixture represents a visible icon, not a zero-size surface.
+    Object.defineProperty(i, 'getBoundingClientRect', { configurable: true, value: () => new DOMRect(36, 20, 18, 18) });
     runInWindow(PICK_INJECT);
     fireClick(i);
     const res = evalInWindow(PICK_DRAIN) as any;
     expect(res).toBeTruthy();
-    expect(res.name).toBe('??');
-    expect(res.css).toBe('#submit-btn');
-    // ????????????
+    expect(res.name).toBe('Picked condition icon');
+    expect(res.testId).toBe('picked-condition-icon');
+    expect(document.querySelector(res.css)).toBe(i);
     expect((window as any)[PICK_RESULT]).toBeNull();
   });
 
-  it('PICK_STOP ?????', () => {
+  it('取消点选后，点击正常触发业务且不生成点选结果', () => {
     runInWindow(PICK_INJECT);
+    const { btn } = setupNestedButton();
+    let submitted = 0;
+    btn.addEventListener('click', () => { submitted++; });
     runInWindow(PICK_STOP);
+    fireClick(btn);
+    expect(submitted).toBe(1);
     expect((window as any)[PICK_RESULT]).toBeNull();
   });
 });

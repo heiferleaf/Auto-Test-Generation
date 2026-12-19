@@ -6,11 +6,28 @@
 // 设计：Adapter（原生 CDP → 统一 CdpTarget 接口）+ 内部 context 策略选择。
 // 依据：docs/design/m2-webview-cdp.md §3。
 
+import { randomUUID } from 'node:crypto';
 import WebSocket from 'ws';
 import type { TargetType } from './targets';
 import type { SerializedNode } from './adapter';
 import type { Page, Frame } from 'playwright';
 import { asPlaywrightExpression } from '../recorder/inject';
+import { RENDERED_TEXT_SOURCE } from './rendered-text';
+import { elementOperationSource, READ_PAGE_TEXT_SOURCE, SNAPSHOT_COLLECT } from './dom-query';
+import { cropViewport, type CssBox } from './viewport-image';
+import { nativeFillSource } from './native-fill';
+import type { Locator } from '../types/step';
+import { acquireClickSubject, hoverOwnedPoint, type ClickPoint } from './click-handler';
+
+export { SNAPSHOT_COLLECT };
+
+function rendererResult(reply: {
+  result: { value?: unknown; objectId?: string };
+  exceptionDetails?: { text: string; exception?: { description?: string } };
+}) {
+  if (reply.exceptionDetails) throw new Error('WEBVIEW_EVAL: ' + (reply.exceptionDetails.exception?.description ?? reply.exceptionDetails.text));
+  return reply.result;
+}
 
 /** 一个执行上下文（含 webview host 默认 context 与内层 iframe context）。 */
 export type ExecContext = {
@@ -30,71 +47,13 @@ function isConstructor(fn: unknown): boolean {
   }
 }
 
-/**
- * 可交互节点切片（主 page / webview / frame 共用）。
- * rect 来自 getBoundingClientRect，便宜；没有完整视觉框时仍给 x/y/width/height。
- */
-export const SNAPSHOT_COLLECT = `(() => {
-  const SELECTOR = 'a,button,input,select,textarea,[role],[data-testid],[contenteditable="true"],[contenteditable=""],textarea';
-  const out = [];
-  for (const el of Array.from(document.querySelectorAll(SELECTOR))) {
-    const he = el;
-    const r = he.getBoundingClientRect();
-    out.push({
-      role: he.getAttribute('role') || undefined,
-      name: he.getAttribute('aria-label') || he.getAttribute('name') || undefined,
-      text: (he.innerText || he.textContent || '').trim().slice(0, 200),
-      tag: he.tagName.toLowerCase(),
-      testId: he.getAttribute('data-testid') || undefined,
-      enabled: !he.disabled,
-      visible: (() => {
-        if (r.width <= 0 || r.height <= 0) return false;
-        if (he.getAttribute('aria-hidden') === 'true' || he.hasAttribute('inert')) return false;
-        if (typeof he.checkVisibility === 'function') {
-          try { return he.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }); }
-          catch (_) { return true; }
-        }
-        const st = getComputedStyle(he);
-        return st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
-      })(),
-      rect: { x: r.left, y: r.top, width: r.width, height: r.height },
-    });
-  }
-  return out;
-})()`;
-
-/**
- * 取"用户实际看得见"的文本，优先 innerText、回落 textContent。
- *
- * 为什么优先 innerText：它反映渲染后的排版文本，天然略过 display:none 的内容，
- * 更贴近"页面上出现了某段字"的语义。
- * 为什么还要 textContent 兜底：innerText 依赖布局，在尚未完成布局的文档（如刚创建的
- * document、display:contents 容器）上会返回空或抛错；且 root 为 null 时访问会抛，
- * 会让整条断言链崩掉而不是安静地取不到。取不到就返回空串，由上层按"未命中"处理。
- */
-const READABLE_TEXT_BODY = `
-    let out = '';
-    try { out = (root.innerText || '').trim(); } catch (_) { out = ''; }
-    if (!out) { try { out = (root.textContent || '').trim(); } catch (_) { out = ''; } }
-    return out;`;
-
-/**
- * 整页可读文本：含所有文本节点，不只是 SNAPSHOT_COLLECT 收的交互元素。
- *
- * 为什么需要：snapshot 的 SELECTOR 只挑 a/button/input/[role]... 这类"可操作"元素，
- * 而界面上的状态提示（"保存成功"、"共 3 条"）多半躺在无 role 的 div/p/span 里。
- * 断言"操作后出现了某段文字"若只搜 snapshot，就永远看不见那段字。
- */
-export const PAGE_TEXT_COLLECT = `(() => {
-  const root = document.body;
-  if (!root) return '';${READABLE_TEXT_BODY}
-})()`;
-
-/** 按 CSS 选择器取子树可读文本（locator 限定时用，语义同 PAGE_TEXT_COLLECT）。 */
+/** 断言与等待复用同一可见文本规则，包括开放 ShadowRoot 和隐藏节点过滤。 */
+export const PAGE_TEXT_COLLECT = READ_PAGE_TEXT_SOURCE;
 export const subtreeTextExpr = (selector: string): string =>
   `(() => {
+    ${RENDERED_TEXT_SOURCE}
     const root = document.querySelector(${JSON.stringify(selector)});
-    if (!root) return '';${READABLE_TEXT_BODY}
+    return root ? renderedTextOf(root) : '';
   })()`;
 
 /**
@@ -138,13 +97,35 @@ export interface CdpTarget {
 class CdpSession {
   private ws: WebSocket;
   private msgId = 0;
-  private pending = new Map<number, { resolve: (v: any) => void; reject: (e: any) => void }>();
+  private pending = new Map<number, {
+    resolve: (v: any) => void;
+    reject: (e: Error) => void;
+    method: string;
+    timer: ReturnType<typeof setTimeout>;
+  }>();
   private eventListeners: Array<(m: any) => void> = [];
+  private closeListeners: Array<(error: Error) => void> = [];
+  private opened = false;
+  private terminal?: { code: string; detail?: string };
+  private ready: Promise<void>;
+  private resolveReady!: () => void;
+  private rejectReady!: (error: Error) => void;
+  private connectTimer?: ReturnType<typeof setTimeout>;
+
+  // 期限只约束客户端观察，不取消服务端执行，也不触发输入重发。
+  private static readonly CONNECT_TIMEOUT_MS = 5_000;
+  private static readonly REQUEST_TIMEOUT_MS = 10_000;
 
   constructor(
     wsUrl: string,
     wsOrCtor?: WebSocket | (new (url: string, opts?: any) => WebSocket),
   ) {
+    this.ready = new Promise<void>((resolve, reject) => {
+      this.resolveReady = resolve;
+      this.rejectReady = reject;
+    });
+    // 连接可能在首次调用之前失败，保留失败给调用者但不产生未处理拒绝。
+    void this.ready.catch(() => undefined);
     // 允许测试直接注入现成 ws 实例（mock）；生产走真实 ws 构造器。
     if (wsOrCtor && typeof (wsOrCtor as WebSocket).on === 'function' && !isConstructor(wsOrCtor)) {
       this.ws = wsOrCtor as WebSocket;
@@ -156,45 +137,158 @@ class CdpSession {
         : (Ctor as any)(wsUrl, [], { perMessageDeflate: false });
       this.ws = constructed as WebSocket;
     }
-    this.ws.on('message', (data: WebSocket.RawData) => {
-      const m = JSON.parse(data.toString());
-      if (m.id !== undefined && this.pending.has(m.id)) {
-        const { resolve, reject } = this.pending.get(m.id)!;
-        this.pending.delete(m.id);
-        if (m.error) reject(new Error(`${m.error.message} (${m.error.data ?? ''})`));
-        else resolve(m.result);
-        return;
+    this.ws.on('message', this.handleMessage);
+    this.ws.on('open', this.handleOpen);
+    this.ws.on('error', this.handleError);
+    this.ws.on('close', this.handleClose);
+    if (this.ws.readyState === WebSocket.OPEN) {
+      // 已打开的注入连接也须在目标订阅 context 事件之后启用 Runtime。
+      queueMicrotask(this.handleOpen);
+    } else if (this.ws.readyState === WebSocket.CONNECTING) {
+      this.connectTimer = setTimeout(() => this.end('CONNECT_TIMEOUT'), CdpSession.CONNECT_TIMEOUT_MS);
+    } else {
+      this.end('CLOSED');
+    }
+  }
+
+  private failure(code: string, method?: string, sent = false, detail?: string): Error {
+    const delivery = sent
+      ? '执行结果未确认，请勿自动重试；观察结束未自动取消请求'
+      : '请求未发出，连接不可用';
+    return new Error(`WEBVIEW_CDP_${code}${method ? ` (${method})` : ''}: ${delivery}${detail ? `; ${detail}` : ''}`);
+  }
+
+  private handleOpen = () => {
+    if (this.terminal || this.opened || this.ws.readyState !== WebSocket.OPEN) return;
+    this.opened = true;
+    clearTimeout(this.connectTimer);
+    this.connectTimer = undefined;
+    this.ws.off('open', this.handleOpen);
+    this.resolveReady();
+    // Runtime.enable 只在真实 OPEN 后发出，避免丢失 contextCreated。
+    void this.send('Runtime.enable').catch(() => undefined);
+    void this.send('Runtime.runIfWaitingForDebugger').catch(() => undefined);
+  };
+
+  private handleMessage = (data: WebSocket.RawData) => {
+    if (this.terminal) return;
+    let m: any;
+    try { m = JSON.parse(data.toString()); } catch { return; }
+    if (!m || typeof m !== 'object') return;
+    if (typeof m.id === 'number') {
+      const error = m.error ? new Error(`${m.error.message} (${m.error.data ?? ''})`) : undefined;
+      this.settle(m.id, error, m.result);
+      return;
+    }
+    if (typeof m.method === 'string') {
+      for (const listener of this.eventListeners) {
+        try { listener(m); } catch { /* 一个订阅者不能阻断其他事件或请求结算。 */ }
       }
-      if (m.method) for (const l of this.eventListeners) l(m);
-    });
-    // 必须在 ws 'open' 之后才能发送 Runtime.enable，否则服务端丢弃，
-    // 导致 executionContextCreated 永远不来（真机 WEBVIEW_NO_CONTEXT 根因）。
-    if (typeof (this.ws as WebSocket).on === 'function') {
-      (this.ws as WebSocket).once('open', () => {
-        this.send('Runtime.enable').catch(() => undefined);
-        this.send('Runtime.runIfWaitingForDebugger').catch(() => undefined);
-      });
+    }
+  };
+
+  private handleError = (error: Error) => this.end('ERROR', error.message);
+  private handleClose = () => {
+    this.end('CLOSED', undefined, false);
+    this.removeSocketListeners();
+  };
+
+  private removeSocketListeners() {
+    this.ws.off('open', this.handleOpen);
+    this.ws.off('message', this.handleMessage);
+    this.ws.off('error', this.handleError);
+    this.ws.off('close', this.handleClose);
+  }
+
+  private settle(id: number, error?: Error, result?: unknown) {
+    const entry = this.pending.get(id);
+    if (!entry) return;
+    this.pending.delete(id);
+    clearTimeout(entry.timer);
+    if (error) entry.reject(error);
+    else entry.resolve(result);
+  }
+
+  private end(code: string, detail?: string, stopSocket = true) {
+    if (this.terminal) return;
+    this.terminal = { code, detail };
+    clearTimeout(this.connectTimer);
+    this.connectTimer = undefined;
+    const error = this.failure(code, undefined, false, detail);
+    this.rejectReady(error);
+    for (const [id, entry] of this.pending) {
+      this.settle(id, this.failure(code, entry.method, true, detail));
+    }
+    for (const listener of this.closeListeners) {
+      try { listener(error); } catch { /* 清理一个目标失败不能留下其他等待者。 */ }
+    }
+    this.closeListeners = [];
+    this.eventListeners = [];
+    this.ws.off('open', this.handleOpen);
+    this.ws.off('message', this.handleMessage);
+    if (!stopSocket || this.ws.readyState === WebSocket.CLOSED) {
+      this.removeSocketListeners();
+      return;
+    }
+    try {
+      // CONNECTING 下 terminate 会异步发 error 再 close；保留这两个监听到 close，
+      // 既接住 Node 的 error 事件，又不等待 ws.close 的关闭握手计时器。
+      this.ws.terminate();
+    } catch {
+      this.removeSocketListeners();
     }
   }
 
   on(fn: (m: any) => void) {
-    this.eventListeners.push(fn);
+    if (!this.terminal) this.eventListeners.push(fn);
   }
 
-  send(method: string, params: Record<string, unknown> = {}): Promise<any> {
+  onClose(fn: (error: Error) => void) {
+    if (this.terminal) fn(this.failure(this.terminal.code, undefined, false, this.terminal.detail));
+    else this.closeListeners.push(fn);
+  }
+
+  assertActive() {
+    if (this.terminal) throw this.failure(this.terminal.code, undefined, false, this.terminal.detail);
+  }
+
+  canReuse(): boolean {
+    return !this.terminal && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING);
+  }
+
+  async waitUntilReady(): Promise<void> {
+    this.assertActive();
+    await this.ready;
+    this.assertActive();
+  }
+
+  async send(method: string, params: Record<string, unknown> = {}): Promise<any> {
+    if (!this.opened) await this.waitUntilReady();
+    this.assertActive();
+    if (this.ws.readyState !== WebSocket.OPEN) {
+      this.end('CLOSED');
+      this.assertActive();
+    }
     const id = ++this.msgId;
+    const payload = JSON.stringify({ id, method, params: params ?? {} });
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
-      this.ws.send(JSON.stringify({ id, method, params }));
+      const timer = setTimeout(() => {
+        this.settle(id, this.failure('REQUEST_TIMEOUT', method, true));
+      }, CdpSession.REQUEST_TIMEOUT_MS);
+      this.pending.set(id, { resolve, reject, method, timer });
+      try {
+        this.ws.send(payload, (error?: Error) => {
+          if (error) this.settle(id, this.failure('SEND_FAILED', method, true, error.message));
+        });
+      } catch (error) {
+        // 已调用 send 的失败不能证明对端没有执行，禁止自动再发。
+        this.settle(id, this.failure('SEND_FAILED', method, true, error instanceof Error ? error.message : String(error)));
+      }
     });
   }
 
   close() {
-    try {
-      this.ws.close();
-    } catch {
-      /* 已关闭 */
-    }
+    this.end('CLOSED');
   }
 }
 
@@ -202,48 +296,90 @@ export class WebviewCdpTarget implements CdpTarget {
   readonly id: string;
   readonly type: TargetType = 'webview';
   private session: CdpSession;
-  private contexts: ExecContext[] = [];
+  private contexts = new Map<number, ExecContext>();
   private uiContextId?: number;
+  private contextWait?: {
+    promise: Promise<void>;
+    resolve: () => void;
+    reject: (error: Error) => void;
+    timer: ReturnType<typeof setTimeout>;
+  };
 
   constructor(
     id: string,
-    wsUrl: string,
+    private readonly wsUrl: string,
     wsCtor?: new (url: string, opts?: any) => WebSocket,
   ) {
     this.id = id;
     this.session = new CdpSession(wsUrl, wsCtor);
     this.session.on((m) => {
       if (m.method === 'Runtime.executionContextCreated') {
-        this.contexts.push(m.params.context as ExecContext);
+        const context = m.params?.context as ExecContext | undefined;
+        if (typeof context?.id !== 'number') return;
+        this.contexts.set(context.id, context);
+        this.settleContextWait();
       } else if (m.method === 'Runtime.executionContextDestroyed') {
-        const id = m.params.context?.id;
-        this.contexts = this.contexts.filter((c) => c.id !== id);
+        const id = m.params?.executionContextId;
+        this.contexts.delete(id);
         if (this.uiContextId === id) this.uiContextId = undefined;
+      } else if (m.method === 'Runtime.executionContextsCleared') {
+        this.contexts.clear();
+        this.uiContextId = undefined;
       }
+    });
+    this.session.onClose((error) => {
+      this.contexts.clear();
+      this.uiContextId = undefined;
+      this.settleContextWait(error);
     });
     // 注意：Runtime.enable 改由 CdpSession 在 ws 'open' 后发送，
     // 避免真机下"未 open 就发指令被丢弃"导致内层 context 永不抵达。
   }
 
   listContexts(): ExecContext[] {
-    return [...this.contexts];
+    return [...this.contexts.values()];
+  }
+
+  canReuse(wsUrl: string): boolean {
+    return wsUrl === this.wsUrl && this.session.canReuse();
+  }
+
+  private settleContextWait(error?: Error) {
+    const wait = this.contextWait;
+    if (!wait) return;
+    this.contextWait = undefined;
+    clearTimeout(wait.timer);
+    if (error) wait.reject(error);
+    else wait.resolve();
+  }
+
+  private waitForContext(): Promise<void> {
+    if (this.contexts.size > 0) return Promise.resolve();
+    if (!this.contextWait) {
+      let resolve!: () => void, reject!: (error: Error) => void;
+      const promise = new Promise<void>((yes, no) => { resolve = yes; reject = no; });
+      const timer = setTimeout(() => {
+        this.settleContextWait(new Error('WEBVIEW_NO_CONTEXT: 该 webview 暂无可用执行上下文'));
+      }, 2_000);
+      // 并发读取共享一次有界观察，context 到达或连接关闭时一并释放。
+      this.contextWait = { promise, resolve, reject, timer };
+    }
+    return this.contextWait.promise;
   }
 
   /** 选一个"承载 UI"的 context：默认优先内层（非 isDefault），否则首个非空 context。 */
   private async resolveContext(hint?: number): Promise<number> {
+    await this.session.waitUntilReady();
     if (hint !== undefined) return hint;
     if (this.uiContextId !== undefined) return this.uiContextId;
 
-    // 没有 context 信息：轮询稍候（webview 内层可能延迟创建）。
-    if (this.contexts.length === 0) {
-      for (let i = 0; i < 20; i++) {
-        await new Promise((r) => setTimeout(r, 100));
-        if (this.contexts.length > 0) break;
-      }
-    }
+    // 内层 UI 可能延迟创建；事件唤醒避免轮询，并允许关闭立即打断等待。
+    await this.waitForContext();
+    this.session.assertActive();
     // 优先非默认 context（内层 UI 通常不在 host 默认 context）。
-    const inner = this.contexts.find((c) => !c.auxData?.isDefault);
-    const chosen = inner ?? this.contexts[0];
+    const contexts = this.listContexts();
+    const inner = contexts.find((c) => !c.auxData?.isDefault);
+    const chosen = inner ?? contexts[0];
     if (!chosen) throw new Error('WEBVIEW_NO_CONTEXT: 该 webview 暂无可用执行上下文');
     this.uiContextId = chosen.id;
     return chosen.id;
@@ -262,54 +398,155 @@ export class WebviewCdpTarget implements CdpTarget {
       awaitPromise: true,
       contextId: ctx,
     });
-    if (r.exceptionDetails) {
-      const desc = r.exceptionDetails.exception?.description ?? r.exceptionDetails.text;
-      throw new Error(`WEBVIEW_EVAL: ${desc}`);
+    return rendererResult(r).value as T;
+  }
+
+  /** A single read suffices for ordinary targets. A renderer closure retains the original subject across hover reordering. */
+  async clickWithPointReader(source: string, waitForAppearance = false): Promise<void> {
+    const ctx = await this.resolveContext();
+    const objectGroup = 'atg-click-' + randomUUID();
+    let releaseGroup = true;
+    try {
+      const result = await acquireClickSubject(async () => {
+        const value = rendererResult(await this.session.send('Runtime.evaluate', {
+          expression: source, contextId: ctx, objectGroup, returnByValue: false,
+        }));
+        return value.value === null ? null : value;
+      }, waitForAppearance);
+      // A primitive crosses CDP by value even with returnByValue:false, without allocating a handle.
+      if (typeof result.value === 'string') {
+        releaseGroup = false;
+        const point = JSON.parse(result.value) as Pick<ClickPoint, 'x' | 'y'>;
+        await this.mouseClick(point.x, point.y);
+        return;
+      }
+      const objectId = result.objectId;
+      if (!objectId) throw new Error('WEBVIEW_CLICK: 无法保留点击对象');
+      const readPoint = async () => {
+        const reply = await this.session.send('Runtime.callFunctionOn', {
+          objectId, objectGroup, functionDeclaration: 'function () { return this(); }', returnByValue: true,
+        });
+        return rendererResult(reply).value as ClickPoint;
+      };
+      const point = await hoverOwnedPoint(readPoint, p => this.mouseMove(p.x, p.y));
+      await this.mouseClick(point.x, point.y);
+    } finally {
+      // CDP also creates handles for thrown renderer exceptions, including failed initial lookups.
+      if (releaseGroup) await this.session.send('Runtime.releaseObjectGroup', { objectGroup }).catch(() => undefined);
     }
-    return r.result.value as T;
   }
 
   async snapshot(): Promise<SerializedNode[]> {
-    return this.evaluate<SerializedNode[]>(SNAPSHOT_COLLECT).catch(() => []);
+    return this.evaluate<SerializedNode[]>(SNAPSHOT_COLLECT);
   }
 
   async pageText(selector?: string): Promise<string | null> {
     return readPageText(this, selector);
   }
 
-  async fill(locatorExpr: string, value: string): Promise<void> {
-    // 先定位元素类型：input/textarea 用设值+事件；contenteditable 用 Input.insertText。
-    const tag = await this.evaluate<string>(
-      `(() => { const e = document.querySelector(${JSON.stringify(locatorExpr)}); return e ? (e.tagName.toLowerCase()) : 'none'; })()`,
-    );
-    if (tag === 'none') throw new Error(`WEBVIEW_FILL: 未找到元素 ${locatorExpr}`);
-
-    if (tag === 'input' || tag === 'textarea') {
-      await this.evaluate(
-        `(() => {
-          const e = document.querySelector(${JSON.stringify(locatorExpr)});
-          const setter = Object.getOwnPropertyDescriptor(e.constructor.prototype, 'value').set;
-          setter.call(e, ${JSON.stringify(value)});
-          e.dispatchEvent(new Event('input', { bubbles: true }));
-          e.dispatchEvent(new Event('change', { bubbles: true }));
-        })()`,
-      );
-      return;
-    }
-
-    // contenteditable（如对话输入框 <div role=textbox>）：真实键盘输入语义。
-    await this.evaluate(
-      `(() => { const e = document.querySelector(${JSON.stringify(locatorExpr)}); e.focus(); e.textContent = ''; })()`,
-    );
+  /** A native guest's top-level surface has its own pixels even while the host owns keyboard focus. */
+  async captureViewport(options: { element?: Locator; fullPage?: boolean }): Promise<Buffer> {
     const ctx = await this.resolveContext();
-    await this.session.send('Input.insertText', { text: value, contextId: ctx });
-    await this.evaluate(
-      `(() => { const e = document.querySelector(${JSON.stringify(locatorExpr)}); e.dispatchEvent(new Event('input', { bubbles: true })); })()`,
+    const context = this.contexts.get(ctx);
+    const viewport = await this.evaluate<{
+      root: boolean; width: number; height: number; whole: boolean;
+    }>(`(() => {
+      const doc = document.scrollingElement || document.documentElement;
+      return { root: window.top === window, width: innerWidth, height: innerHeight,
+        whole: doc.scrollWidth <= innerWidth && doc.scrollHeight <= innerHeight };
+    })()`, ctx);
+    if (!viewport.root) throw new Error('CDP_SCREENSHOT_WEBVIEW_UNSUPPORTED: 当前内层文档与可捕获的视口坐标不一致');
+    if (options.fullPage && !options.element && !viewport.whole) {
+      throw new Error('CDP_SCREENSHOT_FULLPAGE_UNSUPPORTED: 内嵌页面超过视口，无法确认完整文档的像素');
+    }
+    const capture = async () => {
+      // captureBeyondViewport can tile or omit objects in Electron. Crop the guest's actual viewport.
+      const reply = await this.session.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
+      if (!context || this.contexts.get(ctx) !== context) throw new Error('CDP_SCREENSHOT_FAILED: 拍摄期间目标页面已变化');
+      if (typeof reply.data !== 'string' || !reply.data) throw new Error('CDP_SCREENSHOT_FAILED: 内嵌页未返回 PNG');
+      return Buffer.from(reply.data, 'base64');
+    };
+    if (!options.element) return capture();
+
+    const expression = elementOperationSource(options.element, `
+      if (!el || !visibleOf(el)) throw new Error('CDP_SCREENSHOT_ELEMENT: 未找到可见的截图元素');
+      const measure = () => {
+        if (!el.isConnected || el.ownerDocument !== document || !visibleOf(el)) return null;
+        const { x, y, width, height } = el.getBoundingClientRect();
+        const visual = window.visualViewport;
+        if (x < 0 || y < 0 || x + width > innerWidth || y + height > innerHeight ||
+            (visual && (visual.scale !== 1 || visual.offsetLeft || visual.offsetTop))) return null;
+        return { box: {x, y, width, height}, viewport: {width: innerWidth, height: innerHeight},
+          scrollX, scrollY, dpr: devicePixelRatio, visualWidth: visual?.width, visualHeight: visual?.height };
+      };
+      const original = measure();
+      if (!original) throw new Error('CDP_SCREENSHOT_ELEMENT: 元素未完整显示在可确认的视口中');
+      const signature = JSON.stringify(original);
+      // Observe every rendered frame. A periodic movement can return to its starting position by the final read.
+      return new Promise((ready, reject) => {
+        let samples = 0, frame, changed = false;
+        const failure = () => new Error('CDP_SCREENSHOT_ELEMENT: 截图期间元素、位置或视口发生变化，无法确认像素');
+        const stop = () => { cancelAnimationFrame(frame); clearTimeout(timer); };
+        const invalidate = () => { changed = true; stop(); reject(failure()); };
+        const finish = () => {
+          stop();
+          if (changed || JSON.stringify(measure()) !== signature) throw failure();
+          return original;
+        };
+        const tick = () => {
+          if (JSON.stringify(measure()) !== signature) return invalidate();
+          if (++samples === 2) ready(finish);
+          frame = requestAnimationFrame(tick);
+        };
+        // If the CDP peer goes away the renderer still releases its observer.
+        const timer = setTimeout(invalidate, 5000);
+        frame = requestAnimationFrame(tick);
+      });
+    `, { requireUnique: true, scopedExactText: true, visibleSemanticOnly: true });
+    const objectGroup = 'atg-screenshot-' + randomUUID();
+    try {
+      const { objectId } = rendererResult(await this.session.send('Runtime.evaluate', {
+        expression, contextId: ctx, objectGroup, awaitPromise: true, returnByValue: false,
+      }));
+      if (!objectId) throw new Error('CDP_SCREENSHOT_ELEMENT: 无法保留截图对象');
+      const finish = () => this.session.send('Runtime.callFunctionOn', {
+        objectId, functionDeclaration: 'function () { return this(); }', returnByValue: true,
+      });
+      const png = await capture().catch(async error => {
+        await finish().catch(() => undefined);
+        throw error;
+      });
+      const proof = rendererResult(await finish()).value as { viewport: { width: number; height: number }; box: CssBox };
+      return cropViewport(png, proof.viewport, proof.box);
+    } finally {
+      await this.session.send('Runtime.releaseObjectGroup', { objectGroup }).catch(() => undefined);
+    }
+  }
+
+  /** 保留已经确认的副作用阶段，避免后续请求未发送被误解为整个动作可安全重发。 */
+  private partialActionFailure(action: string, confirmed: string, error: unknown): Error {
+    const reason = error instanceof Error ? error.message : String(error);
+    return new Error(
+      `WEBVIEW_${action}: ${confirmed}；动作部分派发且未完整完成，整体执行结果未确认，不可安全重发；后续请求失败：${reason}`,
+      { cause: error },
     );
+  }
+
+  async fill(locator: Locator | string, value: string): Promise<void> {
+    // Low-level callers may still supply a selector; Script and MCP keep their complete locator.
+    const target = typeof locator === 'string'
+      ? (locator.startsWith('xpath=') ? { xpath: locator } : { css: locator })
+      : locator;
+    await this.evaluate(nativeFillSource(target, value));
   }
 
   dispose() {
     this.session.close();
+  }
+
+  /** Establish hover before rechecking which action owns the raw webview pointer position. */
+  async mouseMove(x: number, y: number): Promise<void> {
+    await this.session.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
   }
 
   /** webview 内层没有 Playwright 指针，用 CDP Input 在坐标点一下。 */
@@ -321,13 +558,17 @@ export class WebviewCdpTarget implements CdpTarget {
       button: 'left',
       clickCount: 1,
     });
-    await this.session.send('Input.dispatchMouseEvent', {
-      type: 'mouseReleased',
-      x,
-      y,
-      button: 'left',
-      clickCount: 1,
-    });
+    try {
+      await this.session.send('Input.dispatchMouseEvent', {
+        type: 'mouseReleased',
+        x,
+        y,
+        button: 'left',
+        clickCount: 1,
+      });
+    } catch (error) {
+      throw this.partialActionFailure('CLICK', '已确认按下鼠标', error);
+    }
   }
 }
 

@@ -7,72 +7,41 @@
 
 import type { UiKernel, PlaybackResult, StepShotPlan } from './shell';
 import type { Script, Locator } from '../types/step';
-import type { ConnectOptions, VisualRect, TargetInfo, SerializedNode } from '../cdp/adapter';
+import type { ConnectOptions, VisualRect, TargetInfo, SerializedNode, SelectOptions } from '../cdp/adapter';
 import type { InteractionEvent } from '../recorder/recorder';
 import type { RecordingCoverage } from '../recorder/coverage';
+import { RpcClient, type RpcOptions } from '../transport/rpc-client';
 
 type RpcReq = { id: number; method: string; args: unknown[] };
 type RpcRes = { id: number; ok: true; result?: unknown } | { id: number; ok: false; error: string };
 type WsEventMsg = { type: 'event'; event: string; data: unknown };
 
 export class WsKernel implements UiKernel {
-  private ws!: WebSocket;
-  private seq = 0;
-  private pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
-  private eventListeners = new Map<string, Set<(data: unknown) => void>>();
-  private ready: Promise<void>;
-
-  constructor(private url: string) {
-    this.ready = this.open();
-  }
-
-  private open(): Promise<void> {
-    return new Promise((resolve, reject) => {
-      this.ws = new WebSocket(this.url);
-      this.ws.onopen = () => resolve();
-      this.ws.onerror = (e: Event) => reject(new Error(`WS 连接失败: ${(e as ErrorEvent).message}`));
-      this.ws.onmessage = (ev: MessageEvent) => {
-        try {
-          const msg = JSON.parse(ev.data as string);
-          // 服务端主动推送事件（录制增量等）
-          if (msg && msg.type === 'event') {
-            const em = msg as WsEventMsg;
-            const set = this.eventListeners.get(em.event);
-            if (set) for (const cb of set) cb(em.data);
-            return;
-          }
-          const res = msg as RpcRes;
-          const p = this.pending.get(res.id);
-          if (!p) return;
-          this.pending.delete(res.id);
-          if (res.ok) p.resolve(res.result);
-          else p.reject(new Error(res.error));
-        } catch {
-          // 单条消息异常不应中断整个 WS 连接
-        }
-      };
+  private transport: RpcClient;
+  private get ws() { return this.transport.socket; }
+  constructor(private url: string, private options: RpcOptions = {}) {
+    this.transport = new RpcClient(url, options);
+    this.transport.on('transport-close', () => { this.targetsCache = []; });
+    this.transport.on('session-state', data => {
+      const state = data as { targets?: unknown } | null;
+      if (Array.isArray(state?.targets)) this.targetsCache = state.targets;
     });
   }
 
   /** 订阅服务端主动推送的事件（如 'recording' 增量步骤、'step-progress' 运行进度）。 */
   on(event: string, cb: (data: unknown) => void): void {
-    if (!this.eventListeners.has(event)) this.eventListeners.set(event, new Set());
-    this.eventListeners.get(event)!.add(cb);
+    this.transport.on(event, cb);
   }
 
   /** 退订：一次性订阅（如单次运行的进度）必须在结束时退订，否则多次运行回调叠加。 */
   off(event: string, cb: (data: unknown) => void): void {
-    this.eventListeners.get(event)?.delete(cb);
+    this.transport.off(event, cb);
   }
 
   private call<T>(method: string, ...args: unknown[]): Promise<T> {
-    return this.ready.then(() => new Promise<T>((resolve, reject) => {
-      const id = ++this.seq;
-      this.pending.set(id, { resolve: resolve as (v: unknown) => void, reject });
-      const req: RpcReq = { id, method, args };
-      this.ws.send(JSON.stringify(req));
-    }));
+    return this.transport.call<T>(method, args, method === 'playback' ? (this.options.playbackTimeoutMs ?? 900_000) : undefined);
   }
+  close(): void { this.transport.close(); }
 
   // ---- CdpAdapter ----
   // 同步方法（listTargets）在 WS 异步环境下用连接后的缓存满足接口签名。
@@ -88,7 +57,7 @@ export class WsKernel implements UiKernel {
   selectTarget(id: string): Promise<void> { return this.call('selectTarget', id); }
   click(loc: Locator): Promise<void> { return this.call('click', loc); }
   fill(loc: Locator, value: string): Promise<void> { return this.call('fill', loc, value); }
-  select(loc: Locator, option: string): Promise<void> { return this.call('select', loc, option); }
+  select(loc: Locator, option: string, options?: SelectOptions): Promise<void> { return options === undefined ? this.call('select', loc, option) : this.call('select', loc, option, options); }
   hover(loc: Locator): Promise<void> { return this.call('hover', loc); }
   wait(opts: { text?: string; durationMs?: number }): Promise<void> { return this.call('wait', opts); }
   eval(code: string): Promise<unknown> { return this.call('eval', code); }

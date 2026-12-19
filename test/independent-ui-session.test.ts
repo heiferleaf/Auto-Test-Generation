@@ -1,0 +1,104 @@
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import WebSocket, { WebSocketServer } from 'ws';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { SessionSnapshot } from '../src/session/shared-state';
+import type { Script } from '../src/types/step';
+import { exposeIndependentDom, independentDom } from './helpers/independent-dom';
+
+const script: Script = { schema: 'electron-auto-test/step/v1', app: { name: 'controlled' }, steps: [{ id: 'save-order', type: 'click', source: 'recorded', locator: { testId: 'save-order', name: '保存订单' } }] };
+const reason = '订单已保存，但确认失败 <- fixture connection closed after commit';
+const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jV1sAAAAASUVORK5CYII=';
+const cleanup: Array<() => Promise<void> | void> = [];
+afterEach(async () => { for (const close of cleanup.reverse()) await close(); cleanup.length = 0; vi.unstubAllGlobals(); vi.restoreAllMocks(); });
+
+/** The server speaks the frozen WS contract; app.boot and WsKernel remain real browser code. */
+async function uiHarness(initialRun?: SessionSnapshot['run']) {
+  const state: SessionSnapshot & { connectedPort?: number } = { sessionId: 'independent-ui-session', revision: 1, connected: true, connectedPort: 9244, targets: [{ id: 'main', type: 'page', title: 'Controlled orders' }], mode: 'idle', script, run: initialRun };
+  const http: Server = createServer(); const wss = new WebSocketServer({ server: http, path: '/kernel-ws' });
+  const requests: string[] = []; let effects = 0; let held: { ws: WebSocket; id: number } | undefined;
+  const push = (event: string, data: unknown) => { for (const client of wss.clients) if (client.readyState === WebSocket.OPEN) client.send(JSON.stringify({ type: 'event', event, data })); };
+  const publish = () => { state.revision++; push('session-state', state); };
+  wss.on('connection', ws => {
+    ws.send(JSON.stringify({ type: 'event', event: 'session-state', data: state }));
+    ws.on('message', raw => {
+      const req = JSON.parse(String(raw)); requests.push(req.method);
+      const reply = (result?: unknown) => ws.send(JSON.stringify({ id: req.id, ok: true, result }));
+      if (req.method === 'connect') { publish(); reply(); }
+      else if (req.method === 'listTargets' || req.method === 'refreshTargets') reply(state.targets);
+      else if (req.method === 'session.state') reply(state);
+      else if (req.method === 'screenshot') reply({ __base64: png });
+      else if (req.method === 'locateVisual') reply({ x: 1, y: 2, width: 20, height: 20, visible: true, inViewport: true });
+      else if (req.method === 'playback') {
+        effects++; held = { ws, id: req.id };
+        state.mode = 'running'; state.run = { id: 'run-once', kind: 'script', status: 'running', steps: { 'save-order': 'running' } };
+        publish(); push('step-progress', { runId: 'run-once', stepId: 'save-order', status: 'running' });
+      } else reply();
+    });
+  });
+  await new Promise<void>(resolve => http.listen(0, '127.0.0.1', resolve));
+  cleanup.push(async () => { for (const client of wss.clients) client.terminate(); await new Promise<void>(resolve => wss.close(() => http.close(() => resolve()))); });
+  const url = `http://127.0.0.1:${(http.address() as AddressInfo).port}/?live=1&cdp=9244`;
+  const boot = async () => {
+    const listsBefore = requests.filter(method => method === 'listTargets').length;
+    vi.resetModules();
+    const dom = independentDom('<!doctype html><div id="app"></div>', url); exposeIndependentDom(dom); vi.stubGlobal('WebSocket', WebSocket);
+    cleanup.push(() => dom.window.close());
+    await import('../src/ui/app');
+    await vi.waitFor(() => expect(requests.filter(method => method === 'listTargets').length).toBeGreaterThan(listsBefore));
+    // app.boot has no completion handle; allow the already-received connect/listTargets response to finish rendering.
+    await new Promise(resolve => setTimeout(resolve, 50));
+    await vi.waitFor(() => expect(dom.window.document.querySelector('[data-action="toggle-record"]')?.disabled).toBe(false));
+    return dom;
+  };
+  const finish = () => {
+    const result = { ok: false, failedStepId: 'save-order', error: reason };
+    state.mode = 'idle'; state.run = { id: 'run-once', kind: 'script', status: 'failed', steps: { 'save-order': 'fail' }, result, error: reason, failure: { stepId: 'save-order', pngBase64: png } };
+    publish(); if (held?.ws.readyState === WebSocket.OPEN) held.ws.send(JSON.stringify({ id: held.id, ok: true, result })); held = undefined;
+  };
+  return { state, boot, publish, finish, requests, effects: () => effects };
+}
+
+describe('independent app.boot shared UI recovery', () => {
+  it('preserves a saved local draft through an unrelated connection-state publication', async () => {
+    const h = await uiHarness();
+    h.state.script = { ...script, steps: [{ id: 'draft-input', type: 'fill', source: 'recorded', locator: { testId: 'draft-input' }, params: { value: 'server-value' } }] };
+    const dom = await h.boot(); const doc = dom.window.document;
+    (doc.querySelector('[data-cfg-node="draft-input"]') as HTMLElement).click();
+    (doc.querySelector('[data-action="edit"]') as HTMLButtonElement).click();
+    const field = doc.querySelector('[data-edit-field="params.value"]') as HTMLInputElement;
+    expect(field).toBeTruthy(); field.value = 'saved-local-draft'; field.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+    (doc.querySelector('[data-action="save-edit"]') as HTMLButtonElement).click();
+    h.state.connected = false; h.state.connectedPort = undefined; h.state.targets = []; h.publish();
+    await vi.waitFor(() => expect(doc.querySelector('.ui-shell-header')?.textContent).toContain('未连接'));
+    const reopened = doc.querySelector('[data-edit-field="params.value"]') as HTMLInputElement | null;
+    expect(reopened?.value).toBe('saved-local-draft');
+    expect(h.state.script.steps[0].params?.value).toBe('server-value'); expect(h.effects()).toBe(0);
+  });
+
+  it('shows disconnected identity during a locally started run without completing or repeating its action', async () => {
+    const h = await uiHarness(); const dom = await h.boot(); const doc = dom.window.document;
+    (doc.querySelector('[data-action="run-all"]') as HTMLButtonElement).click();
+    await vi.waitFor(() => expect(h.effects()).toBe(1));
+    h.state.connected = false; h.state.connectedPort = undefined; h.state.targets = []; h.publish();
+    try {
+      await vi.waitFor(() => expect(doc.querySelector('.ui-shell-header')?.textContent).toContain('未连接'));
+      expect(doc.querySelector('[data-action="run-all"]')?.disabled).toBe(true);
+      expect(doc.querySelector('[data-action="toggle-record"]')?.disabled).toBe(true);
+      expect(h.state.run?.status).toBe('running'); expect(h.state.run?.result).toBeUndefined();
+      expect(h.requests.filter(method => method === 'playback')).toHaveLength(1);
+    } finally { h.finish(); await vi.waitFor(() => expect(h.state.mode).toBe('idle')); }
+  });
+
+  it('restores the same failure cause after a fresh app.boot and never resubmits the completed action', async () => {
+    const h = await uiHarness(); const first = await h.boot();
+    (first.window.document.querySelector('[data-action="run-all"]') as HTMLButtonElement).click();
+    await vi.waitFor(() => expect(h.effects()).toBe(1)); h.finish();
+    await vi.waitFor(() => expect(first.window.document.querySelector('[data-run-notice]')?.textContent).toContain(reason));
+    const refreshed = await h.boot();
+    await vi.waitFor(() => expect(refreshed.window.document.querySelector('[data-run-notice]')?.textContent).toContain(reason));
+    expect(refreshed.window.document.querySelector('[data-cfg-status="fail"]')).toBeTruthy();
+    expect(h.effects()).toBe(1); expect(h.requests.filter(method => method === 'playback')).toHaveLength(1);
+    expect(h.state.run?.error).toBe(reason);
+  });
+});

@@ -1,0 +1,118 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Scoped ledger</title>
+<style>
+  body { margin: 12px; background: white; }
+  button { width: 150px; height: 38px; margin: 0 12px 12px 0; background: #eee; color: #111; border: 0; }
+  article { display: inline-block; position: relative; width: 180px; height: 80px; margin: 5px; }
+  article button { position: absolute; left: 50px; top: 15px; width: 80px; height: 50px; margin: 0; }
+  article.covered button { inset: 0; width: 100%; height: 100%; }
+  article.cover-on-hover:not(:hover) button { display: none; }
+  webview { width: 780px; height: 310px; }
+</style>
+<main></main>
+<script>
+  function reset(mode) {
+    const desk = document.querySelector('main');
+    desk.innerHTML = '<section><button id="first">Amber</button><button id="second" data-testid="cobalt" aria-label="Open Cobalt">Cobalt</button></section><aside><button id="outside">Cobalt</button></aside>';
+    const first = desk.querySelector('#first');
+    const second = desk.querySelector('#second');
+    if (mode === 'renamed') { first.remove(); second.textContent = 'Renamed'; }
+    if (mode === 'duplicates') first.textContent = 'Cobalt';
+    if (mode === 'similar') first.textContent = 'Cobalt Archive';
+    if (mode === 'substring-only') { first.remove(); second.textContent = 'Cobalt Archive'; }
+    if (mode === 'hidden-duplicate') { first.textContent = 'Cobalt'; first.hidden = true; }
+    if (mode === 'hidden-label') second.insertAdjacentHTML('beforeend', '<span hidden> draft</span>');
+    if (mode === 'outside-only') desk.querySelector('section').replaceChildren();
+    if (mode === 'button-title') {
+      second.removeAttribute('aria-label');
+      second.title = 'Open another task';
+    }
+    if (mode === 'add-symbol' || mode === 'draft-image') {
+      second.removeAttribute('aria-label');
+      second.innerHTML = mode === 'add-symbol' ? '<span aria-hidden="true">+</span>Add' :
+        '<img alt="Draft" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">Open';
+    }
+    window.counts = { first: 0, second: 0, outside: 0 };
+    for (const button of desk.querySelectorAll('button')) {
+      button.addEventListener('pointerdown', () => window.presses[button.id]++);
+      button.addEventListener('click', () => window.counts[button.id]++);
+    }
+    window.presses = { first: 0, second: 0, outside: 0 };
+  }
+  reset('normal');
+  function resetLongCaptions(firstTitle, secondTitle, requestedTitle) {
+    reset('normal');
+    const desk = document.querySelector('main');
+    for (const [id, title] of [['first', firstTitle], ['second', secondTitle], ['outside', 'Other action']]) {
+      const button = desk.querySelector('#' + id);
+      button.removeAttribute('aria-label');
+      button.style.cssText = 'display: block; width: min(650px, 100%); height: auto; padding: 2px 8px';
+      button.innerHTML = '<span><strong></strong></span>';
+      button.querySelector('strong').textContent = title;
+    }
+    const decoy = desk.querySelector('#outside');
+    decoy.setAttribute('aria-label', requestedTitle);
+    return [...desk.querySelectorAll('button')].map(button => button.innerText);
+  }
+  function resetSplitCaption(firstPart, suffix) {
+    reset('normal');
+    const button = document.querySelector('#second');
+    button.removeAttribute('aria-label');
+    button.style.cssText = 'width: min(620px, 100%); height: auto';
+    button.innerHTML = '<span></span><span></span>';
+    button.firstElementChild.textContent = firstPart;
+    button.lastElementChild.textContent = suffix;
+    return button.innerText;
+  }
+  function resetLabelCard(title) {
+    const desk = document.querySelector('main');
+    desk.innerHTML = '<article role="button" tabindex="0"><label for="approval"></label></article>' +
+      '<input type="checkbox" id="approval">';
+    const card = desk.querySelector('article');
+    const label = card.querySelector('label');
+    card.style.cssText = 'display: block; width: min(640px, 100%); height: 150px; background: #eee; cursor: pointer';
+    label.style.cssText = 'display: block; font: 12px sans-serif; padding: 4px';
+    label.textContent = title;
+    const checkbox = desk.querySelector('input');
+    window.approvalEvents = { opens: 0, changes: 0, presses: 0 };
+    card.addEventListener('pointerdown', event => {
+      event.stopPropagation();
+      window.approvalEvents.presses++;
+    });
+    card.addEventListener('click', event => {
+      event.stopPropagation();
+      if (!event.target.closest('label')) window.approvalEvents.opens++;
+    });
+    checkbox.addEventListener('pointerdown', () => window.approvalEvents.presses++);
+    checkbox.addEventListener('change', () => window.approvalEvents.changes++);
+  }
+  function resetDelegatedCards(covered) {
+    const desk = document.querySelector('main');
+    desk.innerHTML = '<aside><article id="outside">Cobalt</article></aside>' +
+      '<section><article id="first">Amber</article><article id="second" data-testid="cobalt-row">Cobalt<button aria-label="Archive"></button></article></section>';
+    const intended = desk.querySelector('#second');
+    intended.classList.toggle('covered', !!covered);
+    intended.classList.toggle('cover-on-hover', covered === 'hover');
+    window.delegatedEvents = { pointerdown: [], click: [] };
+    const box = intended.getBoundingClientRect();
+    const hit = (x, y) => document.elementFromPoint(box.left + x, box.top + y);
+    return { centerHitsArchive: hit(box.width / 2, box.height / 2) === intended.querySelector('button'),
+      cornerHitsCard: hit(2, 2) === intended };
+  }
+  // The app opens a record or archives it using one document listener, as in event-delegating list UIs.
+  for (const type of ['pointerdown', 'click']) {
+    document.addEventListener(type, event => {
+      const article = event.target.closest('article');
+      if (article) window.delegatedEvents[type].push((event.target.closest('button') ? 'archive:' : 'open:') + article.id);
+    });
+  }
+  if (!location.search) {
+    const guest = document.createElement('webview');
+    guest.addEventListener('dom-ready', () => { document.body.dataset.guestReady = 'yes'; });
+    guest.setAttribute('src', new URL('ledger.html?guest', location.href).href);
+    document.body.append(guest);
+  } else {
+    document.title = 'Scoped guest ledger';
+  }
+</script>

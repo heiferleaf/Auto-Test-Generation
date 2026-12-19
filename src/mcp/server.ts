@@ -48,4 +48,11 @@ export async function startMcpStdio(deps?: McpDeps): Promise<void> {
   const server = createMcpServer(session);
   const transport = new StdioServerTransport();
   await server.connect(transport);
+  if ('dispose' in session && typeof session.dispose === 'function') {
+    const cleanup = session.dispose as () => void | Promise<void>;
+    let disposed = false;
+    const dispose = async () => { if (!disposed) { disposed = true; await cleanup.call(session); } };
+    process.stdin.once('end', () => { void dispose(); });
+    server.onclose = () => { void dispose(); };
+  }
 }

@@ -42,14 +42,19 @@ describe('真实断言判定（消除假绿）', () => {
     expect(r.passed).toBe(true);
   });
 
+  it.each(['/home$/', 'login'])('urlMatches rejects a nonmatching URL for %s', async value => {
+    const adapter = stubAdapter({ eval: async () => 'https://example.test/other' });
+    expect((await runAssertion(adapter, { kind: 'urlMatches', value })).passed).toBe(false);
+  });
+
   it('expr 为真返回 true', async () => {
-    const a = stubAdapter({ eval: async () => 1 + 1 === 2 });
+    const a = stubAdapter({ eval: async code => { expect(code).toBe('1 + 1 === 2'); return true; } });
     const r = await runAssertion(a, { kind: 'expr', value: '1 + 1 === 2' });
     expect(r.passed).toBe(true);
   });
 
   it('expr 为假返回 false', async () => {
-    const a = stubAdapter({ eval: async () => 1 > 2 });
+    const a = stubAdapter({ eval: async code => { expect(code).toBe('1 > 2'); return false; } });
     const r = await runAssertion(a, { kind: 'expr', value: '1 > 2' });
     expect(r.passed).toBe(false);
   });

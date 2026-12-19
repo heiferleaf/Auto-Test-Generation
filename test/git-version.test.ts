@@ -235,10 +235,13 @@ describe('diffScripts：结构化差异', () => {
   it('新增/删除/修改步骤均被捕获', () => {
     const a = scriptOf([seqStep('g1', [leaf('a')])]);
     const b = scriptOf([seqStep('g1', [leaf('a'), leaf('b')]), leaf('standalone')]);
+    a.steps.push(leaf('retired'));
+    b.steps[0].children![0] = { ...b.steps[0].children![0], source: 'agent' };
     const d = diffScripts(a, b);
+    expect(d.modified).toContain('a');
     expect(d.added).toContain('b');
     expect(d.added).toContain('standalone');
-    expect(d.removed).toEqual([]);
+    expect(d.removed).toEqual(['retired']);
   });
 
   it('改参（id 相同字段不同）记为 modified', () => {

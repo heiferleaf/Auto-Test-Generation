@@ -1,94 +1,66 @@
-// 测试先行：M2 可视化能力层。
-// 先于 src/cdp/adapter.ts（screenshot/locateVisual）与 src/executor/assert.ts（视觉断言 kind）实现存在。
-// 目标：验证可视化接口契约 + 视觉断言 kind 注册正确（OCP，仅追加）。
-//
-// 设计依据：docs/可视化测试方案.md §3；验收 §8-3/§8-4（核心零改动，仅注册扩展）。
-
-import { describe, it, expect } from 'vitest';
-import type { CdpAdapter, VisualCapable, SerializedNode } from '../src/cdp/adapter';
-import type { Locator } from '../src/types/step';
+import { EventEmitter } from 'node:events';
+import { readFileSync } from 'node:fs';
+import { chromium, type Browser } from 'playwright';
+import { PNG } from 'pngjs';
+import { afterEach, describe, it, expect, vi } from 'vitest';
+import { PlaywrightCdpAdapter, type SerializedNode } from '../src/cdp/adapter';
 import { assertionHandlers, runAssertion } from '../src/executor/assert';
+import { independentDom } from './helpers/independent-dom';
 
-/** mock 一个可视化适配器，记录调用并返回可控结果。 */
-function makeVisualMock(overrides: Partial<VisualCapable> = {}): VisualCapable & {
-  calls: string[];
-  lastScreenshotOpts?: unknown;
-  lastLocateLoc?: Locator;
-} {
-  const calls: string[] = [];
-  return {
-    calls,
-    async screenshot(opts?: { target?: string; element?: Locator; fullPage?: boolean }) {
-      calls.push('screenshot');
-      this.lastScreenshotOpts = opts;
-      return Buffer.from('fake-png');
-    },
-    async locateVisual(loc: Locator) {
-      calls.push('locateVisual');
-      this.lastLocateLoc = loc;
-      return { x: 10, y: 20, width: 100, height: 40, visible: true, inViewport: true };
-    },
-    ...overrides,
-  } as VisualCapable & { calls: string[]; lastScreenshotOpts?: unknown; lastLocateLoc?: Locator };
-}
+afterEach(() => { vi.restoreAllMocks(); });
 
-describe('可视化适配器接口契约（ISP：VisualCapable 派生）', () => {
-  it('screenshot 返回非空 Buffer/PNG 数据', async () => {
-    const a = makeVisualMock();
-    const buf = await a.screenshot();
-    expect(Buffer.isBuffer(buf)).toBe(true);
-    expect((buf as Buffer).length).toBeGreaterThan(0);
+describe('生产截图及可视定位', () => {
+  it('绑定目标 Page、元素或整页，画框时捕获 PNG 并在捕获后清除', async () => {
+    const png = (color: string) => readFileSync(new URL(`./fixtures/independent-png/${color}-2x1-stored.png`, import.meta.url));
+    const red = png('red'), blue = png('blue');
+    const windows = ['a', 'b'].map(() => independentDom('<button data-testid="save">Save</button>').window);
+    const calls: Array<{ id: string; mode: string; outline: boolean; fullPage?: boolean }> = [];
+    const pageFor = (id: string, color: Buffer, window: typeof windows[number]) => {
+      const capture = (mode: string, fullPage?: boolean) => {
+        calls.push({ id, mode, outline: !!window.document.querySelector('[data-atg-highlight="true"]'), fullPage });
+        return color;
+      };
+      return {
+        id, url: () => 'https://' + id + '.invalid/', isClosed: () => false, context: () => context,
+        evaluate: async (source: string) => window.eval(source),
+        screenshot: async (options: {fullPage?: boolean}) => capture('page', options.fullPage),
+        getByTestId: (testId: string) => {
+          expect(testId).toBe('save');
+          return { first: () => ({ screenshot: async () => capture('element') }) };
+        },
+      };
+    };
+    const pages = [pageFor('a', red, windows[0]), pageFor('b', blue, windows[1])];
+    const context = {
+      pages: () => pages,
+      newCDPSession: async (page: {id: string}) => ({
+        send: async () => ({ targetInfo: { targetId: page.id } }), detach: async () => {},
+      }),
+    };
+    const browser = Object.assign(new EventEmitter(), { contexts: () => [context], isConnected: () => true, close: async () => {} });
+    vi.spyOn(chromium, 'connectOverCDP').mockResolvedValue(browser as unknown as Browser);
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify(pages.map(p => ({ id: p.id, type: 'page', title: p.id, url: p.url() })))));
+    const adapter = new PlaywrightCdpAdapter();
+    try {
+      await adapter.connect({ port: 39446 });
+      const locator = { testId: 'save' };
+      const result = await adapter.screenshot({ target: 'b', highlight: locator, fullPage: true });
+      expect([...PNG.sync.read(result).data]).toEqual([0, 0, 255, 255, 0, 0, 255, 255]);
+      for (const window of windows) expect(window.document.querySelector('[data-atg-highlight="true"]')).toBeNull();
+      expect(await adapter.screenshot({ target: 'a', element: locator })).toEqual(red);
+      expect(calls).toEqual([
+        { id: 'b', mode: 'page', outline: true, fullPage: true },
+        { id: 'a', mode: 'element', outline: false, fullPage: undefined },
+      ]);
+      const nodes: SerializedNode[] = await adapter.snapshot();
+      expect(nodes.find(node => node.testId === 'save')).toMatchObject({ visible: true, rect: { x: 10, y: 10, width: 160, height: 32 } });
+      expect(await adapter.locateVisual(locator)).toMatchObject({ x: 10, y: 10, width: 160, height: 32, visible: true, inViewport: true });
+      expect(await runAssertion(adapter, { kind: 'elementVisibleInViewport', locator })).toEqual({ passed: true });
+      expect(await runAssertion(adapter, { kind: 'elementVisibleInViewport', locator: { testId: 'absent' } })).toEqual({ passed: false });
+    } finally { await adapter.disconnect(); for (const window of windows) window.close(); }
   });
 
-  it('screenshot 支持指定 element / target / fullPage 选项透传', async () => {
-    const a = makeVisualMock();
-    const loc: Locator = { role: 'button', name: '侧栏' };
-    await a.screenshot({ target: 'webview-1', element: loc, fullPage: true });
-    expect(a.calls).toContain('screenshot');
-    expect(a.lastScreenshotOpts).toEqual({ target: 'webview-1', element: loc, fullPage: true });
-  });
-
-  it('screenshot 支持 highlight：拍摄前在靶机上画定位框', async () => {
-    const a = makeVisualMock();
-    const loc: Locator = { name: 'settings.json' };
-    await a.screenshot({ highlight: loc });
-    expect(a.lastScreenshotOpts).toEqual({ highlight: loc });
-  });
-
-  it('locateVisual 返回含 rect 与 visible 的视觉位置', async () => {
-    const a = makeVisualMock();
-    const box = await a.locateVisual({ role: 'button', name: '侧栏' });
-    expect(box).toMatchObject({ x: 10, y: 20, width: 100, height: 40, visible: true });
-    expect(typeof box.visible).toBe('boolean');
-  });
-});
-
-describe('视觉断言 kind 注册（OCP：仅追加，不动核心）', () => {
-  it('elementVisibleInViewport 已注册且可调用', () => {
-    expect(typeof assertionHandlers.elementVisibleInViewport).toBe('function');
-  });
-
-  it('screenshotMatches 已注册且可调用', () => {
+  it('公开截图比较断言已注册', () => {
     expect(typeof assertionHandlers.screenshotMatches).toBe('function');
-  });
-
-  it('runAssertion 能分发到视觉 kind（不抛未知 kind）', async () => {
-    // 用 mock adapter 提供 locateVisual；断言引擎只验证 kind 可达。
-    const a = makeVisualMock() as unknown as CdpAdapter;
-    // 仅验证种类分发不抛错（具体真值由实现决定，此处 mock 返回 visible=true）。
-    const r = await runAssertion(a, {
-      kind: 'elementVisibleInViewport',
-      locator: { role: 'button', name: '侧栏' },
-    });
-    expect(r).toHaveProperty('passed');
-  });
-});
-
-// 占位：SerializedNode 扩展 rect/visible 字段的编译期存在性（M2 §3.2）。
-describe('SerializedNode 视觉字段（编译期契约）', () => {
-  it('SerializedNode 可选携带 rect 与 visible', () => {
-    const n: SerializedNode = { role: 'button', rect: { x: 0, y: 0, width: 1, height: 1 }, visible: true };
-    expect(n.rect?.width).toBe(1);
-    expect(n.visible).toBe(true);
   });
 });

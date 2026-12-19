@@ -8,7 +8,8 @@
 // 这边测**泄漏面**——把密钥放到最容易被带走的地方（step 字段、params、note、
 // MCP 工具参数、断言 value），确认导出/序列化后都搜不到。
 
-import { describe, it, expect, afterEach } from 'vitest';
+import './helpers/isolated-vision';
+import { describe, it, expect, vi } from 'vitest';
 import { exportScript, importScript } from '../src/script/io';
 import { runScript } from '../src/executor/executor';
 import { invokeAction } from '../src/executor/actions';
@@ -19,11 +20,6 @@ import { ASSERTION_KINDS, type Script, type Step } from '../src/types/step';
 import type { CdpAdapter, VisualCapable } from '../src/cdp/adapter';
 
 const SECRET = 'sk-audit-DO-NOT-LEAK-9f3a2b';
-const ENV_KEYS = ['VISION_API_KEY', 'VISION_API_BASE', 'VISION_MODEL', 'VISION_NO_API_KEY'] as const;
-
-afterEach(() => {
-  for (const k of ENV_KEYS) delete process.env[k];
-});
 
 function makeAdapter(over: Partial<VisualCapable> = {}): CdpAdapter {
   return {
@@ -79,9 +75,12 @@ describe('密钥泄漏面：apikey 不进任何导出产物', () => {
 
   it('断言执行结果（含 reason）里不含密钥，可安全回显给 UI', async () => {
     process.env.VISION_API_KEY = SECRET;
+    const rejectKey = vi.fn(async () => new Response(`Invalid key ${SECRET}`, { status: 401 }));
+    vi.stubGlobal('fetch', rejectKey);
     const r = await runAssertion(makeAdapter(), { kind: 'visionPrompt', value: '有没有错误提示' }, null);
-    // 无注入时按未配置处理；理由里只应有配置指引，不应回显密钥本身
+    expect(rejectKey).toHaveBeenCalledTimes(1);
     expect(r.passed).toBe(false);
+    expect(r.reason).toContain('401');
     expectNoSecret(JSON.stringify(r));
   });
 
@@ -272,16 +271,14 @@ describe('waitUntil 遇到 visionPrompt 但没注入 judge 时的行为', () => 
     } as never, { judge: { async judge() { return { passed: false, reason: '还没出现' }; } } })).rejects.toThrow(/waitUntil 超时/);
   });
 
-  it('waitUntil 缺 assertion 时退化为纯等待（既有语义，非本分支引入）', async () => {
-    let waited: unknown;
-    const adapter = makeAdapter({
-      wait: async (o: unknown) => { waited = o; },
-    } as Partial<VisualCapable>);
+  it('waitUntil 缺 assertion 时拒绝执行，不能用固定等待伪造条件成立', async () => {
+    const adapter = makeAdapter();
+    let waits = 0;
+    adapter.wait = async () => { waits++; };
     await expect(invokeAction(adapter, {
       id: 'w', type: 'waitUntil', source: 'manual', params: {},
-    } as never)).resolves.toBeUndefined();
-    // 未指定 timeoutMs 时按默认 10s 等待
-    expect(waited).toEqual({ durationMs: 10_000 });
+    })).rejects.toThrow(/assertion|条件/);
+    expect(waits).toBe(0);
   });
 });
 

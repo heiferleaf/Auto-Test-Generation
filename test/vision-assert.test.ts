@@ -9,7 +9,8 @@
 //
 // 纪律：禁止在单测里打真实模型 API，全部用 mock judge（同 test/visual.test.ts makeVisualMock 形制）。
 
-import { describe, it, expect, afterEach } from 'vitest';
+import './helpers/isolated-vision';
+import { describe, it, expect } from 'vitest';
 import type { CdpAdapter, VisualCapable } from '../src/cdp/adapter';
 import type { Assertion } from '../src/types/step';
 import { runAssertion, assertionHandlers } from '../src/executor/assert';
@@ -44,12 +45,6 @@ function makeShotAdapter(over: Partial<VisualCapable> = {}): CdpAdapter {
 
 const visionAssert = (prompt: string, extra: Partial<Assertion> = {}): Assertion =>
   ({ kind: 'visionPrompt', value: prompt, ...extra }) as Assertion;
-
-afterEach(() => {
-  delete process.env.VISION_API_KEY;
-  delete process.env.VISION_API_BASE;
-  delete process.env.VISION_MODEL;
-});
 
 describe('visionPrompt 注册（OCP：只追加，不动核心）', () => {
   it('已注册到 assertionHandlers', () => {

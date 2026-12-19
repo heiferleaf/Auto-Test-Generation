@@ -1,10 +1,5 @@
-// 跨平台靶机启动：读 scripts/targets.json 的平台分支，用 Node 跑 scripts/launch-target.mjs。
-// 不在 MCP 里重写 CDP 启动逻辑，也不把 9222 当唯一端口。
-//
-// 为什么换成 Node 脚本：原实现 spawn('cmd.exe', ['/c', 'scripts/launch-*.cmd'])，
-// 而那些 .cmd 里的 exe 路径写死在某台 Windows 机器的个人目录下，macOS / Linux 上必然失败。
-// 启动逻辑收敛到一份 scripts/launch-target.mjs，由它自己按 process.platform 找路径。
-
+// Windows 通过进程句柄和 CDP 身份管理独立实例。其他平台由目录指定的 Node 启动器返回实际端口。
+import { windowsTargetRuntime, type TargetRuntime } from './target-process';
 import { spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -27,6 +22,8 @@ export type TargetSpec = {
   label: string;
   /** 无平台分支时的兜底端口；平台分支本身不带端口。 */
   port: number;
+  /** 仅在传给 Windows 安装发现时填入本平台的可执行文件。 */
+  exe?: string;
   platforms?: Partial<Record<PlatformKey, PlatformSpec>>;
   liveEnv?: string;
 };
@@ -80,10 +77,7 @@ export function resolvePlatformSpec(spec: TargetSpec, platform: PlatformKey): Pl
 
 export type SpawnLaunch = (scriptPath: string, env: NodeJS.ProcessEnv) => Promise<string>;
 
-/**
- * 用 Node 跑启动脚本，不再经过 cmd.exe。
- * 这样 Windows / macOS / Linux 走的是同一条代码路径，平台差异收敛在 .mjs 里。
- */
+/** Run the platform script with Node so no shell interpolates the executable path. */
 const defaultSpawn: SpawnLaunch = (scriptPath, env) => new Promise((resolve, reject) => {
   const child = spawn(process.execPath, [scriptPath, 'nopause'], {
     env,
@@ -95,7 +89,7 @@ const defaultSpawn: SpawnLaunch = (scriptPath, env) => new Promise((resolve, rej
   child.stderr?.on('data', (b: Buffer) => { out += b.toString('utf8'); });
   child.on('error', reject);
   child.on('close', (code) => {
-    if (code && code !== 0) {
+    if (code !== 0) {
       reject(new Error(`启动脚本退出码 ${code}: ${out.slice(-800)}`));
       return;
     }
@@ -107,19 +101,18 @@ const defaultSpawn: SpawnLaunch = (scriptPath, env) => new Promise((resolve, rej
  * 跑 scripts/launch-target.mjs。优先用 stdout 里打印的端口（脚本可能因幽灵口 +1）。
  * 解析不到才用目录默认 / 调用方覆盖，绝不回退成写死的 9222。
  */
-export async function runLaunchTarget(opts: {
-  root: string;
-  name?: unknown;
-  port?: unknown;
-  /** 注入以便测试替身；生产用 process.platform。 */
+export async function runLaunchTarget(opts: LaunchOptions & {
   platform?: PlatformKey;
-  catalog?: TargetSpec[];
   spawnLaunch?: SpawnLaunch;
 }): Promise<LaunchResult> {
   const o = opts ?? {};
   const catalog = o.catalog ?? loadTargetCatalog(o.root);
-  const spec = resolveTargetSpec(o.name, catalog);
   const platform = o.platform ?? (process.platform as PlatformKey);
+  // 手动入口也要等 CDP 与进程身份确认。显式注入的脚本启动器仍按目录参数调用。
+  if (platform === 'win32' && !o.spawnLaunch) {
+    return (await launchOwnedTarget({ ...o, catalog })).result;
+  }
+  const spec = resolveTargetSpec(o.name, catalog);
   const branch = resolvePlatformSpec(spec, platform);
   const override = asOptionalNumber(o.port);
   const intended = override ?? spec.port;
@@ -147,4 +140,56 @@ export async function runLaunchTarget(opts: {
     platform,
     ...(branch.exe && branch.exe !== 'auto-detect' ? { exe: branch.exe } : {}),
   };
+}
+
+export type OwnedTarget = { result: LaunchResult; pid: number; profile: string; stop(): Promise<boolean> };
+export type LaunchOptions = {
+  root: string;
+  name?: unknown;
+  port?: unknown;
+  runtime?: TargetRuntime;
+  timeoutMs?: number;
+  catalog?: TargetSpec[];
+  /** Let a manual launcher return to its caller while the verified desktop application stays open. */
+  detached?: boolean;
+};
+
+export async function launchOwnedTarget(opts: LaunchOptions): Promise<OwnedTarget> {
+  const trace = (phase: string) => { if (process.env.ATG_LAUNCH_DEBUG === '1') console.error(`[launch-target] ${phase} ${Date.now()}`); };
+  const spec = resolveTargetSpec(opts.name, opts.catalog ?? loadTargetCatalog(opts.root));
+  const { exe } = resolvePlatformSpec(spec, 'win32');
+  const runtime = opts.runtime ?? windowsTargetRuntime;
+  const override = asOptionalNumber(opts.port);
+  if (opts.port !== undefined && opts.port !== null && override === undefined) throw new Error('port 必须是整数');
+  trace('resolve'); const executable = await runtime.resolveExecutable({ ...spec, exe });
+  trace('port'); const port = await runtime.freePort(override ?? spec.port, override !== undefined);
+  const profile = await runtime.createProfile(spec.name);
+  const child = runtime.spawn(executable, [`--remote-debugging-port=${port}`, `--user-data-dir=${profile}`], opts.detached ?? false);
+  trace(`spawned ${child.pid} port ${port}`);
+  const stop = async (): Promise<boolean> => {
+    if (!child.pid || child.exitCode !== null || child.signalCode !== null) return false;
+    return runtime.terminate(child, port);
+  };
+  try {
+    if (!child.pid) { await runtime.ready(child, port, opts.timeoutMs ?? 20_000); throw new Error('启动应用未返回进程号'); }
+    trace('ready'); await runtime.ready(child, port, opts.timeoutMs ?? 20_000);
+    trace('ownsPort'); if (!await runtime.ownsPort(child.pid, port)) throw new Error(`CDP 端口 ${port} 的所有权不属于本次启动`);
+    // A live ChildProcess cannot have its PID reused; stop() independently verifies creation identity.
+    if (child.exitCode !== null || child.signalCode !== null) throw new Error('应用在就绪检查期间退出');
+    if (opts.detached) child.unref();
+    trace('returned');
+    return {
+      result: {
+        name: spec.name, label: spec.label, port, platform: 'win32',
+        ...(exe !== 'auto-detect' ? { exe } : {}),
+        jsonUrl: `http://127.0.0.1:${port}/json`,
+      },
+      pid: child.pid, profile, stop,
+    };
+  } catch (error) {
+    try { await stop(); } catch (cleanup) {
+      throw new Error(`${error instanceof Error ? error.message : String(error)}；清理失败：${cleanup instanceof Error ? cleanup.message : String(cleanup)}`, { cause: error });
+    }
+    throw error;
+  }
 }

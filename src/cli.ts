@@ -3,10 +3,16 @@
 
 import type { CdpAdapter, ConnectOptions } from './cdp/adapter';
 import type { Script } from './types/step';
-import { runScript, type StepProgress } from './executor/executor';
 import type { AssertionContext } from './vision/judge';
+import { runScriptWithFailureSubject, type StepProgress } from './executor/executor';
+import { assertIdle, SessionBusyError } from './session/activity';
+import { insideRootRun, withRootRun } from './session/run-context';
+import { validateRunnableScript } from './script/validate';
+import { formatExecutionError } from './executor/error-report';
+import type { RunResult } from './types/run';
+import { retainFailureSubject, type FailureSubject } from './executor/failure-context';
 
-export type CliResult = { ok: boolean; failedStepId?: string };
+export type CliResult = RunResult;
 
 export type RunCliOpts = {
   adapter: CdpAdapter;
@@ -30,13 +36,22 @@ export type RunCliOpts = {
 export async function runCli(opts: RunCliOpts): Promise<CliResult> {
   const { adapter, script, connectOpts, onStep, fromStepId, ctx } = opts;
 
+  const nested = insideRootRun(adapter);
+  if (!nested) assertIdle(adapter);
+  validateRunnableScript(script, fromStepId);
   await adapter.connect(connectOpts);
 
-  try {
-    await runScript(adapter, script, onStep, fromStepId, ctx ?? null);
-    return { ok: true };
-  } catch (err) {
-    const stepId = (err as { stepId?: string }).stepId;
-    return { ok: false, failedStepId: stepId ?? undefined };
-  }
+  return withRootRun(adapter, async () => {
+    let failureSubject: FailureSubject | undefined;
+    try {
+      await runScriptWithFailureSubject(adapter, script, onStep, fromStepId, (subject) => {
+        failureSubject = subject;
+      }, ctx);
+      return { ok: true };
+    } catch (err) {
+      if (err instanceof SessionBusyError) throw err;
+      const stepId = (err as { stepId?: string }).stepId;
+      return retainFailureSubject({ ok: false, failedStepId: stepId ?? undefined, error: formatExecutionError(err) }, failureSubject);
+    }
+  });
 }

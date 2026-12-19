@@ -1,0 +1,430 @@
+import { hasLongExactCaption, LONG_CAPTION_SUBJECT_SOURCE } from './long-caption';
+import type { Locator } from '../types/step';
+import { EDIT_CONTEXT_VISUAL_OWNER_SOURCE } from './edit-context-visual-owner';
+import { RENDERED_TEXT_SOURCE } from './rendered-text';
+import { CLICK_HANDLER_SOURCE, DISCLOSURE_SUMMARY_SOURCE } from './click-handler';
+
+/** Follow only the recorder's tag-and-index child paths when native CSS stops at a shadow host. */
+export const RECORDED_SHADOW_PATH_SOURCE = `
+  const recordedShadowPath = css => {
+    const parts = css.split(' > ');
+    if (parts[0] !== 'html' || !parts.every(part => /^[a-z][a-z0-9_-]*(?::nth-of-type[(][0-9]+[)])?$/.test(part))) return [];
+    let parents = [document.documentElement];
+    for (const part of parts.slice(1)) {
+      const next = [];
+      for (const parent of parents) for (const scope of [parent, parent.shadowRoot]) {
+        if (!scope) continue;
+        for (const child of scope.children) if (Element.prototype.matches.call(child, part)) next.push(child);
+      }
+      if (!next.length) return [];
+      parents = next;
+    }
+    return parents;
+  };
+`;
+
+// Discover open roots and collect optional observations in the same DOM walk.
+function collectRootsSource(collectElement = ''): string {
+  return `
+  const roots = [document];
+  for (let i = 0; i < roots.length; i++) {
+    for (const el of roots[i].querySelectorAll('*')) {
+      if (el.shadowRoot) roots.push(el.shadowRoot);
+      ${collectElement}
+    }
+  }
+  `;
+}
+
+/** Search the same open roots and recorder paths for observation and native webview pointer dispatch. */
+export function cssCandidatesSource(collectRoots: boolean): string {
+  return `css => {
+    ${collectRoots ? collectRootsSource() : ''}
+    const direct = roots.flatMap(root => [...root.querySelectorAll(css)]);
+    if (direct.length || roots.length === 1) return direct;
+    ${RECORDED_SHADOW_PATH_SOURCE}
+    return recordedShadowPath(css);
+  }`;
+}
+
+// Recording and observation run in separate renderer calls and must agree on a button's own name.
+export const ELEMENT_NAME_SOURCE = String.raw`
+  const textOf = (el) => typeof el.innerText === 'string' ? el.innerText : (el.textContent || '');
+  const hasInputButtonCaption = el => el.localName === 'input' && /^(button|submit|reset)$/.test(el.type);
+  const roleOf = (el) => {
+    const explicit = el.getAttribute('role');
+    if (explicit) return explicit;
+    const tag = el.tagName.toLowerCase();
+    if (tag === 'button') return 'button';
+    if (tag === 'a' && el.hasAttribute('href')) return 'link';
+    if (tag === 'textarea') return 'textbox';
+    if (tag === 'select') return el.multiple ? 'listbox' : 'combobox';
+    if (tag === 'option') return 'option';
+    if (tag === 'input') {
+      const type = (el.type || 'text').toLowerCase();
+      // The file chooser is a button in the Playwright role locator used by replay.
+      if (['button', 'submit', 'reset', 'image', 'file'].includes(type)) return 'button';
+      if (type === 'checkbox' || type === 'radio') return type;
+      if (type === 'range') return 'slider';
+      if (type === 'number') return 'spinbutton';
+      if (type === 'search') return 'searchbox';
+      if (type !== 'hidden') return 'textbox';
+    }
+    return undefined;
+  };
+  const referencedName = el => {
+    const labelled = el.getAttribute('aria-labelledby');
+    if (!labelled) return '';
+    const scope = el.getRootNode();
+    return labelled.split(/\s+/).map(id => {
+      const label = scope.getElementById(id);
+      return label ? textOf(label) : '';
+    }).join(' ').trim();
+  };
+  // A button's contents contribute text alternatives: a decorative icon can have visible text,
+  // and an image can contribute its name without painting any text. Keep visible text independent.
+  const contentName = control => {
+    const parts = [];
+    const collect = node => {
+      if (node.nodeType === Node.TEXT_NODE) { parts.push(node.data); return; }
+      if (node.nodeType !== Node.ELEMENT_NODE || Element.prototype.matches.call(node, '[aria-hidden="true"],[inert],script,style')) return;
+      const style = getComputedStyle(node);
+      if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') return;
+      const spaced = style.display !== 'inline' || node.localName === 'br';
+      if (spaced) parts.push(' ');
+      const authored = referencedName(node) || node.getAttribute('aria-label')?.trim();
+      if (authored) parts.push(authored);
+      else if (node.localName === 'img') parts.push(node.getAttribute('alt') ?? node.getAttribute('title') ?? '');
+      else if (node.localName === 'svg') parts.push(node.querySelector(':scope > title')?.textContent || '');
+      else {
+        const before = parts.length;
+        let children = node.shadowRoot?.childNodes || node.childNodes;
+        if (node.localName === 'slot' && node.assignedNodes().length) children = node.assignedNodes();
+        for (const child of children) collect(child);
+        if (parts.length === before) parts.push(node.getAttribute('title') || '');
+      }
+      if (spaced) parts.push(' ');
+    };
+    for (const child of control.childNodes) collect(child);
+    return parts.join('').replace(/\s+/g, ' ').trim();
+  };
+  const nameOf = (el, labelsByControl) => {
+    const referenced = referencedName(el);
+    if (referenced) return referenced;
+    const label = el.getAttribute('aria-label');
+    const namedByContents = el.localName === 'button' || isDisclosureSummary(el);
+    const inputButton = hasInputButtonCaption(el);
+    if (label !== null && ((!namedByContents && !inputButton) || label.trim())) return label;
+    const labels = labelsByControl ? labelsByControl.get(el) : el.labels;
+    if (labels && labels.length) {
+      const fromLabels = [...labels].map(textOf).join(' ').trim();
+      if (fromLabels || !inputButton) return fromLabels;
+    }
+    // An input action paints its explicit value as a caption. Editable fields can contain private data.
+    if (inputButton && el.hasAttribute('value')) return el.getAttribute('value').replace(/\s+/g, ' ').trim();
+    // Native buttons and disclosure captions take their names from contents before the fallback title.
+    if (namedByContents) return contentName(el) || el.getAttribute('title') || '';
+    const explicit = el.getAttribute('alt') || el.getAttribute('title');
+    if (explicit) return explicit;
+    // Text on html/body/container ancestors is not their accessible name.
+    return roleOf(el) ? textOf(el).trim() : '';
+  };
+`;
+
+const READ_HELPERS = String.raw`
+  ${EDIT_CONTEXT_VISUAL_OWNER_SOURCE}
+  ${ELEMENT_NAME_SOURCE}
+  const visibleOf = (el) => {
+    const box = el.getBoundingClientRect();
+    if (box.width <= 0 || box.height <= 0) return false;
+    for (let parent = el; parent;) {
+      if (parent.hidden || parent.hasAttribute('inert') || parent.getAttribute('aria-hidden') === 'true') return false;
+      const style = getComputedStyle(parent);
+      if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+      const scope = parent.getRootNode();
+      parent = parent.parentElement || scope.host || null;
+    }
+    return true;
+  };
+`;
+
+/** CSS bounds the set of subjects when a script supplies their exact visible text. */
+export function hasScopedExactText(locator: Locator): boolean {
+  return !!locator?.css && !locator.xpath && locator.textExact === true && !!locator.text?.trim();
+}
+
+const inputActionTypeSuffix = /\[type="(button|submit|reset)" i\]$/;
+
+function isRecorderChildPath(parts: string[]): boolean {
+  return parts.every((part, index) => {
+    if (index === 0 && part.startsWith('#')) {
+      // Each CSS escape stands for one identifier character. Unescaped combinators keep their meaning.
+      const anchor = part.replace(/\\(?:[\da-f]{1,6} ?|[^\r\n\f])/gi, '_');
+      return /^#[-\w\u0080-\u{10ffff}]+$/u.test(anchor);
+    }
+    return /^[a-z][a-z0-9_-]*(?::nth-of-type\([1-9]\d*\))?$/.test(part);
+  });
+}
+
+/** A recorder-generated child path can retain its CSS match after two neighboring buttons swap. */
+export function hasRecordedButtonPosition(loc: Locator): boolean {
+  if (!loc?.css || loc.text || loc.xpath) return false;
+  if (loc.role && loc.role !== 'button') return false;
+  // A recorded input action must retain its type even if an unusual selector cannot use sibling fallback.
+  if (loc.role === 'button' && inputActionTypeSuffix.test(loc.css)) return true;
+  if (!loc.name?.trim() || !loc.css.includes(':nth-of-type(')) return false;
+  const parts = loc.css.split(' > ');
+  return parts.length > 1 && (loc.role === 'button' || parts[parts.length - 1].split(':')[0] === 'button')
+    && isRecorderChildPath(parts);
+}
+
+/** Relax just the nearest sibling index. All other structural constraints still identify the local operation area. */
+function recordedButtonCandidatesSource(locator: Locator, visibleOnly: boolean): string {
+  const css = locator.css!;
+  const inputType = css.match(inputActionTypeSuffix)?.[1];
+  const path = inputType ? css.replace(inputActionTypeSuffix, '') : css;
+  const parts = path.split(' > ');
+  const indexed = isRecorderChildPath(parts) ? parts.map(part => part.includes(':nth-of-type(')).lastIndexOf(true) : -1;
+  const areaPath = indexed > 0 && (locator.name || locator.testId) ? parts.slice(0, indexed).join(' > ') : '';
+  if (indexed >= 0) parts[indexed] = parts[indexed].split(':')[0];
+  return `() => {
+    // Recording keeps the first line and drops a trailing keyboard shortcut. Keep that exact short name here too.
+    const shortName = raw => {
+      const line = (raw || '').split(/\\r?\\n/)[0].trim();
+      return line.replace(/\\s*\\((?:Ctrl|Control|Shift|Alt|Cmd|Meta|⌘)[^)]*\\)\\s*$/i, '').trim() || line;
+    };
+    const matchesName = node => {
+      if (!loc.name) return true;
+      const name = shortName(nameOf(node));
+      if (!name) {
+        // Old recordings could carry only a form key or the test id as their name.
+        return shortName(node.getAttribute('name')) === loc.name || (loc.testId && loc.name === loc.testId);
+      }
+      if (name === loc.name) return true;
+      // A legacy contents-based name was capped at 40 characters. Never truncate an explicit label to match.
+      if (node.hasAttribute('aria-labelledby') || node.hasAttribute('aria-label') || node.labels?.length) return false;
+      return name.length > 40 && shortName(name.slice(0, 40)) === loc.name;
+    };
+    const matchesButton = node => roleOf(node) === 'button' && (!loc.testId || node.getAttribute('data-testid') === loc.testId)
+      && ${inputType ? `(node.localName === 'input' && node.type === ${JSON.stringify(inputType)})` : 'true'}
+      && matchesName(node);
+    const positioned = cssCandidates(${JSON.stringify(path)}).filter(matchesButton);
+    const visible = positioned.filter(visibleOf);
+    if (visible.length) return visible;
+    // A passive read can still identify a hidden control and report its actual visibility.
+    const hiddenPosition = ${visibleOnly ? '[]' : 'positioned'};
+    if (${!areaPath}) return hiddenPosition;
+    const areas = cssCandidates(${JSON.stringify(areaPath)});
+    if (areas.length > 1) throw new Error('LOCATOR_AMBIGUOUS: 无法唯一确认录制按钮所在区域');
+    if (!areas.length) return hiddenPosition;
+    const area = areas[0];
+    // A wrapper may move within a toolbar. Do not cross a separate toolbar, form, or named group on the way there.
+    const boundary = 'nav,section,aside,header,main,dialog,fieldset,form,[role="toolbar"],[role="group"],[role="navigation"],[role="dialog"],[aria-label],[aria-labelledby]';
+    const inArea = node => {
+      for (let parent = node.parentElement || node.getRootNode().host; parent; parent = parent.parentElement || parent.getRootNode().host) {
+        if (parent === area) return true;
+        if (Element.prototype.matches.call(parent, boundary)) return false;
+      }
+      return false;
+    };
+    const peers = cssCandidates(${JSON.stringify(parts.join(' > '))}).filter(node => inArea(node) && matchesButton(node) && visibleOf(node));
+    return peers.length ? peers : hiddenPosition;
+  }`;
+}
+
+export function hasExactClickSubject(locator: Locator): boolean {
+  return hasScopedExactText(locator) || hasLongExactCaption(locator) || hasRecordedButtonPosition(locator);
+}
+
+/** Resolve once per inspection, using the same action subject for pointer hits and their picture. */
+export function exactClickOperationSource(locator: Locator, operation: string): string {
+  if (!hasLongExactCaption(locator)) return elementOperationSource(locator, operation, { scopedExactText: true, visibleButton: true });
+  return `(() => {
+    const loc = ${JSON.stringify(locator)};
+    ${DISCLOSURE_SUMMARY_SOURCE}
+    ${READ_HELPERS}
+    ${RENDERED_TEXT_SOURCE}
+    ${LONG_CAPTION_SUBJECT_SOURCE}
+    const el = subject;
+    ${operation}
+  })()`;
+}
+
+/** Resolve once in the renderer, then run a fixed internal operation on that exact element. */
+export function elementOperationSource(locator: Locator, operation: string, options?: {
+  requireUnique?: boolean; scopedExactText?: boolean; readRenderedText?: boolean; visibleButton?: boolean; visibleSemanticOnly?: boolean;
+  includeEditContextOwner?: boolean;
+}): string {
+  const exact = options?.scopedExactText && hasScopedExactText(locator);
+  return `(() => {
+    const loc = ${JSON.stringify(locator ?? {})};
+    const requireUnique = ${options?.requireUnique === true};
+    ${collectRootsSource()}
+    ${DISCLOSURE_SUMMARY_SOURCE}
+    ${READ_HELPERS}
+    ${exact || options?.readRenderedText ? RENDERED_TEXT_SOURCE : ''}
+    if (!['role','name','text','testId','css','xpath'].some(key => loc[key] !== undefined && loc[key] !== '')) {
+      throw new Error('LOCATOR_EMPTY: 需要元素定位');
+    }
+    let el = null;
+    let useFormName = false;
+    const matchText = (actual, wanted) => loc.textExact ? actual === wanted : actual.includes(wanted);
+    const matchesIdentity = node => {
+      if (loc.testId !== undefined && node.getAttribute('data-testid') !== loc.testId) return false;
+      if (loc.role !== undefined && roleOf(node) !== loc.role) return false;
+      if (loc.name !== undefined) {
+        const name = nameOf(node);
+        if (useFormName && name) return false;
+        if (!matchText(useFormName ? node.getAttribute('name') || '' : name, loc.name)) return false;
+      }
+      if (loc.text !== undefined && !matchText(${exact ? 'renderedTextOf' : 'textOf'}(node), loc.text)) return false;
+      return true;
+    };
+    const cssCandidates = ${cssCandidatesSource(false)};
+    const matchingCssCandidates = ${hasRecordedButtonPosition(locator) ? recordedButtonCandidatesSource(locator, options?.visibleButton === true) : `() => {
+      const candidates = cssCandidates(loc.css);
+      // Older CSS paths can stand alone; a scoped exact label must still identify even a single candidate.
+      return ${exact ? 'candidates.filter(node => visibleOf(node) && matchesIdentity(node))'
+        : 'candidates.length > 1 ? candidates.filter(matchesIdentity) : candidates'};
+    }`};
+    if (loc.xpath) {
+      const xpath = loc.xpath.startsWith('xpath=') ? loc.xpath.slice(6) : loc.xpath;
+      if (requireUnique) {
+        const matches = document.evaluate(xpath, document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
+        if (matches.snapshotLength > 1) throw new Error('LOCATOR_AMBIGUOUS: XPath 匹配多个元素');
+        el = matches.snapshotItem(0);
+      } else {
+        el = document.evaluate(xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
+      }
+    } else if (loc.css) {
+      const matches = matchingCssCandidates();
+      if (matches.length > 1) throw new Error('LOCATOR_AMBIGUOUS: CSS 匹配多个元素');
+      el = matches[0] || null;
+    } else {
+      const findMatch = (selector) => {
+        let found = null;
+        for (const root of roots) for (const candidate of root.querySelectorAll(selector)) {
+          if (!matchesIdentity(candidate)${options?.visibleSemanticOnly ? options.includeEditContextOwner
+            ? ' || !(visibleOf(candidate) || editContextVisualOwnerOf(candidate))' : ' || !visibleOf(candidate)' : ''}) continue;
+          if (!requireUnique) return candidate;
+          if (found) throw new Error('LOCATOR_AMBIGUOUS: 语义定位匹配多个元素');
+          found = candidate;
+        }
+        return found;
+      };
+      el = findMatch('*');
+      // Old name-only locators may use a form key. A genuine accessible name always takes priority.
+      if (!el && loc.name && loc.role === undefined) {
+        useFormName = true;
+        el = findMatch('[name]');
+      }
+    }
+    const visualStateOf = (node) => {
+      const rect = node.getBoundingClientRect();
+      const owner = editContextVisualOwnerOf(node);
+      if (!owner) return { rect, visible: visibleOf(node) };
+
+      // Certify a single actual host before borrowing its editor region. Ordinary query rules stay unchanged.
+      let candidates;
+      if (loc.xpath) {
+        const xpath = loc.xpath.startsWith('xpath=') ? loc.xpath.slice(6) : loc.xpath;
+        const result = document.evaluate(xpath, document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
+        candidates = Array.from({ length: result.snapshotLength }, (_, i) => result.snapshotItem(i));
+      } else if (loc.css) {
+        candidates = matchingCssCandidates();
+      } else {
+        candidates = roots.flatMap(root => [...root.querySelectorAll('*')].filter(matchesIdentity));
+      }
+      const unique = new Set(candidates);
+      if (unique.size !== 1 || !unique.has(node)) return { rect, visible: false };
+      return { rect: owner.getBoundingClientRect(), visible: true };
+    };
+    ${operation}
+  })()`;
+}
+
+/** Return serialized real element state instead of guessing CSS/XPath from snapshot tags. */
+export function readElementSource(locator: Locator): string {
+  return elementOperationSource(locator, `
+    if (!el || el.nodeType !== 1) return null;
+    const visual = visualStateOf(el);
+    const rect = visual.rect;
+    return {
+      role: roleOf(el), name: nameOf(el), text: textOf(el), tag: el.tagName.toLowerCase(),
+      testId: el.getAttribute('data-testid') || undefined,
+      enabled: !el.disabled && el.getAttribute('aria-disabled') !== 'true', visible: visual.visible,
+      rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height }
+    };
+  `, { scopedExactText: true });
+}
+
+/** A missing DOM target is an observation. Keep it distinct from a legacy adapter without this read. */
+export function readElementTextSource(locator: Locator): string {
+  return elementOperationSource(locator, `
+    return { renderedText: el?.nodeType === 1 ? renderedTextOf(el) : null };
+  `, { scopedExactText: true, readRenderedText: true });
+}
+
+/** Read page text including open shadow roots, beyond the interactive snapshot's text limit. */
+export const READ_PAGE_TEXT_SOURCE = `(() => {
+  ${RENDERED_TEXT_SOURCE}
+  return renderedTextOf(document.body || document.documentElement);
+})()`;
+
+/** Enumerate the current target's interactive slice using the same identities as element queries. */
+export const SNAPSHOT_COLLECT = `(() => {
+  // Keep the preview within its existing UTF-16 budget without splitting the last code point.
+  const textPreview = text => {
+    const limit = 200;
+    const end = text.codePointAt(limit - 1) > 0xffff ? limit - 1 : limit;
+    return text.slice(0, end);
+  };
+  const selector = 'a,button,input,select,textarea,[role],[data-testid],[contenteditable="true"],[contenteditable=""]';
+  ${CLICK_HANDLER_SOURCE}
+  ${DISCLOSURE_SUMMARY_SOURCE}
+  const candidatesByRoot = new Map();
+  ${collectRootsSource(`
+    // A callable DOM handler identifies a candidate, without inventing a semantic role or probing its action.
+    if (Element.prototype.matches.call(el, selector) || isDisclosureSummary(el) || hasClickHandler(el)) {
+      if (!candidatesByRoot.has(roots[i])) candidatesByRoot.set(roots[i], []);
+      candidatesByRoot.get(roots[i]).push(el);
+    }
+  `)}
+  ${READ_HELPERS}
+  const out = [];
+  for (const root of roots) {
+    // Resolve each native label once instead of searching all labels for every control.
+    const labelsByControl = new Map();
+    for (const label of root.querySelectorAll('label')) {
+      const control = label.control;
+      if (!control) continue;
+      if (!labelsByControl.has(control)) labelsByControl.set(control, []);
+      labelsByControl.get(control).push(label);
+    }
+    for (const el of candidatesByRoot.get(root) || []) {
+      const rect = el.getBoundingClientRect();
+      // Enumeration already holds the exact host. Its own ancestor chain is the only possible source of a box.
+      const owner = rect.width === 0 ? editContextVisualOwnerOf(el) : null;
+      const box = owner ? owner.getBoundingClientRect() : rect;
+      out.push({
+        role: roleOf(el), name: nameOf(el, labelsByControl) || undefined,
+        text: textPreview((el.innerText || el.textContent || '').trim()),
+        tag: el.tagName.toLowerCase(), testId: el.getAttribute('data-testid') || undefined,
+        enabled: !el.disabled, visible: !!owner || snapshotVisible(el, rect),
+        rect: { x: box.left, y: box.top, width: box.width, height: box.height },
+      });
+    }
+  }
+  return out;
+
+  function snapshotVisible(el, rect) {
+    if (rect.width <= 0 || rect.height <= 0) return false;
+    if (el.getAttribute('aria-hidden') === 'true' || el.hasAttribute('inert')) return false;
+    if (typeof el.checkVisibility === 'function') {
+      try { return el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }); }
+      catch (_) { return true; }
+    }
+    const style = getComputedStyle(el);
+    return style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0';
+  }
+})()`;

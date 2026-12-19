@@ -7,15 +7,16 @@
 
 import { WebSocketServer, type WebSocket } from 'ws';
 import type { IncomingMessage } from 'node:http';
-import { PlaywrightCdpAdapter } from '../cdp/adapter';
-import type { CdpAdapter, VisualRect } from '../cdp/adapter';
-import type { StepProgress } from '../executor/executor';
+import { PlaywrightCdpAdapter, readTargetSnapshot } from '../cdp/adapter';
 import type { UiKernel } from './shell';
+import type { SharedRun } from '../session/shared-state';
 import type { Script, Locator } from '../types/step';
-import { STEP_TYPES, CONTROL_KINDS } from '../types/step';
-import { importScript as loadScriptJson, stepTypeErrorMessage } from '../script/io';
+import { validateScript, validateRunnableScript } from '../script/validate';
+import { importScript as loadScriptJson } from '../script/io';
+import { KernelSession } from '../session/kernel-session';
+import type { KernelAdapter, RunSceneOptions } from '../session/kernel-adapter';
 
-type RpcReq = { id: number; method: keyof UiKernel | 'loadScript'; args: unknown[] };
+type RpcReq = { id: number; method: keyof UiKernel | 'loadScript' | 'session.state' | 'refreshTargets' | 'snapshotTarget'; args: unknown[] };
 type RpcRes = { id: number; ok: true; result?: unknown } | { id: number; ok: false; error: string };
 /** 服务端主动推送消息（非请求/响应），用于录制增量事件、运行进度等。 */
 type WsEvent = { type: 'event'; event: string; data: unknown };
@@ -42,92 +43,10 @@ export function sanitizeArgs(args: unknown[]): unknown[] {
   return (args ?? []).map((a) => (a === null ? undefined : a));
 }
 
-// 校验用集合从 types/step.ts 的运行时常量派生（单一真相源）：
-// 新增 StepType / ControlKind 时只改 types/step.ts 一处，此处自动跟随，不会漂移。
-const STEP_TYPE_SET: ReadonlySet<string> = new Set<string>(STEP_TYPES);
-const CONTROL_KIND_SET: ReadonlySet<string> = new Set<string>(CONTROL_KINDS);
+const describeValue = (v: unknown): string => v === null ? 'null' : typeof v;
 
-const describeValue = (v: unknown): string =>
-  v === null ? 'null' : v === undefined ? 'undefined' : typeof v;
-
-/**
- * 递归校验单个步骤节点。`path` 形如 `steps[1].children[0]`，用于把错误定位到具体坏数据。
- *
- * 为何要递归到 children：`steps:[null]` 与 `children:[null]` 是**同源缺陷** ——
- * 执行器 runNode 递归调度 children 时同样读 `child.control`，
- * 只补顶层等于治症不治因（可运行性审查第 3→4 轮正是被这一层复发打回）。
- */
-function assertStepNode(node: unknown, path: string): void {
-  if (node == null || typeof node !== 'object') {
-    throw new Error(`playback 的 script.${path} 不是合法 step 对象（实际: ${describeValue(node)}）`);
-  }
-  const s = node as Record<string, unknown>;
-
-  // id 必须是字符串：进度事件以 stepId 为键回传给 UI，非字符串会让 UI 匹配不到步骤，
-  // 表现为"运行了但状态不更新"，同属静默失效。
-  if (typeof s.id !== 'string' || s.id === '') {
-    throw new Error(`playback 的 script.${path}.id 必须是非空字符串（实际: ${describeValue(s.id)}）`);
-  }
-
-  // type 必须在已知集合内：未知 type 会一路流到 invokeAction 才崩在动作分发层。
-  // 措辞与映射提示用 script/io.ts 的共享函数（导入期同一个），不在此另写一份 ——
-  // 否则两边文案会漂移，Agent 在导入期和执行期看到的是两套说法。
-  if (typeof s.type !== 'string' || !STEP_TYPE_SET.has(s.type)) {
-    throw new Error(`playback 的 script.${stepTypeErrorMessage(path, s.type)}`);
-  }
-
-  // control 可省略（叶子步骤）；给了就必须是合法控制结构。
-  // 未知 kind 会被 runNode 的 switch 静默跳过 —— 步骤"看起来通过了"其实没执行，比崩溃更危险。
-  if (s.control !== undefined) {
-    const ctrl = s.control;
-    if (ctrl === null || typeof ctrl !== 'object') {
-      throw new Error(
-        `playback 的 script.${path}.control 必须是对象（实际: ${describeValue(ctrl)}）`,
-      );
-    }
-    const kind = (ctrl as { kind?: unknown }).kind;
-    if (typeof kind !== 'string' || !CONTROL_KIND_SET.has(kind)) {
-      throw new Error(
-        `playback 的 script.${path}.control.kind 不是已知控制流类型（实际: ${String(kind)}）；` +
-        `合法值: ${CONTROL_KINDS.join('/')}`,
-      );
-    }
-  }
-
-  // children 可省略；给了就必须是数组，且每个元素递归合法。
-  if (s.children !== undefined) {
-    if (!Array.isArray(s.children)) {
-      throw new Error(
-        `playback 的 script.${path}.children 必须是数组（实际: ${describeValue(s.children)}）`,
-      );
-    }
-    for (let j = 0; j < s.children.length; j++) {
-      assertStepNode(s.children[j], `${path}.children[${j}]`);
-    }
-  }
-}
-
-/**
- * 校验跨 WS 送来的 script 可被执行（§4.1 清单 1）。
- *
- * 不加此校验时：`adapter.playback(null)` → `runScript` 读 `null.steps` 抛 TypeError
- * → 被 `runCli` catch 吞成 `{ ok:false, failedStepId:undefined }`
- * → UI 弹"运行中断于步骤:(未知)"，问题被静默掩盖、无从排查。
- * 故在桥边界（不可信 JSON 的唯一入口）一次性递归收口，并回带路径的明确错误。
- */
-export function assertRunnableScript(v: unknown): Script {
-  if (v == null || typeof v !== 'object') {
-    throw new Error(`playback 需要 script 对象，实际收到: ${describeValue(v)}`);
-  }
-  const steps = (v as { steps?: unknown }).steps;
-  if (!Array.isArray(steps)) {
-    throw new Error('playback 的 script.steps 必须是数组');
-  }
-  for (let i = 0; i < steps.length; i++) {
-    assertStepNode(steps[i], `steps[${i}]`);
-  }
-  return v as Script;
-}
+// Share the same whole-script preflight as CLI and direct executor entry.
+export const assertRunnableScript = validateRunnableScript;
 
 /**
  * 解析 loadScript 入参（对象或 JSON 字符串）。
@@ -139,41 +58,39 @@ export function parseLoadScriptArg(raw: unknown): Script {
   if (typeof v !== 'object') {
     throw new Error(`loadScript 需要 script 对象或 JSON 字符串（实际: ${describeValue(raw)}）`);
   }
-  return loadScriptJson(JSON.stringify(v));
+  return validateScript(v);
 }
 
 /** 桥端所需的 adapter 能力（DIP：桥只依赖此抽象，不绑定 Playwright 实现）。 */
-export type BridgeAdapter = CdpAdapter & {
-  screenshot(opts?: unknown): Promise<Buffer>;
-  locateVisual(loc: Locator): Promise<VisualRect>;
-  startRecording(onEvent?: (ev: unknown) => void): void;
-  stopRecording(): Promise<unknown[]>;
-  startPick(onPick: (locator: Locator) => void): void;
-  cancelPick(): void;
-  playback(script: Script, onStep?: StepProgress, fromStepId?: string): Promise<{ ok: boolean; failedStepId?: string }>;
-};
+export type BridgeAdapter = KernelAdapter;
 
 /** 单步截图参数（浏览器侧随 playback 一并送来；必须 JSON 可序列化）。 */
-export type StepShot = { highlight?: Locator; target?: string };
+export type StepShot = RunSceneOptions;
 
-/**
- * 逐步高亮截图：有 locator 时先画框再拍，无 locator 拍整页（wait / 整页 textContains 属这类）。
- * 返回 base64 字符串（事件载荷走 pushEvent，不能用 Node Buffer）；失败返回 undefined ——
- * 截图是辅助能力，拍不到不能中断运行，也不能让浏览器侧拿一张假图充数。
- */
-async function captureStepShot(
-  adapter: BridgeAdapter,
-  plan?: StepShot | null,
-): Promise<string | undefined> {
-  try {
-    const opts = plan ?? {};
-    const buf = opts.highlight || opts.target
-      ? await adapter.screenshot({ highlight: opts.highlight, target: opts.target })
-      : await adapter.screenshot();
-    return Buffer.isBuffer(buf) ? buf.toString('base64') : undefined;
-  } catch {
-    return undefined;
+function isObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** 第三个参数兼容 MCP 选项和工作台截图计划。步骤 ID 也可能叫 kind 或 includeProgress。 */
+function playbackOptions(raw: unknown): {
+  kind?: SharedRun['kind']; includeProgress?: boolean; plan?: Map<string, StepShot>;
+} {
+  if (!isObject(raw)) return {};
+  const { kind, includeProgress } = raw;
+  if ((kind !== undefined && !isObject(kind)) || (includeProgress !== undefined && !isObject(includeProgress))) {
+    if (kind !== undefined && kind !== 'script' && kind !== 'probe') throw new Error('playback.kind 必须为 script 或 probe');
+    if (includeProgress !== undefined && typeof includeProgress !== 'boolean') throw new Error('includeProgress 必须为布尔值');
+    return { kind, includeProgress };
   }
+  const plan = new Map<string, StepShot>();
+  for (const [id, entry] of Object.entries(raw)) {
+    if (!isObject(entry)) continue;
+    const { target, highlight } = entry;
+    if (target !== undefined && typeof target !== 'string') continue;
+    if (highlight !== undefined && !isObject(highlight)) continue;
+    plan.set(id, { target, highlight });
+  }
+  return { plan };
 }
 
 /**
@@ -191,31 +108,60 @@ export function attachKernelBridge(
   // 直接赋值（不用 as unknown as 强转）：若将来 BridgeAdapter 收窄而
   // PlaywrightCdpAdapter 未跟上，此处会**编译期报错**，而非被强转静默掩盖。
   adapter: BridgeAdapter = new PlaywrightCdpAdapter(),
-): { close: () => Promise<void>; loadScript: (raw: unknown) => Script } {
-  let connected = false;
+): { close: () => Promise<void>; loadScript: (raw: unknown) => Script; getState: () => import('../session/shared-state').SessionSnapshot } {
   const clients = new Set<WebSocket>();
 
   const wss = new WebSocketServer({ noServer: true });
+  let recordingOwner: WebSocket | undefined;
+  let pickingOwner: WebSocket | undefined;
+  let captureEpoch = 0;
 
   /** 向所有已连接客户端广播服务端事件（录制增量 / 运行进度）。 */
   const pushEvent = (event: string, data: unknown) => {
+    if (event === 'session-state' && (data as { connected?: boolean }).connected === false) {
+      // The adapter has ended capture on CDP loss; retired clients no longer own a later session.
+      recordingOwner = undefined;
+      pickingOwner = undefined;
+      captureEpoch += 1;
+    }
     const msg: WsEvent = { type: 'event', event, data };
     const payload = JSON.stringify(msg);
     for (const c of clients) {
       if (c.readyState === c.OPEN) c.send(payload);
     }
   };
+  const session = new KernelSession(adapter, pushEvent);
 
   server.on('upgrade', (req: IncomingMessage, socket, head) => {
     if (req.url === '/kernel-ws') {
+      const origin = req.headers.origin;
+      if (origin) {
+        try { if (new URL(origin).host !== req.headers.host) { socket.destroy(); return; } }
+        catch { socket.destroy(); return; }
+      }
       wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
     }
   });
 
   wss.on('connection', (ws: WebSocket) => {
     clients.add(ws);
+    ws.send(JSON.stringify({ type: 'event', event: 'session-state', data: session.state }));
     ws.on('error', () => { /* 单连接错误不应影响 server 进程 */ });
-    ws.on('close', () => clients.delete(ws));
+    ws.on('close', () => {
+      clients.delete(ws);
+      if (pickingOwner === ws) {
+        captureEpoch += 1;
+        pickingOwner = undefined; adapter.cancelPick(); session.state.mode = 'idle'; session.publish();
+      }
+      if (recordingOwner === ws) {
+        recordingOwner = undefined;
+        const epoch = ++captureEpoch;
+        void adapter.stopRecording().catch(() => {}).finally(() => {
+          if (epoch !== captureEpoch || session.state.mode !== 'recording') return;
+          session.state.mode = 'idle'; session.publish();
+        });
+      }
+    });
     ws.on('message', async (raw: Buffer) => {
       let req: RpcReq;
       try {
@@ -228,44 +174,69 @@ export function attachKernelBridge(
       };
       try {
         const method = req.method;
+        if (method === 'session.state') { send({ id: req.id, ok: true, result: session.state }); return; }
+        if (method === 'refreshTargets') {
+          const list = session.state.connected && session.state.mode === 'idle' && adapter.refreshTargets ? await adapter.refreshTargets() : adapter.listTargets();
+          if (JSON.stringify(session.state.targets) !== JSON.stringify(list)) { session.state.targets = list; session.publish(); }
+          send({ id: req.id, ok: true, result: list }); return;
+        }
         // connect 需真连；其余直接转发到 adapter 实例。
         if (method === 'connect') {
           const opts = (req.args[0] as { port?: number }) ?? {};
-          await adapter.connect({ ...opts, port: opts.port ?? port });
-          connected = true;
+          if (opts.port === undefined && !(opts as { appPath?: string }).appPath && session.state.connected) { send({ id: req.id, ok: true }); return; }
+          // The standard default stays implicit, allowing the adapter to discover the actual endpoint.
+          await adapter.connect(opts.port === undefined && port !== 9222 ? { ...opts, port } : opts);
+          session.state.connected = true; session.publish();
           send({ id: req.id, ok: true, result: undefined });
           return;
         }
         if (method === 'disconnect') {
           await adapter.disconnect();
-          connected = false;
+          session.state.connected = false; session.publish();
           send({ id: req.id, ok: true, result: undefined });
           return;
         }
         if (method === 'startRecording') {
+          session.assertIdle();
+          const epoch = ++captureEpoch;
           // 注册实时回调：录制中每捕获一个交互即广播给所有客户端（边操作边长步骤）。
-          adapter.startRecording((ev) => pushEvent('recording', ev));
+          adapter.startRecording((ev) => { if (epoch === captureEpoch) pushEvent('recording', ev); });
+          recordingOwner = ws;
+          session.state.mode = 'recording'; session.publish();
           send({ id: req.id, ok: true, result: undefined });
           return;
         }
         if (method === 'startPick') {
+          session.assertIdle();
+          const epoch = ++captureEpoch;
+          let finished = false;
           // 点选子模式（spec §2.3）：命中后把完整 locator 经 'pick' 事件推给浏览器端，
           // 由 UiShell 写回当前编辑步骤的 assertion.locator / control.condition.locator。
-          adapter.startPick((locator) => pushEvent('pick', { locator }));
+          adapter.startPick((locator, targetId) => {
+            if (epoch !== captureEpoch) return;
+            finished = true; captureEpoch += 1;
+            pickingOwner = undefined; session.state.mode = 'idle'; pushEvent('pick', { locator, targetId }); session.publish();
+          });
+          if (!finished) { pickingOwner = ws; session.state.mode = 'picking'; }
+          session.publish();
           send({ id: req.id, ok: true, result: undefined });
           return;
         }
         if (method === 'cancelPick') {
+          if (session.state.mode === 'picking') captureEpoch += 1;
           adapter.cancelPick();
+          pickingOwner = undefined;
+          if (session.state.mode === 'picking') session.state.mode = 'idle'; session.publish();
           send({ id: req.id, ok: true, result: undefined });
           return;
         }
         if (method === 'loadScript') {
+          session.assertIdle();
           // 把 Script JSON 推进当前工作台会话（将来 MCP script.open 一行调这里）。
           // 不走 adapter：这是 UI 会话，不是 CDP。校验失败不广播。
           const args = sanitizeArgs(req.args as unknown[]);
           const script = parseLoadScriptArg(args[0]);
-          pushEvent('load-script', script);
+          session.load(script);
           send({ id: req.id, ok: true, result: { ok: true } });
           return;
         }
@@ -279,46 +250,38 @@ export function attachKernelBridge(
           const script = assertRunnableScript(args[0]);
           // fromStepId 可选（第 2 参）；跨 WS 的 undefined 经 JSON 变 null，统一还原。
           const fromStepId = args[1] === null || args[1] === undefined ? undefined : String(args[1]);
-          // 逐步截图计划（第 3 参，可选）：stepId → 截图参数，由浏览器侧按步算好带过来。
-          // 桥端只负责"在正确的时机拍"，不自己猜该高亮哪个元素 —— 那是 UI 的真相源。
-          // 客户端送来的可能是任意 JSON：非对象一律当"没有计划"，不让坏数据进到截图参数里。
-          const raw = args[2];
-          const shotPlan = (
-            raw !== null && typeof raw === 'object' ? raw : {}
-          ) as Record<string, StepShot | undefined>;
-          const res = await adapter.playback(
-            script,
-            // 高亮截图的补拍时机就在这里：running 上报**先**把这一张拍完，执行器才放行执行该步
-            // （executor 会 await running 上报）。若改成浏览器侧收到事件后再异步补拍，
-            // 截图请求会和该步的点击/输入赛跑，真机上往往拍到执行**之后**的画面 ——
-            // 那时这一步要操作的元素可能已经变了或没了，框必然画不上，且全程静默不报错。
-            async (stepId, status) => {
-              if (status !== 'running') {
-                pushEvent('step-progress', { stepId, status });
-                return;
-              }
-              // 没有该步的计划就不拍：老调用方（不带计划）行为完全不变，也不做无谓的截图。
-              const plan = shotPlan[stepId];
-              const shot = plan === undefined ? undefined : await captureStepShot(adapter, plan);
-              pushEvent(
-                'step-progress',
-                shot === undefined ? { stepId, status } : { stepId, status, shot },
-              );
-            },
-            fromStepId,
-          );
+          const { kind, includeProgress, plan } = playbackOptions(args[2]);
+          const res = await session.playback(script, fromStepId, kind, includeProgress, plan);
           send({ id: req.id, ok: true, result: res });
           return;
         }
+        // A second client must not mutate the active run's target or inject extra input around the lock.
+        if (method === 'snapshotTarget') {
+          session.assertIdle();
+          if (!Array.isArray(req.args) || req.args.length !== 1) throw new Error('snapshotTarget 需要一个目标界面 ID');
+          // Other clients can change the shared UI selection outside a legacy adapter's read queue.
+          if (!adapter.snapshotTarget) throw new Error('工作台适配器不支持绑定目标读取快照');
+          const nodes = await readTargetSnapshot(adapter, req.args[0]);
+          send({ id: req.id, ok: true, result: nodes });
+          return;
+        }
+        if (['click', 'fill', 'select', 'hover', 'selectTarget', 'eval'].includes(method)) session.assertIdle();
+        const publicMethods = ['listTargets', 'refreshTargets', 'selectTarget', 'click', 'fill', 'select', 'hover', 'wait', 'eval', 'snapshot', 'query', 'pageText', 'screenshot', 'locateVisual', 'stopRecording', 'lastRecordingCoverage'];
+        if (!publicMethods.includes(method)) throw new Error(`未知方法: ${String(method)}`);
         const fn = (adapter as unknown as Record<string, (...a: unknown[]) => unknown>)[method];
         if (typeof fn !== 'function') {
           send({ id: req.id, ok: false, error: `未知方法: ${String(method)}` });
           return;
         }
         let result: unknown;
+        const epoch = captureEpoch;
         try {
+          if (method === 'stopRecording' && session.state.mode !== 'idle' && session.state.mode !== 'recording') session.assertIdle();
           // WS 边界兜底：null 入参还原为 undefined，避免服务端默认参数失效（§4.1）。
           result = await fn.apply(adapter, sanitizeArgs(req.args as unknown[]));
+          if (method === 'stopRecording' && epoch === captureEpoch && session.state.mode !== 'running') {
+            captureEpoch += 1; recordingOwner = undefined; session.state.mode = 'idle'; session.publish();
+          }
         } catch (err) {
           send({ id: req.id, ok: false, error: (err as Error).message });
           return;
@@ -334,13 +297,17 @@ export function attachKernelBridge(
   });
 
   return {
+    getState: () => session.state,
     close: () => new Promise<void>((resolve) => {
+      session.dispose();
+      for (const client of clients) client.terminate();
       wss.close(() => resolve());
     }),
     /** 进程内入口：将来 MCP `script.open` = 这一行。工作台导入按钮仍保留。 */
     loadScript: (raw: unknown): Script => {
+      session.assertIdle();
       const script = parseLoadScriptArg(raw);
-      pushEvent('load-script', script);
+      session.load(script);
       return script;
     },
   };

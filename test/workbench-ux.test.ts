@@ -72,10 +72,18 @@ function click(el: Element | null, opts: { ctrl?: boolean } = {}) {
 }
 
 function dragNode(from: Element, to: Element) {
-  from.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, clientX: 8, clientY: 8, buttons: 1 }));
-  from.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: 20, clientY: 20, buttons: 1 }));
-  to.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: 24, clientY: 90, buttons: 1 }));
-  to.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, clientX: 24, clientY: 90 }));
+  // jsdom has no layout; explicit nonzero boxes make this an unambiguous upper-half drop.
+  const box = (top: number): DOMRect => ({ left: 20, top, width: 180, height: 40, right: 200, bottom: top + 40, x: 20, y: top, toJSON() {} } as DOMRect);
+  from.getBoundingClientRect = () => box(120);
+  to.getBoundingClientRect = () => box(40);
+  from.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, clientX: 110, clientY: 140, buttons: 1 }));
+  from.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: 120, clientY: 130, buttons: 1 }));
+  to.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: 110, clientY: 50, buttons: 1 }));
+  const line = document.querySelector<HTMLElement>('[data-drop-line]');
+  expect(to.classList.contains('is-drop-target')).toBe(true);
+  expect(line?.hidden).toBe(false);
+  expect(line?.style.top).toBe('40px');
+  to.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, clientX: 110, clientY: 50 }));
 }
 
 describe('原子组不显示拆包', () => {
@@ -171,17 +179,15 @@ describe('CFG 拖拽调序（含组内）', () => {
     expect(document.querySelector('[data-drop-line]')).toBeNull();
   });
 
-  it('顶层：把 a 拖到 c 上，顺序变成 b,a,c 或 a 插到 c 前', () => {
+  it('顶层：落点位于 c 上边缘，把 a 插到 c 前得到 b,a,c', () => {
     const kernel = makeKernel();
     const { shell, mount } = boot(kernel);
     const a = mount.querySelector('[data-cfg-node="a"]')!;
     const c = mount.querySelector('[data-cfg-node="c"]')!;
     dragNode(a, c);
     const ids = shell.getScript().steps.map((s) => s.id);
-    expect(ids).toContain('a');
-    expect(ids).toContain('b');
-    expect(ids).toContain('c');
-    expect(ids.indexOf('a')).not.toBe(0);
+    expect(ids).toEqual(['b', 'a', 'c']);
+    expect([...mount.querySelectorAll('[data-cfg-node]')].map(node => node.getAttribute('data-cfg-node'))).toEqual(ids);
   });
 
   it('组内：打包后拖子节点调序', () => {

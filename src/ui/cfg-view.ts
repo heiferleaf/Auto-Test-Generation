@@ -13,7 +13,7 @@
 // 渲染路径崩了会白屏，故防御而非抛错——与桥边界递归校验同族。
 
 import type { Script, Step, StepType, ControlKind } from '../types/step';
-import { CONTROL_KINDS } from '../types/step';
+import { CONTROL_KINDS, isLeafStep } from '../types/step';
 
 /**
  * 控制流分发的穷尽性守卫（OCP）—— **编译期报错，运行时降级**。
@@ -143,7 +143,7 @@ function buildNode(step: Step, edges: CfgEdge[]): CfgNode | null {
   if (step == null) return null;
 
   const ctrl = step.control;
-  if (!ctrl || (ctrl.kind === 'sequence' && !(step.children?.length))) {
+  if (!ctrl || isLeafStep(step)) {
     // 叶子，或原子顺序组（一步一组、无 children）：按动作节点画，组名走 control.name。
     return { id: step.id, kind: step.type, children: [], isLeaf: true };
   }
@@ -209,7 +209,7 @@ export function buildCfgGraph(script: Script): CfgGraph {
 // 从 types/step 引入（而非 './shell'）：CfgView 是与列表同级的视图组件，
 // 不应反向依赖编排者 UiShell（架构文档：CfgView 仅依赖 Script/Step 类型）。
 import type { StepRunStatus } from '../types/step';
-import { describeStepBrief, TYPE_LABEL } from './step-label';
+import { compactLabel, describeStepBody, describeAssertion, TYPE_LABEL } from './step-label';
 
 /** 流图画布点阵间距：铺满 pan 世界，不要密成整页钉板。 */
 const CFG_DOT_GAP_PX = 20;
@@ -234,7 +234,9 @@ export type CfgViewOptions = {
   /** 点击节点时上报被点击的 stepId（由外部决定联动，本组件不依赖 UiShell）。 */
   onSelect?: (stepId: string, mods?: { additive?: boolean }) => void;
   /** 拖到另一节点上：同层调序，或丢进 sequence/while（spec §2.6）。 */
-  onReorder?: (dragId: string, dropId: string) => void;
+  onReorder?: (dragId: string, dropId: string, placement?: 'before' | 'after' | 'into') => void;
+  /** 宿主活动锁；同时检查按下与松开，运行开始的竞态不能提交调序。 */
+  canReorder?: () => boolean;
   /** 左键拖框松手后，上报框到的 stepId（spec §2.5 橡皮筋打包）。 */
   onMarquee?: (ids: string[]) => void;
   /** 点 CFG 空白：清框选/浮动打包，避免三个按钮钉在页面上。 */
@@ -257,7 +259,8 @@ export type CfgViewOptions = {
 export class CfgView {
   private mount: HTMLElement;
   private onSelect?: (stepId: string, mods?: { additive?: boolean }) => void;
-  private onReorder?: (dragId: string, dropId: string) => void;
+  private onReorder?: CfgViewOptions['onReorder'];
+  private canReorder?: () => boolean;
   private onMarquee?: (ids: string[]) => void;
   private onBlank?: () => void;
   private onHover?: (stepId: string) => void;
@@ -275,6 +278,7 @@ export class CfgView {
   private dropLine?: HTMLElement;
   /** 指针拖刚结束时吞掉紧随的 click，避免拖完又改选中。 */
   private suppressClick = false;
+  private suppressClickTimer?: ReturnType<typeof setTimeout>;
 
   // ---- B4 规模可读性（spec §2.6.1）：视图态，不入 schema ----
   /** 折叠态：哪些组节点被折叠（仅视图层，D6；脚本数据不变）。 */
@@ -296,6 +300,7 @@ export class CfgView {
     this.mount = opts.mount;
     this.onSelect = opts.onSelect;
     this.onReorder = opts.onReorder;
+    this.canReorder = opts.canReorder;
     this.onMarquee = opts.onMarquee;
     this.onBlank = opts.onBlank;
     this.onHover = opts.onHover;
@@ -404,7 +409,7 @@ export class CfgView {
   }
 
   /** 把 scale/pan 写到当前 cfg 树。跟随时带 260ms 过渡，手势平移立刻跟上。 */
-  private applyTransform(opts?: { animate?: boolean }): void {
+  private applyTransform(opts?: { animate?: boolean; notify?: boolean }): void {
     const tree = this.mount.querySelector('.ui-shell-cfg-tree') as HTMLElement | null;
     if (tree) {
       tree.style.transition = opts?.animate ? 'transform 260ms ease' : 'none';
@@ -416,7 +421,19 @@ export class CfgView {
     }
     this.syncDotField();
     // 浮动钮画在画布上、不跟树一起 scale；平移后要按新的节点盒重放。
-    this.onViewChange?.();
+    if (opts?.notify !== false) this.onViewChange?.();
+  }
+
+  /** 空间不足时把编辑锚点移到画布顶部，为下方浮层留位；不改脚本或缩放。 */
+  panNodeToTop(stepId: string): void {
+    const node = this.nodeEls.get(stepId);
+    if (!node) return;
+    const anchor = node.querySelector(':scope > .ui-shell-cfg-group-head') ?? node;
+    const nr = anchor.getBoundingClientRect(), cr = this.mount.getBoundingClientRect();
+    if (!cr.height || !nr.height) return;
+    this.panY += cr.top + 8 - nr.top;
+    // 外壳正在定位浮层，不能同步再通知它而产生递归定位。
+    this.applyTransform({ notify: false });
   }
 
   /**
@@ -640,7 +657,7 @@ export class CfgView {
     if (!node.isLeaf && !hideSeqChrome) {
       const title = document.createElement('span');
       title.className = 'ui-shell-cfg-label';
-      title.textContent = this.nodeLabel(node);
+      title.textContent = this.groupLabel(node);
       head.appendChild(title);
       const tog = document.createElement('span');
       tog.className = 'ui-shell-cfg-collapse';
@@ -660,7 +677,7 @@ export class CfgView {
       kind.textContent = step ? (TYPE_LABEL[step.type] ?? step.type) : '';
       inner.appendChild(kind);
       const lab = document.createElement('span');
-      lab.className = 'ui-shell-cfg-label';
+      lab.className = 'ui-shell-cfg-label ui-shell-cfg-summary';
       lab.setAttribute('data-locator-text', 'true');
       lab.textContent = ' ' + this.nodeActionText(node);
       inner.appendChild(lab);
@@ -674,6 +691,11 @@ export class CfgView {
       shotHint.setAttribute('data-cfg-shot-hint', 'true');
       shotHint.textContent = SHOT_HINT_NONE;
       inner.appendChild(shotHint);
+      const status = document.createElement('span');
+      status.className = 'ui-shell-cfg-status';
+      status.setAttribute('data-cfg-status-label', 'true');
+      status.textContent = step?.source === 'recorded' ? '已录制' : '未执行';
+      inner.appendChild(status);
       el.appendChild(inner);
     }
 
@@ -749,21 +771,15 @@ export class CfgView {
     return body;
   }
 
-  /** 节点展示文本（叶子用步骤描述，组标注结构类型与循环次数；折叠组附子节点计数）。 */
-  private nodeLabel(node: CfgNode): string {
-    if (node.isLeaf) {
-      const step = this.stepIndex.get(node.id);
-      if (!step) return node.id;
-      const named = step.control?.name?.trim();
-      return named || describeStepBrief(step);
-    }
+  /** Group headers show their decision or repeat count, even when the name is long. */
+  private groupLabel(node: CfgGroupNode): string {
     // 同上：穷尽性 switch，新增控制流类型时编译期报错而非静默标成"顺序 sequence"。
     const kind: ControlKind = node.kind;
     let base: string;
-    const named = this.stepIndex.get(node.id)?.control?.name?.trim();
+    const named = compactLabel(this.stepIndex.get(node.id)?.control?.name?.trim() ?? '');
     switch (kind) {
       case 'while': base = `${named || '循环'} ×${node.loopCount ?? 1}`; break;
-      case 'if': base = named || '选择'; break;
+      case 'if': base = `${named || '选择'} · ${describeAssertion(this.stepIndex.get(node.id)?.control?.condition)}`; break;
       case 'sequence': base = named || '顺序组'; break;
       default:
         // 运行时脏数据：明确显示"未知"，绝不伪装成"顺序 sequence"（那会误导用户）。
@@ -784,9 +800,7 @@ export class CfgView {
   private nodeActionText(node: CfgNode): string {
     const step = this.stepIndex.get(node.id);
     if (!step) return node.id;
-    const brief = describeStepBrief(step);
-    const verb = TYPE_LABEL[step.type] ?? '';
-    return brief.replace(verb, '').trim() || brief;
+    return describeStepBody(step);
   }
 
   private clearDragDecor(): void {
@@ -806,6 +820,13 @@ export class CfgView {
   private bindPointerDrag(mount: HTMLElement): void {
     if (this.delegatedMounts.has(mount) && (mount as HTMLElement & { __cfgDrag?: boolean }).__cfgDrag) return;
     (mount as HTMLElement & { __cfgDrag?: boolean }).__cfgDrag = true;
+    const placementFor = (node: HTMLElement, y: number): 'before' | 'after' | 'into' => {
+      const rect = node.getBoundingClientRect();
+      const kind = node.getAttribute('data-cfg-kind');
+      if (node.getAttribute('data-cfg-seq-in-branch') === 'true') return 'into';
+      if ((kind === 'sequence' || kind === 'while') && y > rect.top + rect.height / 4 && y < rect.bottom - rect.height / 4) return 'into';
+      return y < rect.top + rect.height / 2 ? 'before' : 'after';
+    };
     let startId: string | undefined;
     let startX = 0;
     let startY = 0;
@@ -842,10 +863,12 @@ export class CfgView {
         const r = over.getBoundingClientRect();
         if (this.dropLine) {
           this.dropLine.hidden = false;
-          const before = e.clientY < r.top + r.height / 2;
+          const placement = placementFor(over, e.clientY);
+          this.dropLine.hidden = placement === 'into';
+          if (this.dragGhost) this.dragGhost.textContent = placement === 'into' ? '移入组末尾' : placement === 'before' ? '移动到步骤之前' : '移动到步骤之后';
           this.dropLine.style.left = `${r.left}px`;
           this.dropLine.style.width = `${r.width}px`;
-          this.dropLine.style.top = `${before ? r.top : r.bottom}px`;
+          this.dropLine.style.top = `${placement === 'before' ? r.top : r.bottom}px`;
         }
       } else if (this.dropLine) {
         this.dropLine.hidden = true;
@@ -865,10 +888,19 @@ export class CfgView {
       }
       moving = false;
       this.suppressClick = true;
-      if (dropId && dropId !== from) this.onReorder?.(from, dropId);
+      if (this.suppressClickTimer !== undefined) clearTimeout(this.suppressClickTimer);
+      // 调序会同步重挂画布，浏览器可能不再向旧节点派发 click；抑制只属于本次拖动。
+      this.suppressClickTimer = setTimeout(() => {
+        this.suppressClick = false;
+        this.suppressClickTimer = undefined;
+      }, 0);
+      if (dropId && dropId !== from && this.canReorder?.() !== false) {
+        this.onReorder?.(from, dropId, placementFor(dropEl!, e.clientY));
+      }
     };
     mount.addEventListener('mousedown', (e) => {
-      if (e.button !== 0 || e.altKey) return;
+      if (e.button !== 0 || e.altKey || this.canReorder?.() === false) return;
+      if ((e.target as HTMLElement | null)?.closest('[data-detail],[data-pack-menu],input,select,button')) return;
       const hit = (e.target as HTMLElement | null)?.closest('[data-cfg-node]') as HTMLElement | null;
       if (!hit || !mount.contains(hit)) return;
       if ((e.target as HTMLElement | null)?.closest('[data-cfg-collapse]')) return;
@@ -1060,6 +1092,8 @@ export class CfgView {
     // className 同步运行态 class（保留 is-fail 等以供测试 .className 断言）。
     el.classList.remove('is-pending', 'is-running', 'is-pass', 'is-fail');
     el.classList.add(`is-${status}`);
+    const label = el.querySelector<HTMLElement>('[data-cfg-leaf] > [data-cfg-status-label]');
+    if (label) label.textContent = status === 'pass' ? '✓ 通过' : status === 'fail' ? '× 失败' : status === 'running' ? '执行中' : '未执行';
     if (status === 'running') this.panNodeIntoView(el);
   }
 

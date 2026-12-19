@@ -6,6 +6,7 @@
 
 import type { Script, Step, StepType, Locator, StepSource } from '../types/step';
 import { SCRIPT_SCHEMA } from '../types/step';
+import { hasLocator } from '../script/validate';
 import { isNonActionableName, isNonActionableRole, sanitizeLocator } from './inject';
 
 /** 一次被捕获的用户交互（抽象，与具体事件源解耦）。 */
@@ -58,9 +59,9 @@ export class Recorder {
   }
 
   /** 将单个交互事件转为 Step（实时录制增量生成，避免全量重建）。 */
-  toSingleStep(ev: InteractionEvent): Step {
+  toSingleStep(ev: InteractionEvent, stepId?: string): Step {
     const step: Step = {
-      id: nextId(),
+      id: stepId ?? nextId(),
       type: ev.type,
       source: this.source,
     };
@@ -98,13 +99,12 @@ export function sameFillLocator(a?: Locator, b?: Locator): boolean {
     && (a.xpath ?? null) === (b.xpath ?? null);
 }
 
-/** 空 fill、装饰 role 点击不进脚本（宿主侧兜底，注入层已过滤一轮）。 */
+/** The renderer emits an empty params object for an intentionally unconfigured fill. */
 export function shouldKeepRecordingEvent(ev: InteractionEvent): boolean {
   if (ev.type === 'fill') {
-    const v = ev.params?.value;
-    if (typeof v !== 'string' || v.trim().length === 0) return false;
-    if (v === '__ATG_EMPTY_FILL__') return false;
-    return true;
+    if (typeof ev.params?.value === 'string') return true;
+    return !!ev.params && typeof ev.params === 'object' && !Array.isArray(ev.params)
+      && Object.keys(ev.params).length === 0 && hasLocator(ev.locator);
   }
   if (ev.type === 'click' || ev.type === 'hover' || ev.type === 'select') {
     const role = ev.locator?.role;
@@ -118,7 +118,7 @@ export function shouldKeepRecordingEvent(ev: InteractionEvent): boolean {
 /**
  * 把新事件并入已推送列表（spec §2.2.2）：同一输入框的连续 fill 就地改 value，
  * 不追加。页面内 250ms 缓冲不够，drain 跨窗口仍必须在这一层合并。
- * 空 fill / presentation 点击直接丢弃（返回原数组同一引用，调用方据此跳过 emit）。
+ * 过滤无效事件时保留数组引用，调用方据此跳过 emit。
  */
 export function mergeRecordingEvent(prev: InteractionEvent[], ev: InteractionEvent): InteractionEvent[] {
   if (!shouldKeepRecordingEvent(ev)) return prev;
@@ -127,9 +127,9 @@ export function mergeRecordingEvent(prev: InteractionEvent[], ev: InteractionEve
     : ev;
   if (!shouldKeepRecordingEvent(next)) return prev;
   const last = prev[prev.length - 1];
-  if (next.type === 'fill' && last?.type === 'fill' && sameFillLocator(last.locator, next.locator)) {
+  if (next.type === 'fill' && last?.type === 'fill' && last.target === next.target && sameFillLocator(last.locator, next.locator)) {
     const copy = prev.slice();
-    copy[copy.length - 1] = { ...last, params: { ...last.params, ...next.params } };
+    copy[copy.length - 1] = { ...last, params: next.params };
     return copy;
   }
   return [...prev, next];

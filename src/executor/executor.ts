@@ -2,29 +2,23 @@
 // 设计依据：docs/design/design.md §6；错误需带 stepId，便于 CLI 输出结构化错误（§8-5）。
 
 import type { CdpAdapter } from '../cdp/adapter';
-import type { Script, Step, Locator } from '../types/step';
+import { UnconfirmedClickError } from '../cdp/click-handler';
+import type { Assertion, Script, Step, Locator } from '../types/step';
+import { isLeafStep, isPureTimer } from '../types/step';
 import { runAssertion, AssertionError } from './assert';
 import { invokeAction } from './actions';
 import type { AssertionContext } from '../vision/judge';
+import { withRootRun, withStepTarget } from '../session/run-context';
+import { ScriptError, validateRunnableScript } from '../script/validate';
+import { assertionFailureLocator, snapshotFailureSubject, type FailureSubject } from './failure-context';
 
 /**
  * 逐步进度回调（M3-R3）：叶子步骤开始/结束时上报，供 UI 实时回显与高亮跟随。
  *
  * 为何放在执行器而非 UI 侧传函数给内核：`UiKernel` 会被 WsKernel 跨 WebSocket 实现，
  * 函数无法 JSON 序列化（真机上回调必然丢失）。故进度源必须在 Node 进程内产生，
- * 再由 bridge-server 经单向推送通道下发给浏览器端。详见 CODEBUDDY.md §4.1。
- */
-/**
- * 返回值允许是 Promise，且**只有 `running` 会被 await**（见 runNode）。
- *
- * 为什么必须等：逐步高亮截图挂在 running 上报上（桥端在这一步执行**之前**拍一张）。
- * 不等的话，截图请求会和该步的执行动作赛跑 —— 真机上常常拍到执行**之后**的画面，
- * 那时这一步要操作的元素可能已经变了或没了，高亮框必然画不上，且单测看不出来。
- *
- * 返回类型用 `unknown` 而不是 `void | Promise<void>`：既有调用方里有
- * `(id, st) => seen.push(x)` 这种顺手把回调体写成表达式的写法（返回 number），
- * 收窄成 void 会把它们全打成类型错误 —— 那些写法本身没有错，返回值我们并不关心。
- * 同步回调返回 undefined，`await` 它是无操作，故既有调用方行为完全不变。
+ * 再由 bridge-server 经单向推送通道下发给浏览器端。
+ * 等待异步上报完成，特别是 running 事件的高亮截图必须先于目标操作。
  */
 export type StepProgress = (stepId: string, status: 'running' | 'pass' | 'fail') => unknown;
 
@@ -34,8 +28,7 @@ export type StepProgress = (stepId: string, status: 'running' | 'pass' | 'fail')
  * @param fromStepId 可选「从此处运行」起点（spec §2.7）：按前序跳过该步之前的所有步骤，
  *   从该步（含其子树）起继续执行其后所有兄弟。未传时从头执行（向后兼容）。
  *   语义：前序遍历到该 id 才置 started=true；未 started 的节点整棵跳过、不上报进度。
- *   限制：若 fromStepId 落在 if 未选中分支或不存在，则其本身不执行（无步可跑），不报错。
- * @param ctx 可选宿主注入上下文（如视觉判定函数），透传给断言引擎；不传时行为不变。
+ *   起点不存在或因条件分支未到达时明确失败，不能把空执行当作成功。
  */
 export async function runScript(
   adapter: CdpAdapter,
@@ -44,21 +37,47 @@ export async function runScript(
   fromStepId?: string,
   ctx?: AssertionContext | null,
 ): Promise<void> {
-  // 进度上报是辅助能力：订阅方回调抛错不得中断脚本执行。
-  const report: StepProgress = onStep
-    ? async (id, st) => {
-        try {
-          await onStep(id, st);
-        } catch (err) {
-          console.warn('[executor] 进度回调抛错（已忽略）:', err instanceof Error ? err.message : err);
+  return runScriptWithFailureSubject(adapter, script, onStep, fromStepId, undefined, ctx);
+}
+
+type ExecutionState = {
+  started: boolean;
+  fromStepId?: string;
+  onFailure?: (subject: FailureSubject) => void;
+  failureReported: boolean;
+  ctx: AssertionContext | null;
+};
+
+/** Internal CLI entry: retain the actual failing phase without changing public errors or JSON. */
+export async function runScriptWithFailureSubject(
+  adapter: CdpAdapter,
+  script: Script,
+  onStep?: StepProgress,
+  fromStepId?: string,
+  onFailure?: (subject: FailureSubject) => void,
+  ctx?: AssertionContext | null,
+): Promise<void> {
+  validateRunnableScript(script, fromStepId);
+  return withRootRun(adapter, async () => {
+    // 进度上报是辅助能力：订阅方回调抛错不得中断脚本执行。
+    const report: StepProgress = onStep
+      ? async (id, st) => {
+          try {
+            await onStep(id, st);
+          } catch (err) {
+            console.warn('[executor] 进度回调抛错（已忽略）:', err instanceof Error ? err.message : err);
+          }
         }
-      }
-    : () => {};
-  // started：未指定 fromStepId 时一开始就执行；指定后等到前序命中该 id 才开始。
-  const state = { started: fromStepId === undefined, fromStepId };
-  for (const step of script.steps) {
-    await runNode(adapter, step, report, state, ctx ?? null);
-  }
+      : () => {};
+    // started：未指定 fromStepId 时一开始就执行；指定后等到前序命中该 id 才开始。
+    const state: ExecutionState = {
+      started: fromStepId === undefined, fromStepId, onFailure, failureReported: false, ctx: ctx ?? null,
+    };
+    for (const step of script.steps) {
+      await runNode(adapter, step, report, state);
+    }
+    if (!state.started) throw new ScriptError(`fromStepId ${fromStepId} 未到达（分支未选择或循环未进入）`);
+  });
 }
 
 /**
@@ -85,13 +104,7 @@ function childrenOf(node: Step): Step[] {
   return children;
 }
 
-async function runNode(
-  adapter: CdpAdapter,
-  node: Step,
-  onStep: StepProgress,
-  state: { started: boolean; fromStepId?: string },
-  ctx?: AssertionContext | null,
-): Promise<void> {
+async function runNode(adapter: CdpAdapter, node: Step, onStep: StepProgress, state: ExecutionState): Promise<void> {
   // 「从此处运行」：命中起点 id（叶或组）即置 started；此后该节点及其后序节点正常执行。
   // 关键：未 started 时不能整棵跳过控制节点 —— fromStepId 可能在组内，
   //   故对 sequence/while 仍需下钻寻找起点，仅在叶子处 gate 执行。
@@ -100,48 +113,54 @@ async function runNode(
   const ctrl = node.control;
   // 叶子，或「原子顺序组」（spec §2.5：一步默认就是一个组，control.sequence 且无 children）：
   // 节点自身仍是可执行动作，不能当成空 sequence 跳过，否则录制步全部不跑。
-  const atomicGroup = ctrl?.kind === 'sequence' && !(node.children?.length);
-  if (!ctrl || atomicGroup) {
+  if (isLeafStep(node)) {
     // 叶子：未到起点则跳过（不执行、不上报进度）。
     if (!state.started) return;
-    // 必须 await：这一步的高亮截图挂在 running 上报上，拍完才允许动靶机。
     await onStep(node.id, 'running');
     try {
-      await runStep(adapter, node, ctx ?? null);
+      await withStepTarget(adapter, node.target, !isPureTimer(node), async () => {
+        await runStep(adapter, node, state);
+        await onStep(node.id, 'pass');
+      });
     } catch (err) {
-      onStep(node.id, 'fail');
-      throw err;
+      // A binding failure happens before runStep can report its own action/condition phase.
+      recordFailure(state, node, 'target');
+      await onStep(node.id, 'fail');
+      throw withStepContext(err, node.id);
     }
-    onStep(node.id, 'pass');
     return;
   }
+  if (!ctrl) return;
   switch (ctrl.kind) {
     case 'sequence':
       for (const child of childrenOf(node)) {
-        await runNode(adapter, child, onStep, state, ctx);
+        await runNode(adapter, child, onStep, state);
       }
       break;
     case 'if': {
       // 未 started 且起点不在本 if 子树时，整棵跳过 —— 避免无谓地求值条件（副作用/可能失败）。
       if (!state.started && state.fromStepId && !containsId(node, state.fromStepId)) break;
       // 求值条件前先标 running：snapshot/定位可能很慢，不能让「运行全部」看起来没反应。
-      // 同样要 await：选择组条件的高亮截图也挂在这一次上报上。
       if (state.started) await onStep(node.id, 'running');
+      let phase: FailureSubject['phase'] = 'target';
+      let locator: Locator | undefined;
       try {
-        const result = ctrl.condition
-          ? await runAssertion(adapter, ctrl.condition, ctx ?? null)
-          : { passed: true };
-        if (state.started) onStep(node.id, 'pass');
+        const result = await withStepTarget(adapter, node.target, true, async () => {
+          if (node.target !== undefined) await adapter.selectTarget(node.target);
+          phase = 'branch-condition';
+          locator = assertionFailureLocator(ctrl.condition);
+          const condition = ctrl.condition ? await runAssertion(adapter, ctrl.condition, state.ctx) : { passed: true };
+          if (state.started) await onStep(node.id, 'pass');
+          return condition;
+        });
         const branches = childrenOf(node);
         // children[0]=then, children[1]=else
         const chosen = result.passed ? branches[0] : branches[1];
-        if (chosen) await runNode(adapter, chosen, onStep, state, ctx);
+        if (chosen) await runNode(adapter, chosen, onStep, state);
       } catch (err) {
-        if (state.started) onStep(node.id, 'fail');
-        if (err instanceof AssertionError) throw err;
-        const wrapped = new Error(`step ${node.id} failed: ${(err as Error).message}`);
-        (wrapped as Error & { stepId?: string }).stepId = node.id;
-        throw wrapped;
+        recordFailure(state, node, phase, locator);
+        if (state.started) await onStep(node.id, 'fail');
+        throw withStepContext(err, node.id);
       }
       break;
     }
@@ -153,7 +172,7 @@ async function runNode(
       //   一旦 started，后续每一轮整轮执行（含起点之前的步）。循环+fromStepId 不强求严格语义。
       for (let i = 0; i < count; i++) {
         for (const child of children) {
-          await runNode(adapter, child, onStep, state, ctx);
+          await runNode(adapter, child, onStep, state);
         }
       }
       break;
@@ -170,43 +189,67 @@ function containsId(node: Step, id: string): boolean {
   return false;
 }
 
-async function runStep(
-  adapter: CdpAdapter,
-  step: Step,
-  ctx?: AssertionContext | null,
-): Promise<void> {
-  // 多窗口：切换到指定目标。
-  if (step.target !== undefined) {
-    adapter.selectTarget(step.target);
+/** Standalone assertions and action postconditions share the same judge and failure details. */
+async function checkExpectation(adapter: CdpAdapter, id: string, assertion: Assertion, state: ExecutionState): Promise<void> {
+  const result = await runAssertion(adapter, assertion, state.ctx);
+  if (!result.passed) {
+    const why = result.reason ? `（${result.reason}）` : '';
+    throw new AssertionError(id, `断言失败 @ step ${id}: ${assertion.kind}${why}`);
   }
+}
 
+async function runStep(adapter: CdpAdapter, step: Step, state: ExecutionState): Promise<void> {
+  let phase: FailureSubject['phase'] = 'target';
+  let locator: Locator | undefined;
   try {
-    // assert 类型或带 expect 的步骤走断言引擎。
-    if (step.type === 'assert' || step.expect) {
+    // Target selection is part of the step, so a disappeared target retains the same failure id.
+    if (step.target !== undefined) await adapter.selectTarget(step.target);
+
+    if (step.type === 'assert') {
       const assertion = step.expect ?? step.params?.assertion;
+      phase = 'assertion';
+      locator = assertionFailureLocator(assertion);
       if (!assertion) {
         throw new AssertionError(step.id, `步骤 ${step.id} 缺少断言内容`);
       }
-      const result = await runAssertion(adapter, assertion, ctx ?? null);
-      if (!result.passed) {
-        // reason 是判定者给的人读依据（尤其视觉判定）；带上它，避免只看到 kind 不知道为什么失败。
-        const why = result.reason ? `（${result.reason}）` : '';
-        throw new AssertionError(step.id, `断言失败 @ step ${step.id}: ${assertion.kind}${why}`);
-      }
+      await checkExpectation(adapter, step.id, assertion, state);
       return;
     }
 
-    // 其余类型映射到 adapter 调用。
-    await invokeAction(adapter, step as Step & { type: Exclude<Step['type'], 'assert'> }, ctx ?? null);
-  } catch (err) {
-    // adapter 抛出的普通 Error 不带 stepId；统一附加上下文，供 CLI 报告 failedStepId。
-    if (err instanceof AssertionError) {
-      throw err;
+    // Dispatch once before observing the result. A failing postcondition must never resubmit an action.
+    phase = step.type === 'waitUntil' ? 'wait-condition' : 'action';
+    locator = step.type === 'waitUntil' ? assertionFailureLocator(step.params?.assertion) : step.locator;
+    await invokeAction(adapter, step as Step & { type: Exclude<Step['type'], 'assert'> }, state.ctx);
+    if (step.expect) {
+      phase = 'postcondition';
+      locator = assertionFailureLocator(step.expect);
+      await checkExpectation(adapter, step.id, step.expect, state);
     }
-    const wrapped = new Error(`step ${step.id} failed: ${(err as Error).message}`);
-    (wrapped as Error & { stepId?: string }).stepId = step.id;
-    throw wrapped;
+  } catch (err) {
+    recordFailure(state, step, err instanceof UnconfirmedClickError ? 'click-acknowledgement' : phase, locator);
+    throw withStepContext(err, step.id);
   }
+}
+
+/** The first failure is the innermost executed one; surrounding groups cannot replace its object. */
+function recordFailure(state: ExecutionState, step: Step, phase: FailureSubject['phase'], locator?: Locator): void {
+  if (state.failureReported) return;
+  state.failureReported = true;
+  try {
+    state.onFailure?.(snapshotFailureSubject({ stepId: step.id, phase, target: step.target, locator }));
+  } catch (error) {
+    // Diagnostic consumers must not change the original execution error or cause chain.
+    console.warn('[executor] 失败主题回调抛错（已忽略）:', error instanceof Error ? error.message : error);
+  }
+}
+
+/** Preserve the innermost failing step instead of replacing it with a surrounding branch id. */
+function withStepContext(error: unknown, stepId: string): Error {
+  if (error instanceof Error && typeof (error as { stepId?: unknown }).stepId === 'string') return error;
+  const message = error instanceof Error ? error.message : String(error);
+  const wrapped = new Error(`step ${stepId} failed: ${message}`, { cause: error });
+  (wrapped as Error & { stepId: string }).stepId = stepId;
+  return wrapped;
 }
 
 export { AssertionError };

@@ -94,11 +94,23 @@ describe('修复点 1：画不上必须带原因，不再静默', () => {
     const btn = document.createElement('button');
     btn.setAttribute('aria-label', '保存');
     document.body.appendChild(btn);
+    stubRect(btn, 10, 20, 64, 24);
 
     expect(paint({ name: '保存' }).ok).toBe(true);
     expect(hitElement()).toBe(btn);
 
     new Function(`return ${HIGHLIGHT_CLEAR}`)();
+    expect(document.getElementById('__atgHl')).toBeNull();
+    expect(hitElement()).toBeNull();
+  });
+
+  it.each([[0, 24], [64, 0]])('命中零尺寸元素 %d × %d 时拒绝画框并返回原因', (width, height) => {
+    const btn = document.createElement('button');
+    btn.id = 'collapsed';
+    document.body.appendChild(btn);
+    stubRect(btn, 10, 20, width, height);
+
+    expect(paint({ css: '#collapsed' })).toMatchObject({ ok: false, reason: expect.stringMatching(/\S/) });
     expect(document.getElementById('__atgHl')).toBeNull();
     expect(hitElement()).toBeNull();
   });
@@ -127,6 +139,8 @@ describe('修复点 2：执行能过 ⇒ 高亮画得出（本轮核心不变式
     btn.textContent = '发送';
     other.appendChild(btn);
     document.body.appendChild(other);
+    stubRect(other, 0, 0, 320, 180);
+    stubRect(btn, 10, 20, 64, 24);
     return btn;
   }
 
@@ -217,6 +231,8 @@ describe('修复点 3：包含匹配不再命中祖先', () => {
     exact.setAttribute('aria-label', '发送');
     document.body.appendChild(loose); // 文档序在前，包含匹配会先撞上它
     document.body.appendChild(exact);
+    stubRect(loose, 10, 20, 96, 24);
+    stubRect(exact, 10, 60, 64, 24);
 
     expect(paint({ name: '发送' }).ok).toBe(true);
     expect(hitElement()).toBe(exact);
@@ -257,6 +273,8 @@ describe('修复点 3：包含匹配不再命中祖先', () => {
     wrapB.appendChild(b);
     document.body.appendChild(wrapA);
     document.body.appendChild(wrapB);
+    stubRect(a, 10, 20, 64, 24);
+    stubRect(b, 10, 60, 64, 24);
 
     const res = paint({ name: '发送' });
 
@@ -274,6 +292,7 @@ describe('修复点 4 附带：shadow root 里的元素也能画（拿不到就�
     const btn = document.createElement('button');
     btn.setAttribute('aria-label', '阴影里的按钮');
     shadow.appendChild(btn);
+    stubRect(btn, 10, 20, 96, 24);
 
     const res = paint({ name: '阴影里的按钮' });
 

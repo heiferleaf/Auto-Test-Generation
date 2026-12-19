@@ -35,7 +35,10 @@ class DemoKernel implements UiKernel {
   async snapshot() { return []; }
   async pageText() { return null; }
   async query() { return undefined; }
-  async screenshot() { return Buffer.from('demo'); }
+  async screenshot() {
+    // Match WsKernel's browser-safe base64 representation, with an actual PNG for the image stage.
+    return 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jV1sAAAAASUVORK5CYII=' as unknown as Buffer;
+  }
   async locateVisual(_l: Locator) {
     return { x: 40, y: 60, width: 120, height: 36, visible: true, inViewport: true };
   }
@@ -118,12 +121,16 @@ function boot() {
   // 显式 demo：提示为模拟，不连真机。
   if (demo) {
     shell.setBanner('演示模式（显式 ?demo=1）：内置示例内核，操作为模拟，不驱动真实软件。', true);
+    void shell.connect().then(() => {
+      shell.setBanner('演示模式（显式 ?demo=1）：内置示例内核，操作为模拟，不驱动真实软件。', true);
+    });
   } else {
     // 默认连真机：连接成功后不刷实时画面；截图跟步骤走。
     // 失败 → 降级：顶部红条提示，但面板仍可手动插入/编辑步骤（操作不下发）。
-    shell.connect({ port: cdpPort })
+    shell.connect(new URLSearchParams(location.search).has('cdp') ? { port: cdpPort } : undefined)
       .then(() => { refreshHeader(); })
       .catch((e) => {
+        if (!mount.isConnected) return; // A delayed bridge rejection belongs to the closed workbench.
         // 不用 alert（jsdom/无头环境无实现，且不符合 spec 交互）；以横幅提示替代。
         console.error('[UiShell] 连接靶机失败:', e instanceof Error ? e.message : e);
         shell.setBanner(`未连接靶机：调试端口 ${cdpPort} 及自动探测的本机 /json 均无 DevTools。请先用启动脚本打开靶机。当前面板仅可手动插入/编辑步骤。`);

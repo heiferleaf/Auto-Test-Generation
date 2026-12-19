@@ -1,0 +1,143 @@
+{
+  "oracle": "Literal source samples; 8-to-16 equality uses sample16 == sample8*257, without rounding",
+  "valid": [
+    {
+      "name": "rgba16-red256.png",
+      "width": 1,
+      "height": 1,
+      "bitDepth": 16,
+      "rgbaSamples": [
+        [
+          256,
+          0,
+          0,
+          65535
+        ]
+      ]
+    },
+    {
+      "name": "rgba16-red257.png",
+      "width": 1,
+      "height": 1,
+      "bitDepth": 16,
+      "rgbaSamples": [
+        [
+          257,
+          0,
+          0,
+          65535
+        ]
+      ]
+    },
+    {
+      "name": "rgba16-alpha256.png",
+      "width": 1,
+      "height": 1,
+      "bitDepth": 16,
+      "rgbaSamples": [
+        [
+          65535,
+          0,
+          0,
+          256
+        ]
+      ]
+    },
+    {
+      "name": "rgba16-alpha257.png",
+      "width": 1,
+      "height": 1,
+      "bitDepth": 16,
+      "rgbaSamples": [
+        [
+          65535,
+          0,
+          0,
+          257
+        ]
+      ]
+    },
+    {
+      "name": "rgba8-red1.png",
+      "width": 1,
+      "height": 1,
+      "bitDepth": 8,
+      "rgbaSamples": [
+        [
+          1,
+          0,
+          0,
+          255
+        ]
+      ]
+    },
+    {
+      "name": "rgba16-red2x1.png",
+      "width": 2,
+      "height": 1,
+      "bitDepth": 16,
+      "rgbaSamples": [
+        [
+          65535,
+          0,
+          0,
+          65535
+        ],
+        [
+          65535,
+          0,
+          0,
+          65535
+        ]
+      ]
+    },
+    {
+      "name": "rgba8-midtone.png",
+      "width": 1,
+      "height": 1,
+      "bitDepth": 8,
+      "rgbaSamples": [
+        [
+          128,
+          64,
+          3,
+          255
+        ]
+      ]
+    },
+    {
+      "name": "rgba16-midtone.png",
+      "width": 1,
+      "height": 1,
+      "bitDepth": 16,
+      "rgbaSamples": [
+        [
+          32896,
+          16448,
+          771,
+          65535
+        ]
+      ]
+    },
+    {
+      "name": "consecutive-IDAT.png",
+      "width": 2,
+      "height": 1,
+      "bitDepth": 8,
+      "rgbaSamples": [
+        [
+          255,
+          0,
+          0,
+          255
+        ],
+        [
+          255,
+          0,
+          0,
+          255
+        ]
+      ]
+    }
+  ]
+}

@@ -88,6 +88,28 @@ function makeDeps(over: Partial<McpDeps> = {}): McpDeps & { loadScript: ReturnTy
   return { ...base, ...over } as McpDeps & { loadScript: ReturnType<typeof vi.fn> };
 }
 
+describe('actions.execute_steps preserves the requested starting step', () => {
+  it.each([
+    { label: 'omitted', args: {}, success: true, expected: ['#first', '#second', '#last'] },
+    { label: 'null', args: { fromStepId: null }, success: true, expected: ['#first', '#second', '#last'] },
+    { label: 'empty', args: { fromStepId: '' }, success: false, expected: [] },
+    { label: 'whitespace', args: { fromStepId: ' \t ' }, success: false, expected: [] },
+    { label: 'unknown', args: { fromStepId: 'missing' }, success: false, expected: [] },
+    { label: 'exact padded ID', args: { fromStepId: ' approve ' }, success: true, expected: ['#second', '#last'] },
+  ])('$label', async ({ args, success, expected }) => {
+    const delivered: string[] = [];
+    const adapter = stubAdapter({ async click(locator) { delivered.push(locator.css!); } });
+    const script = sampleScript([
+      { id: 'approve', type: 'click', source: 'agent', locator: { css: '#first' } },
+      { id: ' approve ', type: 'click', source: 'agent', locator: { css: '#second' } },
+      { id: 'finish', type: 'click', source: 'agent', locator: { css: '#last' } },
+    ]);
+    const reply = await dispatchTool('actions.execute_steps', { script, ...args }, makeDeps({ adapter }));
+    expect.soft(delivered).toEqual(expected);
+    expect(reply.ok && (reply.data as { ok: boolean }).ok).toBe(success);
+  });
+});
+
 describe('JSON 边界：null 入参', () => {
   it('app.list_targets 对 null args 当空对象，刷新后返回 page+webview', async () => {
     const deps = makeDeps();
@@ -140,8 +162,7 @@ describe('嵌套页面：list_targets + snapshot(target) + click(target)', () =>
     const deps = makeDeps();
     const r = await dispatchTool('page.snapshot', { targetId: 'wv-chat' }, deps);
     expect(r.ok).toBe(true);
-    expect(callsOf(deps)).toContain('select:wv-chat');
-    expect(callsOf(deps)).toContain('snapshot');
+    expect(callsOf(deps)).toEqual(['refresh', 'select:wv-chat', 'snapshot']);
   });
 
   it('page.click 把 target 写进一步脚本，由执行器 selectTarget', async () => {
@@ -151,8 +172,7 @@ describe('嵌套页面：list_targets + snapshot(target) + click(target)', () =>
       targetId: 'wv-chat',
     }, deps);
     expect(r.ok).toBe(true);
-    expect(callsOf(deps)).toContain('select:wv-chat');
-    expect(callsOf(deps)).toContain('click');
+    expect(callsOf(deps).filter(call => call.startsWith('select:') || call === 'click')).toEqual(['select:wv-chat', 'click']);
   });
 });
 
@@ -241,7 +261,10 @@ describe('waitUntil textContains', () => {
       },
     }]);
     const r = await dispatchTool('actions.execute_steps', { script }, deps);
-    expect(r.ok).toBe(true);
+    expect(r).toMatchObject({ ok: true, data: { ok: true } });
+    script.steps[0].params = { timeoutMs: 0, assertion: { kind: 'textContains', value: 'missing' } };
+    const failed = await dispatchTool('actions.execute_steps', { script }, deps);
+    expect(failed).toMatchObject({ ok: true, data: { ok: false, failedStepId: 'w1' } });
   });
 });
 

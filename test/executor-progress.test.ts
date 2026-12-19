@@ -150,15 +150,16 @@ describe('runNode 坏子节点守卫（双保险）', () => {
     await expect(runScript(adapter, scriptOf([seq]))).rejects.not.toThrow(/Cannot read propert/);
   });
 
-  it('runCli 遇到坏子节点时返回 ok:false（不崩进程）', async () => {
+  it('runCli 在连接前拒绝坏子节点并保留明确原因', async () => {
     const adapter = makeStubAdapter();
     const seq: Step = {
       id: 'seq', type: 'wait', source: 'manual',
       control: { kind: 'sequence' },
       children: [null as unknown as Step],
     };
-    const res = await runCli({ adapter, script: scriptOf([seq]) });
-    expect(res.ok).toBe(false);
+    const connect = vi.spyOn(adapter, 'connect');
+    await expect(runCli({ adapter, script: scriptOf([seq]) })).rejects.toThrow(/seq.*step|step.*seq/);
+    expect(connect).not.toHaveBeenCalled();
   });
 });
 

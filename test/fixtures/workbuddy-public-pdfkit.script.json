@@ -1,0 +1,271 @@
+{
+  "schema": "electron-auto-test/step/v2",
+  "app": {
+    "name": "WorkBuddy",
+    "version": "5.11.3"
+  },
+  "steps": [
+    {
+      "id": "inspect-public-pdfkit",
+      "type": "wait",
+      "source": "agent",
+      "control": {
+        "kind": "sequence",
+        "name": "查看腾讯文档 PDFKit 的用途、版本与示例并返回新建任务"
+      },
+      "meta": {
+        "note": "前置为新建任务页已选中、编辑框可见且可打开在线公开技能目录。搜索词只填入技能搜索框。详情检查绑定 PDFKit 弹窗。"
+      },
+      "children": [
+        {
+          "id": "start-new-task",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "xpath": "//button[@role='tab' and normalize-space(.)='新建任务' and @aria-selected='true' and not(//*[@role='dialog' and contains(.,'腾讯文档 PDFKit')])]"
+              }
+            },
+            "timeoutMs": 12000
+          }
+        },
+        {
+          "id": "start-composer",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "css": "[role='textbox'][contenteditable='true']"
+              }
+            },
+            "timeoutMs": 12000
+          }
+        },
+        {
+          "id": "open-directory",
+          "type": "click",
+          "source": "agent",
+          "locator": {
+            "role": "tab",
+            "name": "专家·技能·连接器"
+          }
+        },
+        {
+          "id": "find-skills-menu-item",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "xpath": "//li[@role='menuitem' and normalize-space(.)='技能']"
+              }
+            },
+            "timeoutMs": 12000
+          }
+        },
+        {
+          "id": "choose-skills",
+          "type": "click",
+          "source": "agent",
+          "locator": {
+            "xpath": "//li[@role='menuitem' and normalize-space(.)='技能']"
+          }
+        },
+        {
+          "id": "find-skills-search",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "css": "input[placeholder='搜索技能']"
+              }
+            },
+            "timeoutMs": 12000
+          }
+        },
+        {
+          "id": "search-pdfkit",
+          "type": "fill",
+          "source": "agent",
+          "locator": {
+            "css": "input[placeholder='搜索技能']"
+          },
+          "params": {
+            "value": "腾讯文档 PDFKit"
+          }
+        },
+        {
+          "id": "find-unique-pdfkit",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "xpath": "//*[not(*) and normalize-space(.)='腾讯文档 PDFKit'][count(//*[not(*) and normalize-space(.)='腾讯文档 PDFKit'])=1]"
+              }
+            },
+            "timeoutMs": 12000
+          }
+        },
+        {
+          "id": "open-pdfkit-details",
+          "type": "click",
+          "source": "agent",
+          "locator": {
+            "xpath": "//*[not(*) and normalize-space(.)='腾讯文档 PDFKit'][count(//*[not(*) and normalize-space(.)='腾讯文档 PDFKit'])=1]"
+          }
+        },
+        {
+          "id": "see-pdfkit-dialog",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "xpath": "//*[@role='dialog' and contains(.,'腾讯文档 PDFKit')]"
+              }
+            },
+            "timeoutMs": 12000
+          }
+        },
+        {
+          "id": "check-purpose",
+          "type": "assert",
+          "source": "agent",
+          "expect": {
+            "kind": "textContains",
+            "locator": {
+              "xpath": "//*[@role='dialog' and contains(.,'腾讯文档 PDFKit')]"
+            },
+            "value": "PDF全能工具箱，覆盖阅读分析、自然语言编辑、格式转换、表单处理、加密签名、OCR、IR等全场景"
+          }
+        },
+        {
+          "id": "check-version",
+          "type": "assert",
+          "source": "agent",
+          "expect": {
+            "kind": "textContains",
+            "locator": {
+              "xpath": "//*[@role='dialog' and contains(.,'腾讯文档 PDFKit')]"
+            },
+            "value": "v1.0.1"
+          }
+        },
+        {
+          "id": "check-examples-heading",
+          "type": "assert",
+          "source": "agent",
+          "expect": {
+            "kind": "textContains",
+            "locator": {
+              "xpath": "//*[@role='dialog' and contains(.,'腾讯文档 PDFKit')]"
+            },
+            "value": "试试这样用"
+          }
+        },
+        {
+          "id": "check-convert-example",
+          "type": "assert",
+          "source": "agent",
+          "expect": {
+            "kind": "textContains",
+            "locator": {
+              "xpath": "//*[@role='dialog' and contains(.,'腾讯文档 PDFKit')]"
+            },
+            "value": "帮我把这份 PDF 转成 Word"
+          }
+        },
+        {
+          "id": "check-extract-example",
+          "type": "assert",
+          "source": "agent",
+          "expect": {
+            "kind": "textContains",
+            "locator": {
+              "xpath": "//*[@role='dialog' and contains(.,'腾讯文档 PDFKit')]"
+            },
+            "value": "提取这个 PDF 里的所有表格数据"
+          }
+        },
+        {
+          "id": "check-merge-example",
+          "type": "assert",
+          "source": "agent",
+          "expect": {
+            "kind": "textContains",
+            "locator": {
+              "xpath": "//*[@role='dialog' and contains(.,'腾讯文档 PDFKit')]"
+            },
+            "value": "把这两个 PDF 合并成一个，加上页码和水印"
+          }
+        },
+        {
+          "id": "close-pdfkit-details",
+          "type": "click",
+          "source": "agent",
+          "locator": {
+            "xpath": "//*[@role='dialog' and contains(.,'腾讯文档 PDFKit')]//button[@aria-label='Close' or @title='Close']"
+          }
+        },
+        {
+          "id": "clear-skills-search",
+          "type": "fill",
+          "source": "agent",
+          "locator": {
+            "css": "input[placeholder='搜索技能']"
+          },
+          "params": {
+            "value": ""
+          }
+        },
+        {
+          "id": "return-new-task",
+          "type": "click",
+          "source": "agent",
+          "locator": {
+            "role": "tab",
+            "name": "新建任务"
+          }
+        },
+        {
+          "id": "verify-new-task-selected",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "xpath": "//button[@role='tab' and normalize-space(.)='新建任务' and @aria-selected='true' and not(//*[@role='dialog' and contains(.,'腾讯文档 PDFKit')])]"
+              }
+            },
+            "timeoutMs": 12000
+          }
+        },
+        {
+          "id": "verify-composer-visible",
+          "type": "waitUntil",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "css": "[role='textbox'][contenteditable='true']"
+              }
+            },
+            "timeoutMs": 12000
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -1,27 +1,40 @@
 // @vitest-environment jsdom
-// 回归：Playwright page.evaluate 不能把录制注入脚本包成 (() => (expr))()。
-// RECORD_INJECT 是两段 IIFE 语句；放进括号表达式会 SyntaxError。
-// 旧实现把错误吞在 injectRecorderIntoTargets 的 .catch 里，表现为
-// 「开始录制后在靶机操作没有任何步骤」（page 目标走 Playwright evaluate）。
-
+import type { Frame, Page } from 'playwright';
 import { describe, it, expect } from 'vitest';
-import { RECORD_INJECT, RECORD_DRAIN, PICK_INJECT, asPlaywrightExpression } from '../src/recorder/inject';
+import { PlaywrightFrameTarget, PlaywrightPageTarget } from '../src/cdp/webview-session';
+import { RECORD_INJECT, RECORD_DRAIN, REC_ACTIVE_ON, REC_ACTIVE_OFF, PICK_INJECT, PICK_DRAIN } from '../src/recorder/inject';
+import type { InteractionEvent } from '../src/recorder/recorder';
+import type { Locator } from '../src/types/step';
+import { independentDom } from './helpers/independent-dom';
 
 describe('录制注入脚本必须能作为完整脚本求值', () => {
-  it('包成 (() => (expr))() 会语法错误（这是 page 目标录制失败的根因）', () => {
-    expect(() => new Function(`return (() => (${RECORD_INJECT}))()`)()).toThrow(SyntaxError);
-    expect(() => new Function(`return (() => (${PICK_INJECT}))()`)()).toThrow(SyntaxError);
-  });
+  it.each(['page', 'frame'] as const)('%s 目标可录制一次按钮点击，并从一次点选中取回对应控件', async kind => {
+    const dom = independentDom('<button data-testid="record">Record this</button><button data-testid="pick">Pick this</button>');
+    try {
+      // Feed the target's real evaluate output into a fresh renderer so another test cannot supply its listeners.
+      const renderer = { evaluate: async (source: string) => dom.window.eval(source) };
+      const target = kind === 'page'
+        ? new PlaywrightPageTarget('test-page', renderer as Page)
+        : new PlaywrightFrameTarget('test-frame', renderer as Frame);
+      const [recordButton, pickButton] = dom.window.document.querySelectorAll('button');
+      let activations = 0;
+      pickButton.addEventListener('click', () => { activations++; });
+      await target.evaluate(RECORD_INJECT);
+      await target.evaluate(REC_ACTIVE_ON);
+      recordButton.click();
+      const events = await target.evaluate<InteractionEvent[]>(RECORD_DRAIN);
+      expect(events).toMatchObject([{ type: 'click', locator: { testId: 'record' } }]);
+      expect(await target.evaluate(RECORD_DRAIN)).toEqual([]);
+      await target.evaluate(REC_ACTIVE_OFF);
 
-  it('按脚本直接求值（类 Runtime.evaluate / page.evaluate(string)）可以安装监听', () => {
-    expect(() => new Function(RECORD_INJECT)()).not.toThrow();
-    expect(() => new Function(PICK_INJECT)()).not.toThrow();
-  });
-
-  it('RECORD_DRAIN 作为表达式求值仍能返回数组', () => {
-    new Function(RECORD_INJECT)();
-    const buf = new Function(`return (${RECORD_DRAIN})`)();
-    expect(Array.isArray(buf)).toBe(true);
+      await target.evaluate(PICK_INJECT);
+      pickButton.click();
+      expect(await target.evaluate<Locator>(PICK_DRAIN)).toMatchObject({ testId: 'pick' });
+      expect(await target.evaluate(PICK_DRAIN)).toBeNull();
+      expect(activations).toBe(0);
+    } finally {
+      dom.window.close();
+    }
   });
 
   it('contenteditable / role=textbox 的 input 记成 fill', () => {
@@ -35,14 +48,6 @@ describe('录制注入脚本必须能作为完整脚本求值', () => {
     ed.dispatchEvent(new Event('input', { bubbles: true }));
     const buf = new Function(`return (${RECORD_DRAIN})`)() as Array<{ type: string; params?: { value?: string } }>;
     expect(buf.some((e) => e.type === 'fill' && e.params?.value?.includes('hello'))).toBe(true);
-  });
-
-  it('Playwright 表达式模式经 asPlaywrightExpression 能装监听并 drain', () => {
-    const install = asPlaywrightExpression(RECORD_INJECT);
-    expect(() => new Function(`return ${install}`)()).not.toThrow();
-    const drain = asPlaywrightExpression(RECORD_DRAIN);
-    const buf = new Function(`return ${drain}`)();
-    expect(Array.isArray(buf)).toBe(true);
   });
 
   it('open shadow 里的按钮点击会记成 click', () => {
@@ -77,18 +82,21 @@ describe('录制注入脚本必须能作为完整脚本求值', () => {
     expect(buf.some((e) => e.type === 'fill' && e.params?.value?.includes('final'))).toBe(true);
   });
 
-  it('submit 记成 click（StepType 没有 submit，回放才能跑）', () => {
+  it('真实提交控件的 submit 记成 click（StepType 没有 submit，回放才能跑）', () => {
     delete (window as unknown as { __recInstalled?: boolean }).__recInstalled;
     delete (window as unknown as { __atgLocatorHelpers?: boolean }).__atgLocatorHelpers;
     new Function(RECORD_INJECT)();
     const form = document.createElement('form');
     const btn = document.createElement('button');
+    btn.type = 'submit';
     btn.setAttribute('aria-label', 'Send');
     form.appendChild(btn);
     document.body.appendChild(form);
-    form.dispatchEvent(new Event('submit', { bubbles: true }));
-    const buf = new Function(`return (${RECORD_DRAIN})`)() as Array<{ type: string }>;
+    // The native SubmitEvent identifies the activated control; a plain Event cannot represent that activation.
+    form.dispatchEvent(new SubmitEvent('submit', { bubbles: true, cancelable: true, submitter: btn }));
+    const buf = new Function(`return (${RECORD_DRAIN})`)() as Array<{ type: string; locator?: { name?: string } }>;
     expect(buf.some((e) => e.type === 'click')).toBe(true);
+    expect(buf.some((e) => e.type === 'click' && e.locator?.name === 'Send')).toBe(true);
     expect(buf.some((e) => e.type === 'submit')).toBe(false);
   });
 
@@ -98,10 +106,11 @@ describe('录制注入脚本必须能作为完整脚本求值', () => {
     const wrap = document.createElement('div');
     wrap.setAttribute('aria-label', 'notes');
     const ta = document.createElement('textarea');
-    ta.value = 'hello from editor';
     wrap.appendChild(ta);
     document.body.appendChild(wrap);
     new Function(RECORD_INJECT)();
+    ta.focus();
+    ta.value = 'hello from editor';
     ta.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, key: 'a', cancelable: true }));
     const buf = new Function(`return (${RECORD_DRAIN})`)() as Array<{ type: string; params?: { value?: string }; locator?: { name?: string } }>;
     expect(buf.some((e) => e.type === 'fill' && e.params?.value?.includes('hello from editor'))).toBe(true);
@@ -124,10 +133,11 @@ describe('录制注入脚本必须能作为完整脚本求值', () => {
     host.id = 'composer';
     const ta = document.createElement('textarea');
     ta.setAttribute('aria-label', overlay);
-    ta.value = 'hello chat';
     host.appendChild(ta);
     document.body.appendChild(host);
     new Function(RECORD_INJECT)();
+    ta.focus();
+    ta.value = 'hello chat';
     new Function(`return (${RECORD_DRAIN})`)();
     const loc = (window as unknown as { __atgLocOf: (el: Element) => { name?: string; css?: string } }).__atgLocOf(ta);
     expect(loc.name ?? '').not.toMatch(/无法访问编辑器|屏幕阅读器|Shift\+Alt\+F1|not accessible/i);
@@ -158,8 +168,7 @@ describe('录制注入脚本必须能作为完整脚本求值', () => {
     ta.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, key: '!', cancelable: true }));
     const buf = new Function(`return (${RECORD_DRAIN})`)() as Array<{ type: string; params?: { value?: string } }>;
     const fills = buf.filter((e) => e.type === 'fill');
-    expect(fills.length).toBeGreaterThanOrEqual(1);
-    expect(fills[fills.length - 1].params?.value).toBe('hi!');
+    expect(fills.map(event => event.params?.value)).toEqual(['hi!']);
   });
 
   it('空输入框打字：空 fill 丢弃，不成步', () => {
@@ -206,7 +215,7 @@ describe('录制注入脚本必须能作为完整脚本求值', () => {
     new Function(`return (${RECORD_DRAIN})`)();
     deco.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     const buf = new Function(`return (${RECORD_DRAIN})`)() as Array<{ type: string; locator?: { role?: string } }>;
-    expect(buf.some((e) => e.type === 'click' && e.locator?.role === 'presentation')).toBe(false);
+    expect(buf.filter(event => event.type === 'click')).toHaveLength(0);
   });
 
   it('两个 textbox 时 fill 绑到事件目标，不绑页面上另一个框', () => {

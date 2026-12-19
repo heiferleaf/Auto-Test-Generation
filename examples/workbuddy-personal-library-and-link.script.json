@@ -1,0 +1,604 @@
+{
+  "schema": "electron-auto-test/step/v2",
+  "app": {
+    "name": "WorkBuddy",
+    "version": "5.11.3"
+  },
+  "steps": [
+    {
+      "id": "upload-personal-word",
+      "type": "wait",
+      "source": "agent",
+      "control": {
+        "kind": "sequence",
+        "name": "将指定 Word 上传至个人资料库"
+      },
+      "meta": {
+        "note": "前置为本轮唯一的新 Word 已在其合成任务中生成，且尚未上传。用该任务的唯一文件代号绑定 {{CASE_ID}}、用真实主窗绑定 {{HOST_TARGET_ID}}。已上传的案例从资料库核对组续跑。"
+      },
+      "children": [
+        {
+          "id": "open-list-word",
+          "type": "click",
+          "source": "agent",
+          "target": "{{HOST_TARGET_ID}}",
+          "locator": {
+            "role": "button",
+            "name": "查看所有产物"
+          }
+        },
+        {
+          "id": "wait-row-word",
+          "type": "waitUntil",
+          "source": "agent",
+          "target": "{{HOST_TARGET_ID}}",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "xpath": "//div[@role='button' and normalize-space(.)='{{CASE_ID}}-样本室月报.docx']"
+              }
+            },
+            "timeoutMs": 15000
+          }
+        },
+        {
+          "id": "open-word",
+          "type": "click",
+          "source": "agent",
+          "target": "{{HOST_TARGET_ID}}",
+          "locator": {
+            "xpath": "//div[@role='button' and normalize-space(.)='{{CASE_ID}}-样本室月报.docx']"
+          }
+        },
+        {
+          "id": "preview-word",
+          "type": "waitUntil",
+          "source": "agent",
+          "target": "{{HOST_TARGET_ID}}",
+          "params": {
+            "assertion": {
+              "kind": "expr",
+              "value": "Array.from(document.querySelectorAll('[role=\"tab\"][aria-selected=\"true\"]')).some(tab => (tab.title || tab.innerText || '').includes('{{CASE_ID}}-样本室月报.docx'))"
+            },
+            "timeoutMs": 15000
+          }
+        },
+        {
+          "id": "find-cloud-upload",
+          "type": "waitUntil",
+          "target": "{{HOST_TARGET_ID}}",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "role": "button",
+                "name": "将 {{CASE_ID}}-样本室月报.docx 上传到云端",
+                "textExact": true
+              }
+            },
+            "timeoutMs": 10000
+          }
+        },
+        {
+          "id": "open-upload-destinations",
+          "type": "click",
+          "target": "{{HOST_TARGET_ID}}",
+          "source": "agent",
+          "locator": {
+            "role": "button",
+            "name": "将 {{CASE_ID}}-样本室月报.docx 上传到云端",
+            "textExact": true
+          }
+        },
+        {
+          "id": "find-library-destination",
+          "type": "waitUntil",
+          "target": "{{HOST_TARGET_ID}}",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "xpath": "//*[@role='menu']//button[normalize-space(.)='资料库']"
+              }
+            },
+            "timeoutMs": 10000
+          }
+        },
+        {
+          "id": "choose-personal-library",
+          "type": "click",
+          "target": "{{HOST_TARGET_ID}}",
+          "source": "agent",
+          "locator": {
+            "xpath": "//*[@role='menu']//button[normalize-space(.)='资料库']"
+          }
+        }
+      ]
+    },
+    {
+      "id": "find-library-word",
+      "type": "wait",
+      "source": "agent",
+      "control": {
+        "kind": "sequence",
+        "name": "在个人资料库中找回并预览月报"
+      },
+      "meta": {
+        "note": "保留个人资料库样本。选择搜索结果后，用 app.list_targets 找到标题含完整文件名的内置预览页，将其绑定为 {{LIBRARY_PREVIEW_TARGET_ID}}，再从 confirm-library-preview-title 继续。"
+      },
+      "children": [
+        {
+          "id": "enter-library",
+          "type": "click",
+          "target": "{{HOST_TARGET_ID}}",
+          "source": "agent",
+          "locator": {
+            "role": "tab",
+            "name": "资料库",
+            "textExact": true
+          }
+        },
+        {
+          "id": "personal-library-loaded",
+          "type": "waitUntil",
+          "target": "{{HOST_TARGET_ID}}",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "role": "button",
+                "name": "我的资料",
+                "textExact": true
+              }
+            },
+            "timeoutMs": 10000
+          }
+        },
+        {
+          "id": "open-library-search",
+          "type": "click",
+          "target": "{{HOST_TARGET_ID}}",
+          "source": "agent",
+          "locator": {
+            "role": "button",
+            "name": "搜索",
+            "textExact": true
+          }
+        },
+        {
+          "id": "library-search-ready",
+          "type": "waitUntil",
+          "target": "{{HOST_TARGET_ID}}",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "xpath": "//*[@role='dialog']//input[not(@type='file')]"
+              }
+            },
+            "timeoutMs": 10000
+          }
+        },
+        {
+          "id": "search-library-word",
+          "type": "fill",
+          "target": "{{HOST_TARGET_ID}}",
+          "source": "agent",
+          "locator": {
+            "xpath": "//*[@role='dialog']//input[not(@type='file')]"
+          },
+          "params": {
+            "value": "{{CASE_ID}}-样本室月报.docx"
+          }
+        },
+        {
+          "id": "found-library-word",
+          "type": "waitUntil",
+          "target": "{{HOST_TARGET_ID}}",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "xpath": "//*[@role='dialog']//*[@role='option' and contains(normalize-space(.),'{{CASE_ID}}-样本室月报.docx')]"
+              }
+            },
+            "timeoutMs": 10000
+          }
+        },
+        {
+          "id": "preview-library-word",
+          "type": "click",
+          "target": "{{HOST_TARGET_ID}}",
+          "source": "agent",
+          "locator": {
+            "xpath": "//*[@role='dialog']//*[@role='option' and contains(normalize-space(.),'{{CASE_ID}}-样本室月报.docx')]"
+          }
+        },
+        {
+          "id": "confirm-library-preview-title",
+          "type": "waitUntil",
+          "target": "{{LIBRARY_PREVIEW_TARGET_ID}}",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "expr",
+              "value": "document.title.includes('{{CASE_ID}}-样本室月报.docx')"
+            },
+            "timeoutMs": 10000
+          }
+        }
+      ]
+    },
+    {
+      "id": "create-file-link",
+      "type": "wait",
+      "source": "agent",
+      "control": {
+        "kind": "sequence",
+        "name": "从指定 Word 的分享面板复制链接"
+      },
+      "meta": {
+        "note": "用任务的实际标题替换 {{TASK_TITLE}}。确认同名 Word 的选中页签和文件工具栏后打开“发送链接”，只复制一次。"
+      },
+      "children": [
+        {
+          "id": "find-own-task",
+          "type": "waitUntil",
+          "target": "{{HOST_TARGET_ID}}",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "xpath": "//*[@role='button'][.//*[normalize-space(.)='{{TASK_TITLE}}']]"
+              }
+            },
+            "timeoutMs": 10000
+          }
+        },
+        {
+          "id": "return-to-own-task",
+          "type": "click",
+          "target": "{{HOST_TARGET_ID}}",
+          "source": "agent",
+          "locator": {
+            "xpath": "//*[@role='button'][.//*[normalize-space(.)='{{TASK_TITLE}}']]"
+          }
+        },
+        {
+          "id": "wait-for-own-artifacts",
+          "type": "waitUntil",
+          "target": "{{HOST_TARGET_ID}}",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "role": "button",
+                "name": "查看所有产物"
+              }
+            },
+            "timeoutMs": 10000
+          }
+        },
+        {
+          "id": "share-open-list-word",
+          "type": "click",
+          "source": "agent",
+          "target": "{{HOST_TARGET_ID}}",
+          "locator": {
+            "role": "button",
+            "name": "查看所有产物"
+          }
+        },
+        {
+          "id": "share-wait-row-word",
+          "type": "waitUntil",
+          "source": "agent",
+          "target": "{{HOST_TARGET_ID}}",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "xpath": "//div[@role='button' and normalize-space(.)='{{CASE_ID}}-样本室月报.docx']"
+              }
+            },
+            "timeoutMs": 15000
+          }
+        },
+        {
+          "id": "share-open-word",
+          "type": "click",
+          "source": "agent",
+          "target": "{{HOST_TARGET_ID}}",
+          "locator": {
+            "xpath": "//div[@role='button' and normalize-space(.)='{{CASE_ID}}-样本室月报.docx']"
+          }
+        },
+        {
+          "id": "share-preview-word",
+          "type": "waitUntil",
+          "source": "agent",
+          "target": "{{HOST_TARGET_ID}}",
+          "params": {
+            "assertion": {
+              "kind": "expr",
+              "value": "Array.from(document.querySelectorAll('[role=\"tab\"][aria-selected=\"true\"]')).some(tab => (tab.title || tab.innerText || '').includes('{{CASE_ID}}-样本室月报.docx'))"
+            },
+            "timeoutMs": 15000
+          }
+        },
+        {
+          "id": "file-share-toolbar-ready",
+          "type": "waitUntil",
+          "target": "{{HOST_TARGET_ID}}",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "xpath": "//button[@aria-haspopup=\"menu\" and @aria-label=\"分享 {{CASE_ID}}-样本室月报.docx\" and ../..//*[@aria-label=\"保存 {{CASE_ID}}-样本室月报.docx\"]]"
+              }
+            },
+            "timeoutMs": 10000
+          }
+        },
+        {
+          "id": "share-open-share-word",
+          "type": "click",
+          "source": "agent",
+          "target": "{{HOST_TARGET_ID}}",
+          "locator": {
+            "xpath": "//button[@aria-haspopup=\"menu\" and @aria-label=\"分享 {{CASE_ID}}-样本室月报.docx\" and ../..//*[@aria-label=\"保存 {{CASE_ID}}-样本室月报.docx\"]]"
+          }
+        },
+        {
+          "id": "share-share-open-word",
+          "type": "waitUntil",
+          "source": "agent",
+          "target": "{{HOST_TARGET_ID}}",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "xpath": "//button[@aria-haspopup=\"menu\" and @aria-label=\"分享 {{CASE_ID}}-样本室月报.docx\" and ../..//*[@aria-label=\"保存 {{CASE_ID}}-样本室月报.docx\"]][@aria-expanded=\"true\"]"
+              }
+            },
+            "timeoutMs": 15000
+          }
+        },
+        {
+          "id": "file-link-channel-ready",
+          "type": "waitUntil",
+          "target": "{{HOST_TARGET_ID}}",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "xpath": "//*[@role='menu' and @id=//button[@aria-label='分享 {{CASE_ID}}-样本室月报.docx' and @aria-expanded='true']/@aria-controls]//*[@role='menuitem' and starts-with(normalize-space(.),'发送链接')]"
+              }
+            },
+            "timeoutMs": 10000
+          }
+        },
+        {
+          "id": "choose-file-link-once",
+          "type": "click",
+          "target": "{{HOST_TARGET_ID}}",
+          "source": "agent",
+          "locator": {
+            "xpath": "//*[@role='menu' and @id=//button[@aria-label='分享 {{CASE_ID}}-样本室月报.docx' and @aria-expanded='true']/@aria-controls]//*[@role='menuitem' and starts-with(normalize-space(.),'发送链接')]"
+          }
+        },
+        {
+          "id": "own-link-panel-ready",
+          "type": "waitUntil",
+          "target": "{{HOST_TARGET_ID}}",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "xpath": "//button[normalize-space(.)='复制链接']/ancestor::*[not(self::html or self::body) and .//button[@aria-label='关闭'] and .//button[normalize-space(.)='{{CASE_ID}}-样本室月报.docx']][1]//button[normalize-space(.)='复制链接' and not(@disabled)]"
+              }
+            },
+            "timeoutMs": 10000
+          }
+        },
+        {
+          "id": "copy-single-file-link-once",
+          "type": "click",
+          "target": "{{HOST_TARGET_ID}}",
+          "source": "agent",
+          "locator": {
+            "xpath": "//button[normalize-space(.)='复制链接']/ancestor::*[not(self::html or self::body) and .//button[@aria-label='关闭'] and .//button[normalize-space(.)='{{CASE_ID}}-样本室月报.docx']][1]//button[normalize-space(.)='复制链接' and not(@disabled)]"
+          }
+        }
+      ]
+    },
+    {
+      "id": "check-and-revoke-file-link",
+      "type": "wait",
+      "source": "agent",
+      "control": {
+        "kind": "sequence",
+        "name": "在数据管理中复查这份文件的分享记录"
+      },
+      "meta": {
+        "note": "打开设置后，通过 app.list_targets 和 page.snapshot 在唯一含“数据管理”按钮的窗口绑定 {{DATA_MANAGEMENT_TARGET_ID}}。末步要求在“分享的文件”中找到该文件，找不到则停在此步。"
+      },
+      "children": [
+        {
+          "id": "close-own-share-panel",
+          "type": "click",
+          "target": "{{HOST_TARGET_ID}}",
+          "source": "agent",
+          "locator": {
+            "xpath": "//button[normalize-space(.)='复制链接']/ancestor::*[not(self::html or self::body) and .//button[@aria-label='关闭'] and .//button[normalize-space(.)='{{CASE_ID}}-样本室月报.docx']][1]//button[@aria-label='关闭']"
+          }
+        },
+        {
+          "id": "open-account-menu",
+          "type": "click",
+          "target": "{{HOST_TARGET_ID}}",
+          "source": "agent",
+          "locator": {
+            "xpath": "//button[.//img and @aria-haspopup='menu' and ../..//*[@aria-label='消息中心']]"
+          }
+        },
+        {
+          "id": "settings-entry-ready",
+          "type": "waitUntil",
+          "target": "{{HOST_TARGET_ID}}",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "xpath": "//*[self::button or @role='button'][starts-with(normalize-space(.),'设置')]"
+              }
+            },
+            "timeoutMs": 10000
+          }
+        },
+        {
+          "id": "open-settings-for-link",
+          "type": "click",
+          "target": "{{HOST_TARGET_ID}}",
+          "source": "agent",
+          "locator": {
+            "xpath": "//*[self::button or @role='button'][starts-with(normalize-space(.),'设置')]"
+          }
+        },
+        {
+          "id": "data-management-ready",
+          "type": "waitUntil",
+          "target": "{{DATA_MANAGEMENT_TARGET_ID}}",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "role": "button",
+                "name": "数据管理",
+                "textExact": true
+              }
+            },
+            "timeoutMs": 10000
+          }
+        },
+        {
+          "id": "open-data-management",
+          "type": "click",
+          "target": "{{DATA_MANAGEMENT_TARGET_ID}}",
+          "source": "agent",
+          "locator": {
+            "role": "button",
+            "name": "数据管理",
+            "textExact": true
+          }
+        },
+        {
+          "id": "initial-shared-files-loaded",
+          "type": "waitUntil",
+          "target": "{{DATA_MANAGEMENT_TARGET_ID}}",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "expr",
+              "value": "(()=>{const t=[...document.querySelectorAll('[role=tab][aria-selected=true]')].find(e=>e.innerText.trim()==='分享的文件');const panels=[...document.querySelectorAll('[role=tabpanel]')].filter(p=>p.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}));if(!t||panels.length!==1)return false;return panels[0].innerText.trim().length>0})()"
+            },
+            "timeoutMs": 10000
+          }
+        },
+        {
+          "id": "leave-link-management-before-refresh",
+          "type": "click",
+          "target": "{{DATA_MANAGEMENT_TARGET_ID}}",
+          "source": "agent",
+          "locator": {
+            "role": "button",
+            "name": "通用",
+            "textExact": true
+          }
+        },
+        {
+          "id": "can-reopen-management",
+          "type": "waitUntil",
+          "target": "{{DATA_MANAGEMENT_TARGET_ID}}",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "role": "button",
+                "name": "数据管理",
+                "textExact": true
+              }
+            },
+            "timeoutMs": 10000
+          }
+        },
+        {
+          "id": "reenter-link-management",
+          "type": "click",
+          "target": "{{DATA_MANAGEMENT_TARGET_ID}}",
+          "source": "agent",
+          "locator": {
+            "role": "button",
+            "name": "数据管理",
+            "textExact": true
+          }
+        },
+        {
+          "id": "shared-files-tab-ready",
+          "type": "waitUntil",
+          "target": "{{DATA_MANAGEMENT_TARGET_ID}}",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "xpath": "//*[@role='tab' and @aria-selected='true' and normalize-space(.)='分享的文件']"
+              }
+            },
+            "timeoutMs": 10000
+          }
+        },
+        {
+          "id": "refreshed-share-list-loaded",
+          "type": "waitUntil",
+          "target": "{{DATA_MANAGEMENT_TARGET_ID}}",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "expr",
+              "value": "(()=>{const t=[...document.querySelectorAll('[role=tab][aria-selected=true]')].find(e=>e.innerText.trim()==='分享的文件');const panels=[...document.querySelectorAll('[role=tabpanel]')].filter(p=>p.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}));if(!t||panels.length!==1)return false;return panels[0].innerText.trim().length>0})()"
+            },
+            "timeoutMs": 10000
+          }
+        },
+        {
+          "id": "require-owned-record-for-revocation",
+          "type": "waitUntil",
+          "target": "{{DATA_MANAGEMENT_TARGET_ID}}",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "expr",
+              "value": "(()=>{const t=[...document.querySelectorAll('[role=tab][aria-selected=true]')].find(e=>e.innerText.trim()==='分享的文件');const panels=[...document.querySelectorAll('[role=tabpanel]')].filter(p=>p.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}));if(!t||panels.length!==1)return false;return [...panels[0].querySelectorAll('*')].filter(e=>e.childElementCount===0&&e.innerText?.trim()==='{{CASE_ID}}-样本室月报.docx'&&e.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})).length===1})()"
+            },
+            "timeoutMs": 10000
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -131,7 +131,7 @@ describe('R2 嵌入实时录制', () => {
     expect(shell.isRecording()).toBe(true);
   });
 
-  it('录制中隐藏「当前窗口」下拉；事件上的 target 写入步骤', async () => {
+  it('录制中「当前窗口」可见且锁定；事件上的 target 写入步骤，停止后恢复', async () => {
     const k = makeR2Kernel();
     k.listTargets = vi.fn(() => [
       { id: 'main', type: 'page', title: '主窗口' },
@@ -143,7 +143,14 @@ describe('R2 嵌入实时录制', () => {
     await shell.connect();
     expect(mount.querySelector('[data-target-select]')).toBeTruthy();
     await shell.startRecording();
-    expect(mount.querySelector('[data-target-select]')).toBeNull();
+    const locked = mount.querySelector('[data-target-select]') as HTMLSelectElement;
+    expect(locked).toBeTruthy();
+    expect(locked.hidden).toBe(false);
+    expect(locked.closest('[hidden]')).toBeNull();
+    expect(locked.disabled).toBe(true);
+    expect(locked.textContent).toContain('主窗口');
+    expect(locked.textContent).toContain('侧栏');
+    const selected = locked.value;
     k.emit('recording', { type: 'click', locator: { name: 'Send' }, target: 'wv1' });
     expect(shell.getScript().steps[0].target).toBe('wv1');
     await vi.waitFor(() => {
@@ -153,6 +160,13 @@ describe('R2 嵌入实时录制', () => {
       }));
     });
     await shell.stopRecording();
-    expect(mount.querySelector('[data-target-select]')).toBeTruthy();
+    const restored = mount.querySelector('[data-target-select]') as HTMLSelectElement;
+    expect(restored).toBeTruthy();
+    expect(restored.disabled).toBe(false);
+    expect(restored.value).toBe(selected);
+    expect(shell.getScript().steps).toHaveLength(1);
+    expect(k.startRecording).toHaveBeenCalledTimes(1);
+    expect(k.stopRecording).toHaveBeenCalledTimes(1);
+    expect(k.click).not.toHaveBeenCalled();
   });
 });

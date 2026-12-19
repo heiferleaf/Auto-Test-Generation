@@ -68,7 +68,13 @@ const scriptOf = (steps: Script['steps']): Script => ({
 const THREE: Script = scriptOf([
   { id: 'p1', type: 'click', source: 'agent', locator: { name: '搜索框' } },
   { id: 'p2', type: 'click', source: 'agent', locator: { name: '稍后才出现的按钮' } },
-  { id: 'p3', type: 'assert', source: 'agent', locator: { name: '结果区' }, expect: { kind: 'visible' } },
+  {
+    id: 'p3', type: 'assert', source: 'agent',
+    // 旧稿可能还保留动作或较低优先级条件的定位。预演必须找执行时实际检查的结果区。
+    locator: { name: '旧动作对象' },
+    params: { assertion: { kind: 'visible', locator: { name: '旧条件对象' } } },
+    expect: { kind: 'visible', locator: { name: '结果区', role: 'status' } },
+  },
 ]);
 
 function boot(kernel: AnyKernel, script?: Script) {
@@ -111,8 +117,8 @@ describe('生成后的非破坏性预演：只验证定位、不执行操作', (
     await shell.dryRun();
 
     const added: string[] = kernel.calls.slice(before.length);
-    expect(added.length).toBeGreaterThan(0);
-    expect(added.filter((c) => !c.startsWith('locateVisual'))).toEqual([]);
+    expect(added).toEqual(['locateVisual:搜索框', 'locateVisual:稍后才出现的按钮', 'locateVisual:结果区']);
+    expect(kernel.locateVisual).toHaveBeenNthCalledWith(3, { name: '结果区', role: 'status' });
     expect(kernel.playback).not.toHaveBeenCalled();
     expect(kernel.click).not.toHaveBeenCalled();
     expect(kernel.fill).not.toHaveBeenCalled();
@@ -143,7 +149,7 @@ describe('生成后的非破坏性预演：只验证定位、不执行操作', (
     expect(report.results[0].message).toContain('定位服务不可用');
   });
 
-  it('没有 locator 的步骤（整页 textContains / 纯等待）不参与预演', async () => {
+  it('整页条件、纯等待和缺少条件定位的断言草稿不借用动作对象参与预演', async () => {
     const kernel = makeProbeKernel();
     const script = scriptOf([
       { id: 'w1', type: 'wait', source: 'agent', params: { durationMs: 10 } },
@@ -151,12 +157,14 @@ describe('生成后的非破坏性预演：只验证定位、不执行操作', (
         id: 'w2', type: 'waitUntil', source: 'agent',
         params: { timeoutMs: 1000, assertion: { kind: 'textContains', value: 'atg-agent' } },
       },
+      { id: 'draft', type: 'assert', source: 'agent', locator: { name: '结果区' }, expect: { kind: 'visible' } },
       { id: 'c1', type: 'click', source: 'agent', locator: { name: '搜索框' } },
     ]);
     const { shell } = boot(kernel, script);
     await shell.connect();
     const report = await shell.dryRun();
     expect(report.results.map((r) => r.stepId)).toEqual(['c1']);
+    expect(kernel.locateVisual.mock.calls).toEqual([[{ name: '搜索框' }]]);
   });
 
   it('预演不改变工作台状态：步骤仍是 pending，不产生截图', async () => {
