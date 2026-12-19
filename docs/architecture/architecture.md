@@ -369,7 +369,7 @@ MCP 可为一次整稿执行请求 `includeProgress`。工作台桥把选项交�
 
 - Windows 上 `launch-target` 读取 `scripts/targets.json`，直接启动测试实例并在 CDP 就绪、进程归属核实后返回实际端口。WorkBuddy 与 CodeBuddy 的手动 CMD 通过 `src/launch-target-cli.ts` 复用同一套逻辑。手动入口创建独立进程，就绪后释放调用方的进程引用。Windows MCP 入口保有进程句柄，供 `target.stop` 显式停止本会话启动的应用。
 - Windows 目录启动器委托 `target-process` 查找应用并管理进程生命周期。目录启动与通过可执行文件路径启动共用 `src/cdp/launch-process.ts` 的端口、就绪及浏览器进程归属检查。适配器使用已核实的调试端点连接显式启动的实例。调用者只提供已有调试端口时，适配器按该端口连接。
-- `target.stop`：端口仅索引本会话的应用启动句柄，拒绝停止借用实例。
+- `target.stop`：端口仅索引本会话的应用启动句柄，拒绝停止借用实例。Windows 适配器由进程退出事件和退出状态确认结果。对归属已核实的端点，正常关闭的响应等待与进程退出等待并行，逾期才使用持有的句柄请求终止。每次调用只跟踪一个进程和有界计时器，退出或超时均释放监听。详见[退出时序](../design/electron-coverage-and-replay.md#535-退出回执和进程退出)。
 - 其它平台从 `scripts/targets.json` 读取对应的平台配置，调用跨平台脚本启动并使用实际端口。
 - `workbench.start` / `workbench.stop`：等价 `npm run ui`，返回打印出来的 URL（占用时可能不是 5173）。已在听则复用、stop 不杀外部实例。
 - `script.open`：把 Script JSON 推进**当前工作台会话**（桥 `loadScript` + WS RPC `load-script`）。`script.import`（文件解析）与工作台「导入」按钮仍保留。

@@ -77,6 +77,25 @@ export async function resolveInstalledExecutable(spec: TargetSpec): Promise<stri
   throw new Error(`未找到 ${spec.label}；可用 ${spec.name.toUpperCase()}_EXE 指定安装路径`);
 }
 
+function hasExited(child: ChildProcess): boolean {
+  return child.exitCode !== null || child.signalCode !== null;
+}
+
+/** Resolve on the process event. Neither an accepted signal nor a CDP reply means it exited. */
+function waitForExit(child: ChildProcess, limitMs: number, closing?: Promise<void>): Promise<boolean> {
+  if (hasExited(child)) return Promise.resolve(true);
+  return new Promise(resolve => {
+    const finish = () => {
+      clearTimeout(timer);
+      child.off?.('exit', finish);
+      resolve(hasExited(child));
+    };
+    const timer = setTimeout(finish, limitMs);
+    child.once?.('exit', finish);
+    closing?.then(() => { if (hasExited(child)) finish(); });
+  });
+}
+
 export const windowsTargetRuntime: TargetRuntime = {
   resolveExecutable: resolveInstalledExecutable,
   freePort: chooseFreePort,
@@ -87,23 +106,31 @@ export const windowsTargetRuntime: TargetRuntime = {
     return await ownedBrowserEndpoint(pid, port) !== undefined;
   },
   async terminate(child, port) {
-    if (!child.pid || child.exitCode !== null || child.signalCode !== null) return false;
-    // Graceful close is addressed only after CDP confirms this exact spawned browser PID.
-    try {
-      const endpoint = await ownedBrowserEndpoint(child.pid, port);
-      if (endpoint && child.exitCode === null && child.signalCode === null) {
-        await sendBrowserCommand(endpoint, 'Browser.close');
+    if (!child.pid || hasExited(child)) return false;
+    const start = Date.now();
+    const trace = (phase: string, accepted?: boolean) => {
+      if (process.env.ATG_LAUNCH_DEBUG === '1') {
+        console.error('[target.stop]', JSON.stringify({ phase, elapsedMs: Date.now() - start, exited: hasExited(child), accepted }));
       }
-    } catch { /* A failed launch may not have a debugger yet; the pinned process handle still belongs to us. */ }
-    const exited = () => child.exitCode !== null || child.signalCode !== null;
-    const untilExit = async (timeoutMs: number) => {
-      const deadline = Date.now() + timeoutMs;
-      while (!exited() && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 50));
-      return exited();
     };
-    if (await untilExit(1000)) return true;
-    // ChildProcess.kill uses the handle retained by spawn, so a reused numeric PID is not a kill target.
-    child.kill();
-    return untilExit(3000);
+    // Only a verified browser receives the normal close command. The child handle
+    // remains ours if startup failed or a different process now owns the port.
+    const endpoint = await ownedBrowserEndpoint(child.pid, port).catch(() => undefined);
+    if (hasExited(child)) { trace('exit-during-check'); return true; }
+    trace(endpoint ? 'close-requested' : 'no-owned-endpoint');
+    // The browser can still be flushing its profile after CDP disconnects. Count
+    // the bounded response wait within the grace period, never as proof of exit.
+    const closing = endpoint ? sendBrowserCommand(endpoint, 'Browser.close').then(
+      () => trace('close-reply'), () => trace('close-unconfirmed'),
+    ) : undefined;
+    if (await waitForExit(child, endpoint ? 6_000 : 1_000, closing)) {
+      trace('exited');
+      return true;
+    }
+    const accepted = child.kill();
+    trace('terminate-requested', accepted);
+    const stopped = await waitForExit(child, 5_000);
+    trace(stopped ? 'terminated' : 'exit-unconfirmed');
+    return stopped;
   },
 };
