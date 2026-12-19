@@ -115,11 +115,14 @@ export async function runLaunchTarget(opts: LaunchOptions & {
   const spec = resolveTargetSpec(o.name, catalog);
   const branch = resolvePlatformSpec(spec, platform);
   const override = asOptionalNumber(o.port);
+  if (o.port != null && override === undefined) throw new Error('port 必须是整数');
   const intended = override ?? spec.port;
+  if (!Number.isInteger(intended) || intended < 1 || intended > 65535) throw new Error('port 必须在 1–65535 之间');
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     ATG_NOPAUSE: '1',
     CDP_PORT: String(intended),
+    ATG_PORT_MODE: override === undefined ? 'catalog' : 'explicit',
     ATG_TARGET_NAME: spec.name,
     // auto-detect 表示目录里没有写死路径，交给启动脚本按平台默认位置找。
     ...(branch.exe && branch.exe !== 'auto-detect' ? { ATG_TARGET_EXE: branch.exe } : {}),
@@ -128,6 +131,9 @@ export async function runLaunchTarget(opts: LaunchOptions & {
   const spawnLaunch = o.spawnLaunch ?? defaultSpawn;
   const output = await spawnLaunch(scriptPath, env);
   const parsed = parseCdpPortFromLaunchOutput(output);
+  if (override !== undefined && parsed !== undefined && parsed !== override) {
+    throw new Error(`启动结果端口 ${parsed} 与指定端口 ${override} 不一致`);
+  }
   const port = parsed ?? intended;
   if (!port) {
     throw new Error(`启动脚本未打印调试端口，且未提供 port（靶机 ${spec.name}）`);

@@ -1,4 +1,3 @@
-#!/usr/bin/env node
 // 跨平台靶机启动器：拉起 Electron 软件并让它带 CDP 调试端口。
 //
 // 为什么是 Node 而不是 .cmd / .sh：
@@ -51,7 +50,9 @@ async function isLiveCdpPort(port) {
     const res = await fetch(`http://127.0.0.1:${port}/json`, { signal: ac.signal });
     if (!res.ok) return false;
     const data = await res.json();
-    return Array.isArray(data) && data.some((t) => t && typeof t === 'object' && 'webSocketDebuggerUrl' in t);
+    return Array.isArray(data) && data.some(t =>
+      (t?.type === 'page' || t?.type === 'webview') &&
+      typeof t.webSocketDebuggerUrl === 'string' && t.webSocketDebuggerUrl.startsWith('ws://'));
   } catch {
     return false;
   } finally {
@@ -59,65 +60,34 @@ async function isLiveCdpPort(port) {
   }
 }
 
-/** 端口是否已被占用（macOS/Linux 用 netstat，Windows 也兼容）。 */
-async function isPortBusy(port) {
-  const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(), 500);
-  try {
-    const res = await fetch(`http://127.0.0.1:${port}/`, { signal: ac.signal });
-    return res.ok || res.status > 0;
-  } catch {
-    // fetch 失败说明没人听，或者听了但不接受这个请求——后者也算占用。
-    return await probeRawPort(port);
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-function probeRawPort(port) {
+/** 在与调试服务相同的地址试绑定，避免向未知的已有服务发出请求。 */
+function isPortBusy(port) {
   return new Promise((resolve) => {
-    // Node 的 net 比 shell 出去 grep 可靠，且跨平台一致。
-    // 顶层 import 即可；这里保留 try/catch 是因为模块解析失败会让 Promise 永久 pending，
-    // 进而把整个端口探测卡死。
-    try {
-      const sock = net.connect({ host: '127.0.0.1', port });
-      const done = (busy) => {
-        sock.destroy();
-        resolve(busy);
-      };
-      sock.setTimeout(400);
-      sock.on('connect', () => done(true));
-      sock.on('timeout', () => done(false));
-      sock.on('error', () => done(false));
-    } catch {
-      resolve(false);
-    }
+    const probe = net.createServer();
+    probe.once('error', () => resolve(true));
+    probe.listen({ host: '127.0.0.1', port, exclusive: true }, () => {
+      probe.close(() => resolve(false));
+    });
   });
 }
 
-/**
- * 从首选口开始找可用端口：
- * /json 已经在服务 → 直接用（说明软件已经开着且带调试端口）；
- * 被占但不服务 /json → 幽灵口，+1 再试。
- */
-async function pickLivePort(preferred) {
-  for (let i = 0; i < PORT_TRIES; i++) {
+/** 端口上的服务可能属于另一应用。只有目录默认端口允许向后寻找空闲端口。 */
+async function pickLivePort(preferred, fromCatalog) {
+  const tries = fromCatalog ? PORT_TRIES : 1;
+  for (let i = 0; i < tries && preferred + i <= 65535; i++) {
     const port = preferred + i;
-    if (await isLiveCdpPort(port)) return { port, alreadyLive: true };
-    if (await isPortBusy(port)) {
-      log(`port ${port} 被占用但 /json 无响应（幽灵口），试下一个`);
-      continue;
-    }
-    return { port, alreadyLive: false };
+    if (!(await isPortBusy(port))) return port;
+    if (!fromCatalog) throw new Error(`指定端口 ${port} 已被占用，请用 app.connect 显式连接已有实例`);
+    log(`端口 ${port} 已被占用，试下一个`);
   }
   return undefined;
 }
 
 /** 等 /json 就绪。软件冷启动到 DevTools 起 HttpServer 需要几秒。 */
-async function waitForCdp(port, timeoutMs = READY_TIMEOUT_MS) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (await isLiveCdpPort(port)) return true;
+async function waitForCdp(port, exited) {
+  const deadline = Date.now() + READY_TIMEOUT_MS;
+  while (!exited() && Date.now() < deadline) {
+    if (await isLiveCdpPort(port)) return !exited();
     await new Promise((r) => setTimeout(r, 250));
   }
   return false;
@@ -271,7 +241,7 @@ async function main() {
   const portArg = Number(process.env.CDP_PORT ?? argValue('--port'));
   const dryRun = process.argv.includes('--dry-run');
 
-  if (!Number.isFinite(portArg) || portArg <= 0) {
+  if (!Number.isInteger(portArg) || portArg <= 0 || portArg > 65535) {
     log('缺少端口：传 --port 或设 CDP_PORT');
     process.exit(1);
   }
@@ -301,18 +271,10 @@ async function main() {
     process.exit(1);
   }
 
-  const picked = await pickLivePort(portArg);
-  if (!picked) {
+  const port = await pickLivePort(portArg, process.env.ATG_PORT_MODE === 'catalog');
+  if (!port) {
     log(`在 ${portArg}-${portArg + PORT_TRIES - 1} 内找不到可用端口`);
     process.exit(1);
-  }
-  const { port, alreadyLive } = picked;
-
-  if (alreadyLive) {
-    // 已经有带调试端口的实例在跑，再开一个会被转给旧实例（新进程会忽略 --remote-debugging-port）。
-    log(`端口 ${port} 上已有 DevTools 在服务，不重复拉起`);
-    process.stdout.write(`[ok] CDP is live: http://localhost:${port}/json\n`);
-    return;
   }
 
   if (dryRun) {
@@ -349,9 +311,10 @@ async function main() {
   // 解绑父子关系：父进程（MCP / 终端）退出不应带走被测软件。
   child.unref();
 
-  if (!(await waitForCdp(port))) {
-    if (handedOff) {
-      log(`软件已经在运行，它接管了这次启动（Electron 单实例锁），端口 ${port} 不会有 DevTools。`);
+  const exited = () => handedOff || child.exitCode != null || child.signalCode != null;
+  if (!(await waitForCdp(port, exited)) || exited()) {
+    if (exited()) {
+      log(`本次启动进程已在调试端口 ${port} 就绪前退出，可能被已有实例接管。`);
       log('请先完全退出软件再重试：macOS 是 Cmd+Q；Windows 注意系统托盘图标，关窗口不算退出。');
       process.exit(1);
     }

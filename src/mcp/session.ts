@@ -47,7 +47,7 @@ export function createLiveSession(root = PROJECT_ROOT, options: { workbenchUrl?:
     async launchTarget(opts) {
       const request = { root, name: opts.name, port: opts.port };
       if (process.platform !== 'win32') {
-        // The platform script may reuse an existing debugger. It conveys no ownership for stopTarget.
+        // The platform script reports a ready endpoint, but no handle authorizing process termination.
         const result = await runLaunchTarget(request);
         lastPort = result.port;
         return result;
