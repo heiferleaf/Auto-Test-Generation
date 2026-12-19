@@ -66,41 +66,69 @@ describe.runIf(process.env.GENERIC_OBSERVATION_LIVE === '1')('editing a draft re
     }
   }, 30_000);
 
-  it('resumes the Office example after partial delivery and verifies each preview menu after one dispatch', async () => {
-    const caseId = 'WB-CONTROLLED-APRIL';
-    const word = caseId + '-样本室月报.docx';
-    const slides = caseId + '-样本室月报.pptx';
-    const channels = ['发送链接', '发送文件到微信', '发送文件到企业微信'];
-    const sample = await readFile(join(sourceRoot, 'examples/workbuddy-office-delivery.script.json'), 'utf8');
+  const caseId = 'WB-CONTROLLED-APRIL';
+  const word = caseId + '-样本室月报.docx';
+  const slides = caseId + '-样本室月报.pptx';
+  const task = '样本室月报任务';
+  const channels = ['发送链接', '发送文件到微信', '发送文件到企业微信'];
+  type Receipt = { ok: boolean; failedStepId?: string; progress: Record<string, string> };
+  type Evidence = { tasks: string[]; previews: string[]; menus: Array<{ file: string; options: string[] }>; channelClicks: unknown[] };
+  const observe = () => page.evaluate(() => (window as unknown as { officeEvidence: Evidence }).officeEvidence);
+  const fileActions = () => page.evaluate(() => (window as unknown as { fileActions: string[] }).fileActions);
+  const deliver = (id: string, name: string) => page.evaluate(file => {
+    document.dispatchEvent(new CustomEvent('deliver-file', { detail: file }));
+  }, { id, name });
+
+  async function example(name: string, group?: string) {
+    const sample = await readFile(join(sourceRoot, 'examples/workbuddy-' + name + '.script.json'), 'utf8');
     // Shorten only the observation deadlines of this controlled asynchronous publisher.
     const script: Script = JSON.parse(sample.replaceAll('{{CASE_ID}}', caseId)
-      .replaceAll('{{HOST_TARGET_ID}}', targetId).replaceAll('{{OUTPUT_DIR}}', 'test-output'), (key, value) =>
+      .replaceAll('{{HOST_TARGET_ID}}', targetId).replaceAll('{{OUTPUT_DIR}}', 'test-output')
+      .replaceAll('{{TASK_TITLE}}', task), (key, value) =>
       key === 'timeoutMs' && typeof value === 'number' ? Math.min(value, 1000) : value);
+    if (group) {
+      script.steps = script.steps.filter(step => step.id === group);
+      expect(script.steps).toHaveLength(1);
+    }
+    return script;
+  }
+
+  async function runGroup(script: Script) {
+    expect(await call('script.open', { script })).toMatchObject({ opened: true });
+    return call<Receipt>('actions.execute_steps', { script, includeProgress: true });
+  }
+
+  function stoppedAtWait(script: Script, receipt: Receipt, id: string) {
+    expect(receipt).toMatchObject({ ok: false, failedStepId: id, progress: { [id]: 'fail' } });
+    const step = script.steps.flatMap(group => group.children ?? []).find(step => step.id === id);
+    expect(step?.type).toBe('waitUntil');
+    return id;
+  }
+
+  it('keeps waiting for this Word report when the Office slides arrive first', async () => {
+    const script = await example('office-delivery', 'wait-for-office');
+    await page.setContent(await readFile(join(sourceRoot, 'test/fixtures/workbuddy-office-delivery.html'), 'utf8'));
+    await deliver('archive', 'WB-ARCHIVE-样本室月报.docx');
+    await deliver('new-slides', slides);
+    stoppedAtWait(script, await runGroup(script), 'wait-delivery-files');
+    expect(await observe()).toEqual({ tasks: [], previews: [], menus: [], channelClicks: [] });
+  }, 30_000);
+
+  it('resumes the Office example after partial delivery and verifies each preview menu after one dispatch', async () => {
+    const script = await example('office-delivery');
     const fixture = await readFile(join(sourceRoot, 'test/fixtures/workbuddy-office-delivery.html'), 'utf8');
     await page.setContent(fixture);
-    type Evidence = { tasks: string[]; previews: string[]; menus: Array<{ file: string; options: string[] }>; channelClicks: unknown[] };
-    const observe = () => page.evaluate(() => (window as unknown as { officeEvidence: Evidence }).officeEvidence);
-    const deliver = (id: string, name: string) => page.evaluate(file => {
-      document.dispatchEvent(new CustomEvent('deliver-file', { detail: file }));
-    }, { id, name });
     const enableChannels = async () => {
       await page.evaluate(() => { document.dispatchEvent(new Event('enable-file-channels')); });
       expect(await page.locator('#channels [role=menuitem] > :first-child').allInnerTexts()).toEqual(channels);
     };
-    type Receipt = { ok: boolean; failedStepId?: string; progress: Record<string, string> };
     const run = (fromStepId?: string) => call<Receipt>('actions.execute_steps', { script, includeProgress: true, fromStepId });
-    function resumeAfter(receipt: Receipt) {
-      expect(receipt.ok).toBe(false);
-      expect(receipt.failedStepId).toBeTruthy();
-      expect(receipt.progress[receipt.failedStepId!]).toBe('fail');
-      return receipt.failedStepId!;
-    }
 
     await deliver('stale-word', 'WB-ARCHIVE-样本室月报.docx');
     await deliver('stale-slides', 'WB-ARCHIVE-样本室月报.pptx');
     expect(await call('script.open', { script })).toMatchObject({ opened: true });
     const echo = await run();
-    const afterEcho = resumeAfter(echo);
+    const afterEcho = stoppedAtWait(script, echo, 'wait-delivery-files');
     const observed = await observe();
     expect(observed.tasks).toHaveLength(1);
     expect(observed.tasks[0]).toContain(word);
@@ -110,18 +138,18 @@ describe.runIf(process.env.GENERIC_OBSERVATION_LIVE === '1')('editing a draft re
 
     await deliver('new-word', word);
     const incomplete = await run(afterEcho);
-    const afterWord = resumeAfter(incomplete);
+    const afterWord = stoppedAtWait(script, incomplete, 'ppt-delivered');
     expect(await observe()).toMatchObject({ tasks: observed.tasks, previews: [], menus: [] });
 
     await deliver('new-slides', slides);
     const missingWordChannel = await run(afterWord);
-    const afterWordMenu = resumeAfter(missingWordChannel);
+    const afterWordMenu = stoppedAtWait(script, missingWordChannel, 'channel-word-1');
     const wordMenu = { file: 'new-word', options: [channels[0], channels[2]] };
     expect(await observe()).toEqual({ tasks: observed.tasks, previews: ['new-word'], menus: [wordMenu], channelClicks: [] });
     await enableChannels();
 
     const missingSlidesChannel = await run(afterWordMenu);
-    const afterSlidesMenu = resumeAfter(missingSlidesChannel);
+    const afterSlidesMenu = stoppedAtWait(script, missingSlidesChannel, 'channel-ppt-2');
     const evidence = await observe();
     expect(evidence).toEqual({ tasks: observed.tasks, previews: ['new-word', 'new-slides'],
       menus: [wordMenu, { file: 'new-slides', options: channels.slice(0, 2) }], channelClicks: [] });
@@ -129,6 +157,112 @@ describe.runIf(process.env.GENERIC_OBSERVATION_LIVE === '1')('editing a draft re
     expect(await run(afterSlidesMenu)).toMatchObject({ ok: true });
     expect(await observe()).toEqual(evidence);
   }, 60_000);
+
+  const previews = [
+    { group: 'review-word', file: word, check: 'preview-word', expected: ['分享', '分享'] },
+    { group: 'review-slides', file: slides, check: 'preview-ppt', expected: ['分享', '分享'] },
+    { group: 'upload-personal-word', file: word, check: 'preview-word', expected: ['上传到云端', '资料库'] },
+    { group: 'create-file-link', file: word, check: 'share-preview-word', expected: ['分享', '发送链接', '复制链接'] },
+  ].flatMap(row => (row.group === 'review-word' ? ['ready', 'error', 'error after notice'] : ['ready', 'error'])
+    .map(state => ({ ...row, state })));
+  it.each(previews)('requires a usable Office preview before $group ($state)', async scenario => {
+    const { group, file, check, expected, state } = scenario;
+    const broken = state !== 'ready';
+    const script = await example(group.startsWith('review-') ? 'office-delivery' : 'personal-library-and-link', group);
+    await page.setContent(await readFile(join(sourceRoot, 'test/fixtures/workbuddy-office-delivery.html'), 'utf8'));
+    const content = broken ? '文件出错或已被删除' : '';
+    await page.evaluate(({ group, content, state }) => {
+      document.querySelector<HTMLElement>(group === 'create-file-link' ? '#task' : '#all')!.hidden = false;
+      const pane = document.querySelector('#file-content')!;
+      if (state === 'error after notice') {
+        const notice = document.createElement('div');
+        notice.textContent = '预览加载中';
+        pane.before(notice);
+      }
+      pane.append(content);
+      document.querySelector('#channels')!.setAttribute('role', 'menu');
+    }, { group, content, state });
+    await deliver('archive', 'WB-ARCHIVE-样本室月报.docx');
+    await deliver('target', file);
+    const receipt = await runGroup(script);
+    expect((await observe()).previews, JSON.stringify(receipt)).toEqual(['target']);
+    expect(await page.getByRole('tab', { selected: true }).allInnerTexts()).toEqual([file]);
+    expect(await page.locator('#preview').getByRole('button', { name: '分享 ' + file }).isVisible()).toBe(true);
+    expect(await page.locator('#file-content:visible').allInnerTexts()).toEqual([content]);
+    const actions = await fileActions();
+    if (broken) {
+      expect.soft(actions).toEqual([]);
+      expect.soft(await observe()).toMatchObject({ menus: [], channelClicks: [] });
+      stoppedAtWait(script, receipt, check);
+    } else {
+      expect(actions, JSON.stringify(receipt)).toEqual(expected.flatMap(name => ['pointerdown ' + name, 'click ' + name]));
+      expect(receipt.ok).toBe(true);
+      if (group.startsWith('review-')) {
+        expect(await observe()).toMatchObject({ menus: [{ file: 'target', options: channels }], channelClicks: [] });
+        expect(await page.locator('#channels').isVisible()).toBe(false);
+      }
+    }
+  }, 30_000);
+
+  it('blocks Office link creation before changing tasks while library search is open', async () => {
+    const script = await example('personal-library-and-link', 'create-file-link');
+    await page.setContent(await readFile(join(sourceRoot, 'test/fixtures/workbuddy-office-delivery.html'), 'utf8'));
+    await page.evaluate(word => {
+      document.querySelector<HTMLElement>('#task')!.hidden = false;
+      document.querySelector<HTMLElement>('#file-search')!.hidden = false;
+      document.querySelector<HTMLInputElement>('#file-search input')!.value = word;
+      document.querySelector('#channels')!.setAttribute('role', 'menu');
+    }, word);
+    await deliver('target', word);
+    const receipt = await runGroup(script);
+    expect(await page.getByRole('dialog').isVisible()).toBe(true);
+    expect(await page.locator('#file-search input').inputValue()).toBe(word);
+    expect.soft(await page.locator('#all').isVisible()).toBe(false);
+    expect.soft(await fileActions()).toEqual([]);
+    expect.soft(await observe()).toEqual({ tasks: [], previews: [], menus: [], channelClicks: [] });
+    stoppedAtWait(script, receipt, 'task-navigation-clear');
+  }, 30_000);
+
+  const summary = '收样 12 件，代号：' + caseId + '，待复核 3 件';
+  const match = [word, '我的资料', summary];
+  const stale = [word, '我的资料', summary.replace(caseId, caseId + '-OLD')];
+  it.each([
+    { scenario: 'open sidebar', rows: [match], ok: true },
+    { scenario: 'collapsed sidebar', rows: [[word, '我的资料', summary.replace('：', ' ')]], ok: true, collapsed: true },
+    { scenario: 'only an unrelated dialog has a match', rows: [], ok: false, notes: true },
+    { scenario: 'missing personal location', rows: [match], ok: false, missing: true },
+    { scenario: 'duplicate file', rows: [match, match], ok: false },
+    { scenario: 'same name in same folder with different summaries', rows: [stale, match], ok: false },
+    { scenario: 'partial filename only', rows: [], ok: false },
+    { scenario: 'wrong folder', rows: [[word, '我的资料归档', summary]], ok: false },
+    { scenario: 'different case in summary', rows: [stale], ok: false },
+  ])('checks the personal library search without opening any result ($scenario)', async scenario => {
+    const { rows, ok, collapsed, missing, notes } = scenario;
+    const script = await example('personal-library-and-link', 'find-library-word');
+    await page.setContent(await readFile(join(sourceRoot, 'test/fixtures/workbuddy-library-search.html'), 'utf8'));
+    const results = notes ? [] : [[word + '.bak', '我的资料', summary], ...rows];
+    await page.evaluate(({ results, match, collapsed, missing, notes }) => {
+      Object.assign(window, { results, noteFile: notes ? match : null });
+      document.querySelector('nav a')!.toggleAttribute('hidden', !!missing);
+      document.querySelector('nav')!.hidden = !!collapsed;
+      document.querySelector<HTMLButtonElement>('#expand')!.hidden = !collapsed;
+      document.querySelector('#conversation')!.textContent = match.join(' ');
+      if (missing) document.querySelector('#conversation')!.insertAdjacentHTML('beforeend', '<a href="#outside">我的资料</a>');
+    }, { results, match, collapsed, missing, notes });
+    const receipt = await runGroup(script);
+    const actions = await page.evaluate(() => (window as unknown as { libraryHistory: string[] }).libraryHistory);
+    const search = [...(collapsed ? ['expand'] : []), 'local', word];
+    if (notes) {
+      expect(await page.locator('#notes input').inputValue()).toBe('保留原备注');
+      expect(await page.locator('#notes').getByRole('option').allInnerTexts()).toEqual([match.join('\n')]);
+    }
+    expect(actions, JSON.stringify(receipt)).toEqual(missing ? ['library'] : ['library', ...search]);
+    const options = await page.locator('#file-search').getByRole('option').allInnerTexts();
+    expect(options).toEqual(missing ? [] : results.map(row => row.join('\n')));
+    expect(receipt).toMatchObject({ ok });
+    if (!ok) stoppedAtWait(script, receipt, missing ? 'personal-library-loaded' : 'found-library-word');
+    expect(JSON.stringify(script)).not.toContain('{{LIBRARY_PREVIEW_TARGET_ID}}');
+  }, 30_000);
 
   async function mount(mode: 'empty' | 'existing', neighbourName = 'Packing list') {
     const body = mode === 'empty'

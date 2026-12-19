@@ -1,0 +1,58 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Personal library</title>
+<button id="global" aria-label="搜索">搜索</button>
+<button id="library" role="tab" aria-selected="false">资料库</button>
+<aside id="conversation" aria-label="原任务"></aside>
+<section data-testid="library-file-drop-surface" hidden>
+  <button id="expand" aria-label="展开侧边栏" hidden>展开侧边栏</button>
+  <nav><a href="#personal">我的资料</a><button id="local" aria-label="搜索">搜索</button></nav>
+</section>
+<div role="dialog" id="notes" hidden>
+  <input placeholder="备注" value="保留原备注">
+  <div role="listbox"></div>
+</div>
+<div role="dialog" id="file-search" hidden>
+  <input placeholder="搜索文件">
+  <div role="listbox"></div>
+</div>
+<script type="module">
+  const find = selector => document.querySelector(selector);
+  const history = window.libraryHistory = [];
+  const dialog = find('#file-search');
+  find('#library').onclick = () => {
+    history.push('library');
+    find('#library').setAttribute('aria-selected', 'true');
+    find('section').hidden = false;
+  };
+  find('#expand').onclick = () => {
+    history.push('expand');
+    find('#expand').hidden = true;
+    find('nav').hidden = false;
+  };
+  find('#global').onclick = () => history.push('global');
+  function optionFor(row) {
+    const option = document.createElement('div');
+    option.setAttribute('role', 'option');
+    for (const line of row) {
+      const field = document.createElement('div');
+      field.textContent = line;
+      option.append(field);
+    }
+    option.onclick = () => history.push('opened ' + row[0]);
+    return option;
+  }
+  find('#local').onclick = () => {
+    history.push('local');
+    dialog.hidden = false;
+    if (window.noteFile) {
+      find('#notes [role=listbox]').replaceChildren(optionFor(window.noteFile));
+      find('#notes').hidden = false;
+    }
+  };
+  find('#notes input').oninput = () => history.push('edited notes');
+  find('#file-search input').oninput = event => {
+    history.push(event.target.value);
+    find('#file-search [role=listbox]').replaceChildren(...window.results.map(optionFor));
+  };
+</script>

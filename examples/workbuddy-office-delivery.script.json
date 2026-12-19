@@ -204,7 +204,7 @@
           "params": {
             "assertion": {
               "kind": "expr",
-              "value": "Array.from(document.querySelectorAll('[role=\"tab\"][aria-selected=\"true\"]')).some(tab => (tab.title || tab.innerText || '').includes('{{CASE_ID}}-样本室月报.docx'))"
+              "value": "(()=>{const file='{{CASE_ID}}-样本室月报.docx';const visible=e=>e.checkVisibility({checkOpacity:true,checkVisibilityCSS:true});const tabs=[...document.querySelectorAll('[role=tab][aria-selected=true]')].filter(t=>visible(t)&&(t.title||t.innerText).trim()===file);const tools=[...document.querySelectorAll('button[aria-haspopup=menu]')].filter(b=>visible(b)&&b.getAttribute('aria-label')==='分享 '+file&&[...b.parentElement.parentElement.querySelectorAll('[aria-label]')].some(s=>s.getAttribute('aria-label')==='保存 '+file));if(tabs.length!==1||tools.length!==1)return false;let bar=tools[0].parentElement.parentElement;while(bar&&bar!==document.body){const pane=bar.nextElementSibling;if(pane&&visible(pane)&&pane.tagName==='DIV'&&pane.getBoundingClientRect().width>0&&pane.getBoundingClientRect().height>0)return !/文件出错或已被删除|预览加载中/.test(bar.parentElement.innerText);bar=bar.parentElement}return false})()"
             },
             "timeoutMs": 15000
           }
@@ -358,7 +358,7 @@
           "params": {
             "assertion": {
               "kind": "expr",
-              "value": "Array.from(document.querySelectorAll('[role=\"tab\"][aria-selected=\"true\"]')).some(tab => (tab.title || tab.innerText || '').includes('{{CASE_ID}}-样本室月报.pptx'))"
+              "value": "(()=>{const file='{{CASE_ID}}-样本室月报.pptx';const visible=e=>e.checkVisibility({checkOpacity:true,checkVisibilityCSS:true});const tabs=[...document.querySelectorAll('[role=tab][aria-selected=true]')].filter(t=>visible(t)&&(t.title||t.innerText).trim()===file);const tools=[...document.querySelectorAll('button[aria-haspopup=menu]')].filter(b=>visible(b)&&b.getAttribute('aria-label')==='分享 '+file&&[...b.parentElement.parentElement.querySelectorAll('[aria-label]')].some(s=>s.getAttribute('aria-label')==='保存 '+file));if(tabs.length!==1||tools.length!==1)return false;let bar=tools[0].parentElement.parentElement;while(bar&&bar!==document.body){const pane=bar.nextElementSibling;if(pane&&visible(pane)&&pane.tagName==='DIV'&&pane.getBoundingClientRect().width>0&&pane.getBoundingClientRect().height>0)return !/文件出错或已被删除|预览加载中/.test(bar.parentElement.innerText);bar=bar.parentElement}return false})()"
             },
             "timeoutMs": 15000
           }

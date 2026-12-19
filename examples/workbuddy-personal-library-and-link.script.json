@@ -14,7 +14,7 @@
         "name": "将指定 Word 上传至个人资料库"
       },
       "meta": {
-        "note": "前置为本轮唯一的新 Word 已在其合成任务中生成，且尚未上传。用该任务的唯一文件代号绑定 {{CASE_ID}}、用真实主窗绑定 {{HOST_TARGET_ID}}。已上传的案例从资料库核对组续跑。"
+        "note": "仅对本轮生成、未上传的文件单独运行本组。已上传时只提取核对资料库的组。"
       },
       "children": [
         {
@@ -59,7 +59,7 @@
           "params": {
             "assertion": {
               "kind": "expr",
-              "value": "Array.from(document.querySelectorAll('[role=\"tab\"][aria-selected=\"true\"]')).some(tab => (tab.title || tab.innerText || '').includes('{{CASE_ID}}-样本室月报.docx'))"
+              "value": "(()=>{const file='{{CASE_ID}}-样本室月报.docx';const visible=e=>e.checkVisibility({checkOpacity:true,checkVisibilityCSS:true});const tabs=[...document.querySelectorAll('[role=tab][aria-selected=true]')].filter(t=>visible(t)&&(t.title||t.innerText).trim()===file);const tools=[...document.querySelectorAll('button[aria-haspopup=menu]')].filter(b=>visible(b)&&b.getAttribute('aria-label')==='分享 '+file&&[...b.parentElement.parentElement.querySelectorAll('[aria-label]')].some(s=>s.getAttribute('aria-label')==='保存 '+file));if(tabs.length!==1||tools.length!==1)return false;let bar=tools[0].parentElement.parentElement;while(bar&&bar!==document.body){const pane=bar.nextElementSibling;if(pane&&visible(pane)&&pane.tagName==='DIV'&&pane.getBoundingClientRect().width>0&&pane.getBoundingClientRect().height>0)return !/文件出错或已被删除|预览加载中/.test(bar.parentElement.innerText);bar=bar.parentElement}return false})()"
             },
             "timeoutMs": 15000
           }
@@ -124,10 +124,10 @@
       "source": "agent",
       "control": {
         "kind": "sequence",
-        "name": "在个人资料库中找回并预览月报"
+        "name": "核对个人资料库中的完整文件名、位置和摘要"
       },
       "meta": {
-        "note": "保留个人资料库样本。选择搜索结果后，用 app.list_targets 找到标题含完整文件名的内置预览页，将其绑定为 {{LIBRARY_PREVIEW_TARGET_ID}}，再从 confirm-library-preview-title 继续。"
+        "note": "仅检查搜索结果。在个人位置核对本轮代号后，按需另行打开并读取。转到其他组前先关闭搜索弹层，重新确认任务和文件。"
       },
       "children": [
         {
@@ -142,6 +142,46 @@
           }
         },
         {
+          "id": "library-search-area",
+          "type": "waitUntil",
+          "source": "agent",
+          "target": "{{HOST_TARGET_ID}}",
+          "params": {
+            "assertion": {
+              "kind": "expr",
+              "value": "[...document.querySelectorAll('[data-testid=\"library-file-drop-surface\"] button')].some(b=>['展开侧边栏','搜索'].includes(b.getAttribute('aria-label'))&&b.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})&&b.getBoundingClientRect().width>0)"
+            },
+            "timeoutMs": 10000
+          }
+        },
+        {
+          "id": "show-library-navigation",
+          "type": "wait",
+          "source": "agent",
+          "target": "{{HOST_TARGET_ID}}",
+          "control": {
+            "kind": "if",
+            "name": "需要时展开资料库侧栏",
+            "condition": {
+              "kind": "visible",
+              "locator": {
+                "xpath": "//*[@data-testid='library-file-drop-surface']//button[@aria-label='展开侧边栏']"
+              }
+            }
+          },
+          "children": [
+            {
+              "id": "expand-library-sidebar",
+              "source": "agent",
+              "type": "click",
+              "target": "{{HOST_TARGET_ID}}",
+              "locator": {
+                "xpath": "//*[@data-testid='library-file-drop-surface']//button[@aria-label='展开侧边栏']"
+              }
+            }
+          ]
+        },
+        {
           "id": "personal-library-loaded",
           "type": "waitUntil",
           "target": "{{HOST_TARGET_ID}}",
@@ -150,9 +190,7 @@
             "assertion": {
               "kind": "visible",
               "locator": {
-                "role": "button",
-                "name": "我的资料",
-                "textExact": true
+                "xpath": "//*[@data-testid='library-file-drop-surface']//*[self::a or @role='link'][normalize-space(.)='我的资料']"
               }
             },
             "timeoutMs": 10000
@@ -164,9 +202,7 @@
           "target": "{{HOST_TARGET_ID}}",
           "source": "agent",
           "locator": {
-            "role": "button",
-            "name": "搜索",
-            "textExact": true
+            "xpath": "//*[@data-testid='library-file-drop-surface']//button[@aria-label='搜索']"
           }
         },
         {
@@ -178,7 +214,7 @@
             "assertion": {
               "kind": "visible",
               "locator": {
-                "xpath": "//*[@role='dialog']//input[not(@type='file')]"
+                "xpath": "//*[@role='dialog']//input[not(@type='file') and (contains(@placeholder,'搜索') or contains(@aria-label,'搜索') or @type='search')]"
               }
             },
             "timeoutMs": 10000
@@ -190,7 +226,7 @@
           "target": "{{HOST_TARGET_ID}}",
           "source": "agent",
           "locator": {
-            "xpath": "//*[@role='dialog']//input[not(@type='file')]"
+            "xpath": "//*[@role='dialog']//input[not(@type='file') and (contains(@placeholder,'搜索') or contains(@aria-label,'搜索') or @type='search')]"
           },
           "params": {
             "value": "{{CASE_ID}}-样本室月报.docx"
@@ -203,32 +239,8 @@
           "source": "agent",
           "params": {
             "assertion": {
-              "kind": "visible",
-              "locator": {
-                "xpath": "//*[@role='dialog']//*[@role='option' and contains(normalize-space(.),'{{CASE_ID}}-样本室月报.docx')]"
-              }
-            },
-            "timeoutMs": 10000
-          }
-        },
-        {
-          "id": "preview-library-word",
-          "type": "click",
-          "target": "{{HOST_TARGET_ID}}",
-          "source": "agent",
-          "locator": {
-            "xpath": "//*[@role='dialog']//*[@role='option' and contains(normalize-space(.),'{{CASE_ID}}-样本室月报.docx')]"
-          }
-        },
-        {
-          "id": "confirm-library-preview-title",
-          "type": "waitUntil",
-          "target": "{{LIBRARY_PREVIEW_TARGET_ID}}",
-          "source": "agent",
-          "params": {
-            "assertion": {
               "kind": "expr",
-              "value": "document.title.includes('{{CASE_ID}}-样本室月报.docx')"
+              "value": "(()=>{const fields=[...document.querySelectorAll('[role=\"dialog\"] input[placeholder*=\"搜索\"],[role=\"dialog\"] input[aria-label*=\"搜索\"],[role=\"dialog\"] input[type=\"search\"]')].filter(e=>e.type!==\"file\"&&e.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}));if(fields.length!==1||fields[0].value!==\"{{CASE_ID}}-样本室月报.docx\")return false;const list=[...fields[0].closest('[role=\"dialog\"]').querySelectorAll('[role=\"option\"]')].filter(n=>n.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}));const rows=list.filter(n=>n.innerText.split('\\n')[0].trim()==='{{CASE_ID}}-样本室月报.docx');if(rows.length!==1)return false;const lines=rows[0].innerText.split('\\n').map(x=>x.trim());return lines[1]==='我的资料'&&lines.slice(2).some(t=>/代号(?:[：:]|\\s)\\s*{{CASE_ID}}(?![A-Za-z0-9-])/.test(t))})()"
             },
             "timeoutMs": 10000
           }
@@ -244,9 +256,22 @@
         "name": "从指定 Word 的分享面板复制链接"
       },
       "meta": {
-        "note": "用任务的实际标题替换 {{TASK_TITLE}}。确认同名 Word 的选中页签和文件工具栏后打开“发送链接”，只复制一次。"
+        "note": "获准创建链接且未复制过才单独运行此组。先关闭资料库搜索，用实际标题绑定 {{TASK_TITLE}}。复制一次，另查记录。"
       },
       "children": [
+        {
+          "id": "task-navigation-clear",
+          "type": "waitUntil",
+          "target": "{{HOST_TARGET_ID}}",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "expr",
+              "value": "![...document.querySelectorAll('[role=dialog]')].some(d=>d.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})&&d.getBoundingClientRect().width>0)"
+            },
+            "timeoutMs": 3000
+          }
+        },
         {
           "id": "find-own-task",
           "type": "waitUntil",
@@ -329,7 +354,7 @@
           "params": {
             "assertion": {
               "kind": "expr",
-              "value": "Array.from(document.querySelectorAll('[role=\"tab\"][aria-selected=\"true\"]')).some(tab => (tab.title || tab.innerText || '').includes('{{CASE_ID}}-样本室月报.docx'))"
+              "value": "(()=>{const file='{{CASE_ID}}-样本室月报.docx';const visible=e=>e.checkVisibility({checkOpacity:true,checkVisibilityCSS:true});const tabs=[...document.querySelectorAll('[role=tab][aria-selected=true]')].filter(t=>visible(t)&&(t.title||t.innerText).trim()===file);const tools=[...document.querySelectorAll('button[aria-haspopup=menu]')].filter(b=>visible(b)&&b.getAttribute('aria-label')==='分享 '+file&&[...b.parentElement.parentElement.querySelectorAll('[aria-label]')].some(s=>s.getAttribute('aria-label')==='保存 '+file));if(tabs.length!==1||tools.length!==1)return false;let bar=tools[0].parentElement.parentElement;while(bar&&bar!==document.body){const pane=bar.nextElementSibling;if(pane&&visible(pane)&&pane.tagName==='DIV'&&pane.getBoundingClientRect().width>0&&pane.getBoundingClientRect().height>0)return !/文件出错或已被删除|预览加载中/.test(bar.parentElement.innerText);bar=bar.parentElement}return false})()"
             },
             "timeoutMs": 15000
           }

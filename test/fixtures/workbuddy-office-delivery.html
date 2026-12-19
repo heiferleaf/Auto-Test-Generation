@@ -5,16 +5,26 @@
 <div contenteditable="true" role="textbox" aria-label="任务描述" style="min-height: 2em"></div>
 <button id="send" aria-label="发送" disabled>发送</button>
 <p id="message"></p>
+<p>其他任务报告：文件出错或已被删除</p>
+<div role="button" id="task" hidden><span>样本室月报任务</span></div>
+<div role="dialog" id="file-search" hidden><input placeholder="搜索文件"></div>
 <section id="cards"></section>
 <button id="all" hidden>查看所有产物</button>
 <aside id="list" hidden></aside>
 <section id="preview" hidden>
   <div role="tab" aria-selected="true"></div>
-  <div><div id="save" role="button"></div><span><button id="share" aria-haspopup="menu" aria-expanded="false" aria-controls="channels"></button></span></div>
+  <div>
+    <div id="save" role="button"></div><button id="upload">上传到云端</button>
+    <span><button id="share" aria-haspopup="menu" aria-expanded="false" aria-controls="channels"></button></span>
+  </div>
+  <!-- The file viewer has its own page. Only the host's error state is readable here. -->
+  <div id="file-content" style="min-height: 2em"><div hidden>文件出错或已被删除</div></div>
+  <div role="menu" id="destinations" hidden><button>资料库</button></div>
   <ul role="none" id="channels" aria-labelledby="share" hidden></ul>
+  <section id="link" hidden><button></button><button aria-label="关闭">关闭</button><button>复制链接</button></section>
 </section>
 <aside aria-label="其他面板"><ul role="menu" id="other-menu" aria-label="另一文件的分享渠道" hidden></ul></aside>
-<script>
+<script type="module">
   const find = selector => document.querySelector(selector);
   const editor = find('[contenteditable]');
   const send = find('#send');
@@ -27,6 +37,13 @@
   const evidence = window.officeEvidence = { tasks: [], previews: [], menus: [], channelClicks: [] };
   let opened;
 
+  find('#task').onclick = () => { find('#all').hidden = false; };
+  find('#upload').onclick = () => { find('#destinations').hidden = false; };
+  const actions = window.fileActions = [];
+  for (const type of ['pointerdown', 'click']) preview.addEventListener(type, event => {
+    const target = event.target.closest('button, [role=menuitem]');
+    if (target) actions.push(type + ' ' + target.innerText.split('\n')[0]);
+  });
   editor.addEventListener('input', () => { send.disabled = !editor.textContent.trim(); });
   send.onclick = () => {
     evidence.tasks.push(editor.textContent);
@@ -45,6 +62,8 @@
     share.setAttribute('aria-expanded', 'false');
     const tab = preview.querySelector('[role=tab]');
     tab.title = tab.textContent = file.name;
+    find('#upload').setAttribute('aria-label', '将 ' + file.name + ' 上传到云端');
+    find('#link button').textContent = file.name;
     find('#save').setAttribute('aria-label', '保存 ' + file.name);
     share.setAttribute('aria-label', '分享 ' + file.name);
     share.textContent = '分享';
@@ -75,7 +94,10 @@
     const description = document.createElement('small');
     description.textContent = '查看此方式的说明';
     channel.append(caption, description);
-    channel.onclick = () => evidence.channelClicks.push({ file: opened.id, name });
+    channel.onclick = () => {
+      evidence.channelClicks.push({ file: opened.id, name });
+      if (name === '发送链接') find('#link').hidden = false;
+    };
     container.append(channel);
   }
   share.onclick = () => {
