@@ -293,6 +293,7 @@ export class CfgView {
   private dotRaf = 0;
   /** 最近一次渲染的脚本：折叠/缩放后整树重渲染需要。 */
   private lastScript: Script | undefined;
+  private flatTree?: HTMLElement;
   /** stepId → Step 的 O(1) 索引：nodeLabel 取叶子文案不再每节点全树遍历（O(n²)→O(n)）。 */
   private stepIndex = new Map<string, Step>();
 
@@ -557,6 +558,7 @@ export class CfgView {
       this.dotRaf = 0;
     }
     this.mount = mount;
+    this.flatTree = undefined;
     this.nodeEls.clear();
     this.selectedId = undefined;
     this.bindDelegation(mount); // 新 mount 需要自己的委托（WeakSet 保证不重复绑定）
@@ -564,6 +566,43 @@ export class CfgView {
     this.bindPointerDrag(mount);
     this.bindMarquee(mount);
     this.ensureDotField();
+  }
+
+  private appendTopLevel(root: HTMLElement, node: CfgNode, index: number): void {
+    if (index > 0) {
+      const flow = document.createElement('div');
+      flow.className = 'ui-shell-cfg-flow';
+      flow.setAttribute('data-cfg-flow', 'true');
+      flow.textContent = '↓';
+      root.appendChild(flow);
+    }
+    root.appendChild(this.renderNode(node, true));
+  }
+
+  /** Only the recorder can guarantee the prefix is unchanged. Nested edges need a full layout. */
+  patchRecordedTail(before: Script, script: Script): boolean {
+    const root = this.flatTree;
+    if (this.lastScript !== before || !root || root.parentElement !== this.mount) return false;
+    const index = script.steps.length - 1;
+    const tail = script.steps[index];
+    if (!tail || !isLeafStep(tail)) return false;
+    const node = buildNode(tail, []);
+    if (!node?.isLeaf) return false;
+
+    if (index === before.steps.length && !this.stepIndex.has(tail.id)) {
+      this.stepIndex.set(tail.id, tail);
+      this.appendTopLevel(root, node, index);
+    } else {
+      const old = before.steps[index];
+      if (script.steps.length !== before.steps.length || tail.type !== 'fill'
+        || old.type !== 'fill' || old.id !== tail.id) return false;
+      const label = this.nodeEls.get(tail.id)?.querySelector('[data-locator-text]');
+      if (!label) return false;
+      this.stepIndex.set(tail.id, tail);
+      label.textContent = ' ' + this.nodeActionText(node);
+    }
+    this.lastScript = script;
+    return true;
   }
 
   /** 渲染整棵图（幂等：先清空已有节点再重建）。 */
@@ -575,6 +614,7 @@ export class CfgView {
     this.nodeEls.clear();
     this.selectedId = undefined;
     this.lastScript = script;
+    this.flatTree = undefined;
     // O(1) 索引：一次展平建表，nodeLabel 取叶子文案不再每节点全树遍历（O(n²)→O(n)）。
     this.stepIndex = buildStepIndex(script);
     this.ensureDotField();
@@ -607,16 +647,8 @@ export class CfgView {
     root.style.marginLeft = '12px';
     root.style.boxSizing = 'border-box';
     root.setAttribute('data-cfg-inset', 'true');
-    graph.nodes.forEach((n, i) => {
-      if (i > 0) {
-        const flow = document.createElement('div');
-        flow.className = 'ui-shell-cfg-flow';
-        flow.setAttribute('data-cfg-flow', 'true');
-        flow.textContent = '↓';
-        root.appendChild(flow);
-      }
-      root.appendChild(this.renderNode(n, true));
-    });
+    graph.nodes.forEach((node, index) => this.appendTopLevel(root, node, index));
+    if (graph.nodes.every(node => node.isLeaf) && graph.nodes.length === script.steps.length) this.flatTree = root;
     this.mount.appendChild(root);
     this.paintEdges(root, graph);
     // 不画 minimap：和组框叠在一起时看不出作用（spec D11）。
@@ -694,7 +726,7 @@ export class CfgView {
       const status = document.createElement('span');
       status.className = 'ui-shell-cfg-status';
       status.setAttribute('data-cfg-status-label', 'true');
-      status.textContent = step?.source === 'recorded' ? '已录制' : '未执行';
+      status.textContent = '未执行';
       inner.appendChild(status);
       el.appendChild(inner);
     }

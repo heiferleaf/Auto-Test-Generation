@@ -990,25 +990,19 @@ export class UiShell {
       const previous = this.recordedHistory[this.recordedHistory.length - 1];
       if (last?.type === 'fill' && previous?.stepId === last.id && last.target === ev.target && sameFillLocator(last.locator, ev.locator)) {
         previous.event = ev;
+        const before = this.script;
         this.updateRecordedFill(last, ev);
-        this.cfgView?.update(this.script);
-        this.syncAllCfgShots();
+        this.renderRecordedTail(before);
         void this.captureStepShot(last.id, shotLocatorOf(last), ev.target);
         this.selectStep(last.id);
         return;
       }
-      const step = asAtomicGroup(this.recorder.toSingleStep(ev));
-      this.recordedHistory.push({ event: ev, stepId: step.id });
-      this.script = ScriptEditor.insert(this.script, step);
-      this.appendStepEl(step);
-      void this.captureStepShot(step.id, shotLocatorOf(step), ev.target);
-      this.selectStep(step.id);
-      return;
     }
+    const before = this.script;
     const step = asAtomicGroup(this.recorder.toSingleStep(ev));
     this.recordedHistory.push({ event: ev, stepId: step.id });
     this.script = ScriptEditor.insert(this.script, step);
-    this.appendStepEl(step);
+    this.renderRecordedTail(before);
     void this.captureStepShot(step.id, shotLocatorOf(step), ev.target);
     this.selectStep(step.id);
   }
@@ -3494,12 +3488,13 @@ export class UiShell {
     return item;
   }
 
-  /** 增量把新录制步画进 CFG（不再维护线性步骤列表）。 */
-  private appendStepEl(_step: Step): void {
+  /** Ordinary captures only append a step or replace a final fill. Rebuild for structural edits. */
+  private renderRecordedTail(before: Script): void {
     if (!this.cfgView) {
       this.render();
       return;
     }
+    if (this.cfgView.patchRecordedTail(before, this.script)) return;
     this.cfgView.update(this.script);
     this.syncAllCfgStatuses();
     this.syncAllCfgShots();
