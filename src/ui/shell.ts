@@ -1097,7 +1097,7 @@ export class UiShell {
     this.detailOpen = true;
     this.cfgPrimary = true;
     this.render();
-    void this.captureStepShot(wrapped.id, shotLocatorOf(wrapped), wrapped.target);
+    void this.captureDraftShot(wrapped);
     this.selectStep(wrapped.id);
   }
 
@@ -1460,7 +1460,7 @@ export class UiShell {
     this.saveNotice = true;
     this.detailOpen = true;
     this.render();
-    if (visualChanged && this.connected) void this.captureStepShot(stepId, shotLocatorOf(saved), saved.target);
+    if (visualChanged && this.connected) void this.captureDraftShot(saved);
     this.saveNoticeTimer = view?.setTimeout(() => this.clearSaveNotice(), 1600);
   }
 
@@ -2343,6 +2343,26 @@ export class UiShell {
   private shotRequests = new Map<string, number>();
   private nextShotRequest = 0;
 
+  /** A draft follows the same default as replay. An Agent's observation cursor may be on another page. */
+  private async captureDraftShot(step: Step): Promise<void> {
+    if (!this.connected || isPureTimer(step)) return;
+    let target = step.target;
+    if (!target) {
+      try {
+        const pages = this.kernel.listTargets().filter(entry => entry.type === 'page');
+        if (pages.length === 1) target = pages[0].id;
+      } catch { /* No trustworthy target list, keep this step without a picture. */ }
+      if (!target) {
+        if (this.invalidatedShots.has(step.id)) {
+          this.invalidatedShots.set(step.id, '定位已修改，无法确认唯一软件界面，暂无截图。');
+          if (this.selectedStepId === step.id) this.showStoredShot(step.id);
+        }
+        return;
+      }
+    }
+    await this.captureStepShot(step.id, shotLocatorOf(step), target);
+  }
+
   private async captureStepShot(stepId: string, loc?: Locator, target?: string): Promise<void> {
     const ticket = ++this.nextShotRequest;
     this.shotRequests.set(stepId, ticket);
@@ -2387,12 +2407,14 @@ export class UiShell {
   private async backfillStepShots(): Promise<void> {
     if (!this.connected) return;
     const gen = ++this.shotBackfillGen;
-    for (const step of this.flattenSteps()) {
+    // A capture yields to the editor. Resolve each id again so a saved or deleted step
+    // cannot be overwritten by an older locator that was still waiting its turn.
+    for (const id of [...this.previewSteps.keys()]) {
       if (gen !== this.shotBackfillGen) return;
-      if (step.children?.length) continue;
-      if (isPureTimer(step) || this.missingRunShots.has(step.id)) continue;
-      if (this.stepShots.has(step.id)) continue;
-      await this.captureStepShot(step.id, shotLocatorOf(step), step.target);
+      const step = this.previewSteps.get(id);
+      if (!step || step.children?.length || this.missingRunShots.has(id)) continue;
+      if (this.stepShots.has(id) || this.shotRequests.has(id)) continue;
+      await this.captureDraftShot(step);
     }
   }
 
@@ -3038,7 +3060,11 @@ export class UiShell {
     this.renderedScriptKey = currentScriptKey;
     this.previewSteps.clear();
     for (const step of this.flattenSteps()) this.previewSteps.set(step.id, step);
-    for (const id of this.invalidatedShots.keys()) if (!this.previewSteps.has(id)) this.invalidatedShots.delete(id);
+    // Removing a step or branch also retires its pending capture. A late response must
+    // not put the deleted picture back in the draft or the next export.
+    for (const cache of [this.stepShots, this.shotRequests, this.invalidatedShots, this.missingRunShots]) {
+      for (const id of cache.keys()) if (!this.previewSteps.has(id)) cache.delete(id);
+    }
 
     // 持久横幅（演示模式/录制警告）：render 每次重建 DOM，故 banner 必须从实例字段重新渲染，
     // 否则 insertStep 等后续 render 会把它冲掉（此前 banner 在 render 外 prepend 即被此问题吞掉）。

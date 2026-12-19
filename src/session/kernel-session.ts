@@ -73,7 +73,8 @@ export class KernelSession {
           delete shots[stepId];
           if (status === 'running') {
             // 先拍再放行动作。真实点击复用一次严格定位的预拍，避免截图之间控件消失或错位。
-            const preview = plan?.get(stepId);
+            // Older workbenches include timers in the plan, but a delay has no page to capture.
+            const preview = isPureTimer(step) ? undefined : plan?.get(stepId);
             let shot: string | undefined;
             if (step.type === 'click') {
               const capture = await this.preClickScene(step);

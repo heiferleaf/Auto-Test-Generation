@@ -129,10 +129,33 @@ export function stepAssertion(step: Step): Assertion | undefined {
   return step.expect;
 }
 
+/** Only assertions that actually read an element can identify a region in a preview or a run. */
+export function assertionLocator(assertion: Assertion | undefined): Locator | undefined {
+  if (!assertion) return undefined;
+  switch (assertion.kind) {
+    case 'exists':
+    case 'visible':
+    case 'textContains':
+    case 'elementVisibleInViewport':
+    case 'screenshotMatches':
+    case 'visionPrompt':
+      return assertion.locator;
+    case 'titleIs':
+    case 'urlMatches':
+    case 'expr':
+      // These strategies read page state or an expression, even if imported data retains an old locator.
+      return undefined;
+    default: {
+      const unknownKind: never = assertion.kind;
+      throw new Error(`未定义断言定位策略: ${unknownKind}`);
+    }
+  }
+}
+
 /** 视觉证据应指向真正执行/判断的对象，不能被断言步上的冗余 action locator 覆盖。 */
 export function stepLocator(step: Step): Locator | undefined {
-  if (step.control?.kind === 'if' || step.control?.kind === 'while') return step.control.condition?.locator;
-  if (step.type === 'assert' || step.type === 'waitUntil') return stepAssertion(step)?.locator;
+  if (step.control?.kind === 'if' || step.control?.kind === 'while') return assertionLocator(step.control.condition);
+  if (step.type === 'assert' || step.type === 'waitUntil') return assertionLocator(stepAssertion(step));
   return step.locator;
 }
 
