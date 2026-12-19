@@ -85,6 +85,18 @@ export class WorkbenchAdapter implements CdpAdapter, VisualCapable {
       throw error;
     }
   }
+  async checkElement(kind: 'visible' | 'exists', locator: Locator): Promise<boolean> {
+    const reply = await this.call<unknown>('query', locator, kind);
+    if (reply && typeof reply === 'object' && 'passed' in reply && typeof reply.passed === 'boolean') {
+      return reply.passed;
+    }
+    // Older bridges ignore the hint and return the original DOM node or null.
+    if (reply === null) return false;
+    if (reply && typeof reply === 'object' && 'visible' in reply && typeof reply.visible === 'boolean') {
+      return kind === 'exists' || reply.visible;
+    }
+    throw new Error('元素查询响应无效，无法判断是否存在或可见');
+  }
   query(locator: Locator): Promise<unknown> { return this.call('query', locator); }
   locateVisual(locator: Locator): Promise<VisualRect> { return this.call('locateVisual', locator); }
   async screenshot(options?: ScreenshotOptions): Promise<Buffer> {

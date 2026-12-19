@@ -180,6 +180,10 @@ export interface CdpAdapter {
   snapshotTarget?(id: string): Promise<SerializedNode[]>;
   /** Read a single explicit renderer without changing the cursor used by other clients. */
   readText?(request: TextRequest): Promise<TextObservation>;
+  /** A complete query returns null for no match or a node with boolean visibility. */
+  readonly completeElementQuery?: true;
+  /** A remote owner can evaluate these conditions with its local adapter's actual capabilities. */
+  checkElement?(kind: 'visible' | 'exists', loc: Locator): Promise<boolean>;
   query(loc: Locator): Promise<unknown>;
   /**
    * 整页可读文本（含非交互元素，如无 role 的 div/p/span 里的状态提示）。
@@ -692,6 +696,8 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
     // Capture the renderer synchronously, before another client can move the observation cursor.
     return this.currentTarget().snapshot();
   }
+
+  readonly completeElementQuery = true;
 
   /** Return serializable current element state; both page and webview use the same DOM query. */
   async query(loc: Locator): Promise<unknown> {

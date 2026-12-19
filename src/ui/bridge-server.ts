@@ -8,6 +8,7 @@
 import { WebSocketServer, type WebSocket } from 'ws';
 import type { IncomingMessage } from 'node:http';
 import { CdpError, PlaywrightCdpAdapter, readTargetSnapshot } from '../cdp/adapter';
+import { runAssertion } from '../executor/assert';
 import { readTargetText } from '../cdp/text-observation';
 import type { UiKernel } from './shell';
 import type { SharedRun } from '../session/shared-state';
@@ -269,6 +270,12 @@ export function attachKernelBridge(
           return;
         }
         // A second client must not mutate the active run's target or inject extra input around the lock.
+        if (method === 'query' && (req.args?.[1] === 'visible' || req.args?.[1] === 'exists')) {
+          // Only the owner can distinguish a definitive miss from a snapshot-only adapter.
+          const result = await runAssertion(adapter, { kind: req.args[1], locator: req.args[0] as Locator });
+          send({ id: req.id, ok: true, result });
+          return;
+        }
         if (method === 'readText') {
           session.assertIdle();
           if (!Array.isArray(req.args) || req.args.length !== 1) throw new Error('readText 需要一个读取请求');

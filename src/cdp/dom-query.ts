@@ -677,6 +677,9 @@ function renderedRegionSource(locator: Locator | undefined, observe: string): st
 
 /** Return serialized real element state instead of guessing CSS/XPath from snapshot tags. */
 export function readElementSource(locator: Locator): string {
+  // Exact identity remains binding even when a structural selector returns only one candidate.
+  const exactLabel = locator.textExact === true && (locator.name !== undefined || locator.text !== undefined);
+  const exactXPath = exactLabel && !!locator.xpath;
   return elementOperationSource(locator, `
     if (!el || el.nodeType !== 1) return null;
     const visual = visualStateOf(el);
@@ -687,7 +690,11 @@ export function readElementSource(locator: Locator): string {
       enabled: enabledOf(el), visible: visual.visible,
       rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height }
     };
-  `, { scopedExactText: true, preferVisibleSemantic: true });
+  `, {
+    scopedExactText: true, preferVisibleSemantic: true,
+    strictIdentity: exactLabel && !!(locator.css || locator.xpath),
+    requireUnique: exactXPath, intersectXPath: exactXPath,
+  });
 }
 
 /** Read page text including open shadow roots, beyond the interactive snapshot's text limit. */

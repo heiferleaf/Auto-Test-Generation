@@ -4,6 +4,11 @@
 > 项目约定见 [项目约定](../../AGENTS.md)。日常使用 `npm test` 启动默认回归，真机用例按环境开关启用，
 > 真机测试靠 `CODEBUDDY_LIVE=1` / `WORKBUDDY_LIVE=1` 环境变量开启，命令仍是 `npm test -- <文件>`。
 
+## 完整定位与可见性
+
+- `npm test -- test/condition-identity-transport.test.ts` 测损坏响应、未命中、隐藏和可见状态，并在工作台上比较断言、等待和脚本分支。核对查询次数、未执行路径和副作用。
+- 设置 `CONDITION_IDENTITY_LIVE=1` 与 `INDEPENDENT_CHROME_EXE`，运行 `test/condition-identity-live.browser.test.ts`。另设 `ATG_RENDERED_TEXT_ELECTRON` 覆盖独立内嵌页。比较长标题、独立可访问名称、结构限定和同页干扰项，以实际点击为准。
+
 ## 循环与分支的实际执行顺序
 
 - `npm test -- test/step-trace-contract.test.ts` 核对旧回执、注入适配器和共享工作台的运行归属、真实先后、计数和裁剪。不能用同一次重新读条件来推断上一次结果。

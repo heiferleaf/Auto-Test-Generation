@@ -31,6 +31,16 @@ const preview = (s: string): string => {
   const flat = s.replace(/\s+/g, ' ').trim();
   return flat.length > 160 ? flat.slice(0, 160) + '…' : flat || '(空)';
 };
+// A damaged response is not evidence of absence. Executing an else branch could also write data.
+async function queryElement(adapter: CdpAdapter, locator: Locator) {
+  const hit = await adapter.query(locator);
+  if (adapter.completeElementQuery && hit !== null &&
+      (!hit || typeof hit !== 'object' || !('visible' in hit) || typeof hit.visible !== 'boolean')) {
+    throw new Error('元素查询响应无效，无法判断是否存在或可见');
+  }
+  return hit;
+}
+
 function observed(passed: boolean, ctx: AssertionContext | null | undefined, explain: () => string): AssertionOutcome {
   return !passed && ctx?.describeMismatch ? { passed, reason: explain() } : { passed };
 }
@@ -119,14 +129,17 @@ export const assertionHandlers: Record<AssertionKind, AssertionHandler> = {
   },
 
   exists: async (adapter, assertion, ctx) => {
-    const hit = await adapter.query(noLoc(assertion.locator));
-    return observed(hit != null, ctx, () => '未找到节点（locator=' + JSON.stringify(assertion.locator) + '）');
+    const loc = noLoc(assertion.locator);
+    const exists = adapter.checkElement ? await adapter.checkElement('exists', loc) : (await queryElement(adapter, loc)) != null;
+    return observed(exists, ctx, () => '未找到节点（locator=' + JSON.stringify(assertion.locator) + '）');
   },
 
   // Prefer serialized current DOM visibility; semantic-only adapters retain a snapshot fallback.
   visible: async (adapter, assertion, ctx) => {
     const loc = noLoc(assertion.locator);
-    const hit = await adapter.query(loc);
+    if (adapter.checkElement) return observed(await adapter.checkElement('visible', loc), ctx, () => '未找到可见节点');
+    const hit = await queryElement(adapter, loc);
+    if (adapter.completeElementQuery && hit === null) return observed(false, ctx, () => '未找到节点');
     if (hit && typeof hit === 'object' && typeof (hit as { visible?: unknown }).visible === 'boolean') {
       return observed((hit as { visible: boolean }).visible, ctx, () => '节点存在但不可见');
     }

@@ -76,7 +76,7 @@
 
 当点击步骤同时指定 CSS 范围和精确可见文字，并省略 XPath 时，在该范围内核对完整文字及其余已填写的身份条件。只对一个符合条件的可见对象派发点击，截图和对象读取使用同一选择规则。详见[定位时序及反例](electron-coverage-and-replay.md#511-以范围和精确文字点击一个业务对象)。
 
-断言 `kind` 现有：`exists` `visible` `textContains` `titleIs` `urlMatches` `expr` `elementVisibleInViewport` `screenshotMatches` `visionPrompt`。`textContains` 的 `locator` 可选：有则读取该元素的实际文本，无则读取指定目标的真实页面文本；普通只读段落也必须可读，交互快照的截断文本或辅助名称不能代替它。正文条件要求混合线索一致且区域唯一可见。其它操作的混合定位见 RD-07。任意 `expr` 不具备已证明只读的轮询保证（RD-06）。
+断言 `kind` 现有：`exists` `visible` `textContains` `titleIs` `urlMatches` `expr` `elementVisibleInViewport` `screenshotMatches` `visionPrompt`。[存在性与可见性](electron-coverage-and-replay.md#559-可见性条件遵守完整查询结果)按真实查询结果判断，精确名称或正文不能用截断预览代替。`textContains` 的 `locator` 可选：有则读取该元素的实际文本，无则读取指定目标的真实页面文本；普通只读段落也必须可读，交互快照的截断文本或辅助名称不能代替它。正文条件要求混合线索一致且区域唯一可见。其它操作的混合定位见 RD-07。任意 `expr` 不具备已证明只读的轮询保证（RD-06）。
 
 可选根字段 `shots`：`stepId → png data URL`。步骤对象本身不加 png。本地导入与连接都不会自动拍摄软件。共享会话打开稿件时，可为缺图的步骤采集当前界面。执行时的配图和失败现场分别标明对应步骤。
 
