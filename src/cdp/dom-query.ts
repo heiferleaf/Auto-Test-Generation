@@ -366,22 +366,39 @@ function identityMatcherSource(exact: boolean): string {
   `;
 }
 
-/** Playwright's role query already resolves the accessible name. Transparent nodes still need exclusion. */
-export const VISIBLE_ROLE_CLICK_SOURCE = `nodes => {
-  ${VISIBILITY_SOURCE}
-  const visible = visibilityForPass();
-  const modal = (${MODAL_SCOPE_SOURCE})(document);
-  let subject = null, background = null;
-  for (const node of nodes) {
-    if (!visible(node)) continue;
-    if (!modal.allows(node)) { background = node; continue; }
-    if (subject) throw new Error('LOCATOR_AMBIGUOUS: 角色和名称匹配多个可见控件');
-    subject = node;
-  }
-  if (!subject) modal.require(background);
-  if (!subject) throw new Error('CLICK: 未找到角色和名称匹配的可见控件');
-  return subject;
-}`;
+/** Playwright resolves role queries. A test id only identifies a set, so match its other clues here. */
+export function visibleSubjectSource(identity?: Locator, action: 'CLICK' | 'FILL' = 'CLICK'): string {
+  const filter = identity ? `
+    const loc = ${JSON.stringify(identity)};
+    ${DISCLOSURE_SUMMARY_SOURCE}
+    ${ELEMENT_NAME_SOURCE}
+    ${identityMatcherSource(false)}
+  ` : '';
+  return `(nodes, editor) => {
+    ${filter}
+    ${VISIBILITY_SOURCE}
+    ${action === 'FILL' ? EDIT_CONTEXT_VISUAL_OWNER_SOURCE : ''}
+    const visible = visibilityForPass();
+    const modal = (${MODAL_SCOPE_SOURCE})(document);
+    let subject = null, background = null;
+    for (const node of nodes) {
+      ${identity ? 'if (!matchesIdentity(node)) continue;' : ''}
+      if (!visible(node)${action === 'FILL' ? ' && !editContextVisualOwnerOf(node)' : ''}) continue;
+      if (!modal.allows(node)) { background = node; continue; }
+      if (subject) throw new Error('LOCATOR_AMBIGUOUS: 定位信息匹配多个可见控件');
+      subject = node;
+    }
+    if (!subject) modal.require(background);
+    if (!subject) throw new Error('${action}: 未找到符合定位信息的可见控件');
+    ${action === 'FILL' ? `
+      if (editor) {
+        if (!modal.allows(editor) || !(visible(editor) || editContextVisualOwnerOf(editor))) {
+          throw new Error('FILL: 已定位的编辑区域不可见或归属已变化');
+        }
+      }` : ''}
+    return subject;
+  }`;
+}
 
 /** Keep Playwright's actual matches, including selectors that cross a shadow host. */
 export function componentClickSource(locator: Locator): string {

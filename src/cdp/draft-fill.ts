@@ -46,7 +46,7 @@ const TRUSTED_EDIT_GUARD = String.raw`
   `;
 
 /** Pin the resolved control through focus and beforeinput. A focus handler can open a dialog. */
-export async function fillPinnedField(editor: ElementHandle<HTMLElement>, value: string): Promise<void> {
+export async function fillPinnedField(editor: ElementHandle<HTMLElement>, value: string, verifySelection?: () => Promise<void>): Promise<void> {
   const prepare = `el => {
     const value = ${JSON.stringify(value)};
     const win = el.ownerDocument.defaultView;
@@ -69,8 +69,10 @@ export async function fillPinnedField(editor: ElementHandle<HTMLElement>, value:
   }`;
   const finish = await editor.evaluateHandle((node, source) => (0, eval)(source)(node) as () => void, prepare);
   try {
-    try { await editor.fill(value, { timeout: 1500 }); }
-    finally { await finish.evaluate(release => release()); }
+    try {
+      await verifySelection?.();
+      await editor.fill(value, { timeout: 1500 });
+    } finally { await finish.evaluate(release => release()); }
   } finally { await finish.dispose().catch(() => undefined); }
 }
 

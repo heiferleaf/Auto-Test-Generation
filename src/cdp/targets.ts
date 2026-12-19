@@ -8,7 +8,7 @@ import type { WebSocket as WsType } from 'ws';
 import type { Locator } from '../types/step';
 import { isNonActionableName, isNonActionableRole } from '../recorder/inject';
 import { acquireClickSubject, CARD_CLICK_POINT_SOURCE, CLICK_HANDLER_SOURCE, DISCLOSURE_OWNER, ELEMENT_CLICK_POINT_SOURCE, hoverOwnedPoint, UnconfirmedClickError, type ClickPoint } from './click-handler';
-import { VISIBLE_ROLE_CLICK_SOURCE, componentClickSource, elementOperationSource, exactClickOperationSource, hasExactClickSubject, hasRecordedButtonPosition } from './dom-query';
+import { visibleSubjectSource, componentClickSource, elementOperationSource, exactClickOperationSource, hasExactClickSubject, hasRecordedButtonPosition } from './dom-query';
 import { discoverEmbeddedFrames } from './embedded-frames';
 import { fillPinnedDraft, fillPinnedField } from './draft-fill';
 import { topLevelHitPoint } from './frame-hit-point';
@@ -377,16 +377,24 @@ type ClickRecipient = Pick<PwLocator, 'evaluate' | 'evaluateHandle' | 'click' | 
 
 type ScopedClick = { scope: PwLocator; match: string; kind: 'named' | 'component' };
 
+// Label text forwards activation to its control. A nested native action handles its own press.
+const labelActivation = 'label,button,a[href],input,select,textarea,summary,details,audio[controls],video[controls]';
+
 /** Pin the match inside the scan. An index could refer to a different row by the next renderer call. */
 async function pinScopedClick(page: Page | Frame, { scope, match }: ScopedClick) {
-  const holder = await page.evaluateHandle(() => ({} as { subject: Element }));
+  const holder = await page.evaluateHandle(() => ({} as { subject: Element; control?: HTMLElement | null }));
   try {
     await scope.evaluateAll((nodes, args) => {
       const node = (0, eval)(args.match)(nodes);
       args.holder.subject = (0, eval)(args.owner)(node) || node;
-    }, { match, owner: DISCLOSURE_OWNER, holder });
-    return await holder.evaluateHandle(value => value.subject);
-  } finally { await holder.dispose().catch(() => {}); }
+      // A stable label can start activating another control during hover.
+      args.holder.control = node.closest(args.labelActivation)?.control;
+    }, { match, owner: DISCLOSURE_OWNER, holder, labelActivation });
+    return { subject: await holder.evaluateHandle(value => value.subject), holder };
+  } catch (error) {
+    await holder.dispose().catch(() => {});
+    throw error;
+  }
 }
 
 /** Keep the selected object until the operation ends, even if neighboring rows are reordered. */
@@ -394,12 +402,13 @@ export async function withClickOnPage<T>(page: Page | Frame, loc: Locator, use: 
   const selected = hasExactClickSubject(loc) ? undefined : await resolveClickOnPage(page, loc);
   if (selected && 'scope' in selected) {
     const { scope, match } = selected;
-    const subject = await pinScopedClick(page, selected);
+    const { subject, holder } = await pinScopedClick(page, selected);
     const verify = async () => {
       const same = await scope.evaluateAll((nodes, args) => {
         const node = (0, eval)(args.match)(nodes);
-        return ((0, eval)(args.owner)(node) || node) === args.subject;
-      }, { match, owner: DISCLOSURE_OWNER, subject });
+        const control = node.closest(args.labelActivation)?.control;
+        return control === args.holder.control && ((0, eval)(args.owner)(node) || node) === args.holder.subject;
+      }, { match, owner: DISCLOSURE_OWNER, holder, labelActivation });
       if (!same) throw new Error('CLICK: 定位所指的操作对象已变化');
     };
     try {
@@ -409,7 +418,7 @@ export async function withClickOnPage<T>(page: Page | Frame, loc: Locator, use: 
       }
       await verify();
       return await use(subject, 'pinned', verify);
-    } finally { await subject.dispose().catch(() => {}); }
+    } finally { await Promise.allSettled([subject.dispose(), holder.dispose()]); }
   }
   if (selected) {
     const { locator, disclosure } = selected;
@@ -453,6 +462,11 @@ async function clickAtPointer(mouse: Mouse): Promise<void> {
 /** Preserve the established fallback order for scripts without a scoped exact text requirement. */
 async function resolveClickOnPage(page: Page | Frame, loc: Locator): Promise<{ locator: PwLocator; disclosure: boolean } | ScopedClick> {
   const l = loc ?? {};
+  // Keep the whole scoped query for the picture, the press and the checks on both sides of hover.
+  // A missing or renamed row must never fall through to a different row or a page-wide label.
+  if (l.testId && !l.css && !l.xpath) {
+    return { scope: page.getByTestId(l.testId), kind: 'named', match: visibleSubjectSource(l) };
+  }
   const text = isNonActionableName(l.text ?? l.name) ? undefined : (l.text ?? l.name);
   const roleOk = !!l.role && !isNonActionableRole(l.role) && (l.role || '').toLowerCase() !== 'generic';
   const candidates: PwLocator[] = [];
@@ -492,7 +506,7 @@ async function resolveClickOnPage(page: Page | Frame, loc: Locator): Promise<{ l
     // Once role and name have matched, a text fallback could activate a different control.
     // Retain this query so the picture and both sides of hover check the same candidate set.
     if (roleOk && text && !l.css && !l.xpath && !l.testId && cand === candidates[0]) {
-      return { scope: cand, kind: 'named', match: VISIBLE_ROLE_CLICK_SOURCE };
+      return { scope: cand, kind: 'named', match: visibleSubjectSource() };
     }
     // A selector can be unique inside each component and still match unrelated actions.
     // Never fall through to a page-wide label when the supplied scope is ambiguous.
@@ -586,12 +600,16 @@ export async function fillOnPage(page: Page | Frame, loc: Locator, value: string
   if (l.css) candidates.push(page.locator(l.css));
   if (l.xpath) candidates.push(page.locator(l.xpath.startsWith('xpath=') ? l.xpath : `xpath=${l.xpath}`));
   const structuralCount = candidates.length;
-  candidates.push(...identities);
+  // Use the same matcher for a single surviving id and for repeated rows. Never fall through
+  // to an unrelated form when another row still has the requested name.
+  const match = l.testId && !structuralCount ? visibleSubjectSource(l, 'FILL') : undefined;
+  if (match) candidates.push(identities[0]);
+  else candidates.push(...identities);
 
   // The renderer bag pins actual subjects during resolution without putting state on the application.
   const retained: import('playwright').JSHandle[] = [];
   try {
-    const references = await page.evaluateHandle(() => ({ targets: [] as FillReference[], fields: [] as HTMLElement[] }));
+    const references = await page.evaluateHandle((): FillReferences => ({ targets: [], fields: [] }));
     retained.push(references);
     if (namedEditor) {
       // A rich textbox can be named in the snapshot by its own rendered prompt or current draft.
@@ -622,7 +640,7 @@ export async function fillOnPage(page: Page | Frame, loc: Locator, value: string
     for (const [candidateIndex, candidate] of candidates.entries()) {
       let resolution: FillResolution;
       try {
-        resolution = await resolveFillTargets(candidate, references);
+        resolution = await resolveFillTargets(candidate, references, match);
       } catch (error) {
         // A known structural EditContext must not become a different input when an app unmounts it.
         if (candidateIndex < structuralCount && error instanceof EditContextReadError) throw error;
@@ -652,11 +670,21 @@ export async function fillOnPage(page: Page | Frame, loc: Locator, value: string
     }
     if (!chosen) throw lastErr instanceof Error ? lastErr : new Error('FILL: 未找到可填充元素，请核实 locator');
 
+    // A focus handler can rename the same input or mount another copy of the row.
+    const verifySelection = match ? async () => {
+      const same = await identities[0].evaluateAll((nodes, { source, state }) => {
+        const editor = state.fields[0] ?? state.targets[0]?.host;
+        const subject = (0, eval)(source)(nodes, editor);
+        return !!editor && subject === state.subject && state.hostOf?.(subject) === editor;
+      }, { source: match, state: references });
+      if (!same) throw new Error('FILL: 定位所指的编辑对象已变化');
+    } : undefined;
+
     // Commit to one located target before dispatch. A rejected action can already have changed the app.
     if (chosen.kind === 'native') {
       const field = await references.evaluateHandle((state, index) => state.fields[index], chosen.referenceIndex!);
       retained.push(field);
-      await fillPinnedField(field, value);
+      await fillPinnedField(field, value, verifySelection);
       return;
     }
     if (chosen.referenceIndex === undefined) throw new Error('FILL: 未保留原 EditContext 编辑目标');
@@ -672,6 +700,7 @@ export async function fillOnPage(page: Page | Frame, loc: Locator, value: string
     try {
       if (!(await reference.evaluate(checkFillEditContext, { ownerRequired }))) throw new Error('原宿主或编辑区域已失效');
       await host.focus();
+      await verifySelection?.();
       phase = '交换缓冲选择';
       if (!(await reference.evaluate(checkFillEditContext, { ownerRequired, focusRequired: true, selectBuffer: true }))) {
         throw new Error('原宿主、EditContext、编辑区域或焦点已失效');
@@ -683,6 +712,7 @@ export async function fillOnPage(page: Page | Frame, loc: Locator, value: string
         throw new Error('原宿主、EditContext、编辑区域或焦点已失效');
       }
       phase = '文本派发';
+      await verifySelection?.();
       if (value === '') await keyboard.press('Backspace');
       else await keyboard.insertText(value);
       phase = '派发后身份确认';
@@ -700,7 +730,7 @@ export async function fillOnPage(page: Page | Frame, loc: Locator, value: string
 
 type EditContextBuffer = { text: string; updateSelection(start: number, end: number): void };
 type FillReference = { host: Element; context: EditContextBuffer; owner: Element | null; document: Document };
-type FillReferences = { targets: FillReference[]; fields: HTMLElement[] };
+type FillReferences = { subject?: Element; targets: FillReference[]; fields: HTMLElement[]; hostOf?: (node: Element) => Element | undefined };
 type FillTarget = { element: PwLocator; kind: 'native' | 'edit-context'; renderedOwner?: true; referenceIndex?: number };
 type FillResolution = { targets: FillTarget[]; refusedZeroEditContext: boolean; blockedByModal: boolean };
 
@@ -759,44 +789,52 @@ function checkFillEditContext(subject: Element | FillReference, options: {
 }
 
 /** Resolve and deduplicate editing hosts in one read; several matching child spans can share one editor. */
-async function resolveFillTargets(candidate: PwLocator, references: import('playwright').JSHandle<FillReferences>): Promise<FillResolution> {
-  const resolved = await candidate.evaluateAll((nodes, { state, scope }) => {
+async function resolveFillTargets(candidate: PwLocator, references: import('playwright').JSHandle<FillReferences>, match?: string): Promise<FillResolution> {
+  const resolved = await candidate.evaluateAll((nodes, { state, scope, match }) => {
+    state.subject = match ? (0, eval)(match)(nodes) : undefined;
     state.targets = [];
     state.fields = [];
     const modal = (0, eval)(scope)(document);
     let blockedByModal = false;
     // Unnamed callbacks stay self-contained when tsx serializes this function for the renderer.
     // A named local arrow would reference esbuild's Node-side __name helper in browser code.
-    const matches = nodes.map((node, index) => {
-      let current: HTMLElement | null = node as HTMLElement;
-      const blocked = !!current.closest('[aria-hidden="true"], [inert]');
-      let depth = 0;
-      while (current) {
-        const context = (current as HTMLElement & { editContext?: { text: string; updateSelection?: unknown } }).editContext;
-        if (context && typeof context.text === 'string' && typeof context.updateSelection === 'function') {
-          return { host: current, context, index, depth, kind: 'edit-context' as const, blocked, zeroWidth: current.getBoundingClientRect().width === 0 };
-        }
-        const tag = current.tagName;
-        if (tag === 'INPUT' || tag === 'TEXTAREA') return { host: current, index, depth, kind: 'native' as const, blocked, zeroWidth: false };
-        // Playwright fills an associated input when the locator names its label.
-        const control = tag === 'LABEL' ? (current as HTMLLabelElement).control : null;
-        if (control?.tagName === 'INPUT' || control?.tagName === 'TEXTAREA') return { host: control, index, depth, kind: 'native' as const, blocked, zeroWidth: false };
-        if (current.isContentEditable) {
-          while (current.parentElement?.isContentEditable) {
-            current = current.parentElement;
-            depth++;
-            const parentContext = (current as HTMLElement & { editContext?: { text: string; updateSelection?: unknown } }).editContext;
-            if (parentContext && typeof parentContext.text === 'string' && typeof parentContext.updateSelection === 'function') {
-              return { host: current, context: parentContext, index, depth, kind: 'edit-context' as const, blocked, zeroWidth: current.getBoundingClientRect().width === 0 };
-            }
+    const editor = {
+      resolve(node: Element, index: number) {
+        let current: HTMLElement | null = node as HTMLElement;
+        const blocked = !!current.closest('[aria-hidden="true"], [inert]');
+        let depth = 0;
+        while (current) {
+          const context = (current as HTMLElement & { editContext?: { text: string; updateSelection?: unknown } }).editContext;
+          if (context && typeof context.text === 'string' && typeof context.updateSelection === 'function') {
+            return { host: current, context, index, depth, kind: 'edit-context' as const, blocked, zeroWidth: current.getBoundingClientRect().width === 0 };
           }
-          return { host: current, index, depth, kind: 'native' as const, blocked, zeroWidth: false };
+          const tag = current.tagName;
+          if (tag === 'INPUT' || tag === 'TEXTAREA') return { host: current, index, depth, kind: 'native' as const, blocked, zeroWidth: false };
+          // Playwright fills an associated input when the locator names its label.
+          const control = tag === 'LABEL' ? (current as HTMLLabelElement).control : null;
+          if (control?.tagName === 'INPUT' || control?.tagName === 'TEXTAREA') return { host: control, index, depth, kind: 'native' as const, blocked, zeroWidth: false };
+          if (current.isContentEditable) {
+            while (current.parentElement?.isContentEditable) {
+              current = current.parentElement;
+              depth++;
+              const parentContext = (current as HTMLElement & { editContext?: { text: string; updateSelection?: unknown } }).editContext;
+              if (parentContext && typeof parentContext.text === 'string' && typeof parentContext.updateSelection === 'function') {
+                return { host: current, context: parentContext, index, depth, kind: 'edit-context' as const, blocked, zeroWidth: current.getBoundingClientRect().width === 0 };
+              }
+            }
+            return { host: current, index, depth, kind: 'native' as const, blocked, zeroWidth: false };
+          }
+          current = current.parentElement;
+          depth++;
         }
-        current = current.parentElement;
-        depth++;
-      }
-      return null;
-    });
+        return null;
+      },
+    };
+    // The selected label or descendant can survive while its actual editing host changes.
+    // Retain this exact resolver with the short-lived renderer references for the focus check.
+    if (match) state.hostOf = node => editor.resolve(node, 0)?.host;
+    const matches = nodes.map((node, index) =>
+      match && node !== state.subject ? null : editor.resolve(node, index));
     const hosts = new Set<Element>();
     let refusedZeroEditContext = false;
     const unique: Array<{ index: number; depth: number; kind: 'native' | 'edit-context'; zeroWidth: boolean; referenceIndex?: number }> = [];
@@ -825,7 +863,7 @@ async function resolveFillTargets(candidate: PwLocator, references: import('play
       unique.push({ index: target.index, depth: target.depth, kind: target.kind, zeroWidth: target.zeroWidth, referenceIndex });
     }
     return { unique, refusedZeroEditContext, blockedByModal };
-  }, { state: references, scope: MODAL_SCOPE_SOURCE });
+  }, { state: references, scope: MODAL_SCOPE_SOURCE, match });
   const targets: FillTarget[] = [];
   let refusedZeroEditContext = resolved.refusedZeroEditContext;
   for (const match of resolved.unique) {

@@ -112,7 +112,7 @@ export class ContextFixture {
   readonly b = makeDom('B', this.trace);
   private readonly hostPointer = makePointer(this.a);
   private readonly guestPointer = makePointer(this.b);
-  private readonly elements = new WeakMap<object, Element>();
+  private readonly handles = new WeakMap<object, unknown>();
   readonly mainId = 'A';
   readonly webviewId = 'B';
   adapter!: PlaywrightCdpAdapter;
@@ -143,34 +143,75 @@ export class ContextFixture {
     if (stop) await stop.wait();
   }
 
-  private locator(selector: string) {
+  // Playwright accepts handles inside arrays and plain records along with serializable values.
+  private hostArgument(arg: unknown): unknown {
+    if (!arg || typeof arg !== 'object') return arg;
+    if (this.handles.has(arg)) return this.handles.get(arg);
+    if (Array.isArray(arg)) return arg.map(item => this.hostArgument(item));
+    if (Object.getPrototypeOf(arg) !== Object.prototype) return arg;
+    return Object.fromEntries(Object.entries(arg).map(([key, item]) => [key, this.hostArgument(item)]));
+  }
+
+  private evaluateOn(subject: unknown, expression: ElementExpression, arg?: unknown) {
+    const operation = this.a.window.eval(`(${String(expression)})`);
+    return typeof operation === 'function' ? operation(subject, this.hostArgument(arg)) : operation;
+  }
+
+  // Page.evaluateHandle may return a non-element. Only an actual DOM node can be used as an ElementHandle.
+  private hostHandle(subject: unknown) {
+    const node = subject instanceof this.a.window.Node ? subject as Node : null;
+    const evaluate = async (fn: ElementExpression, arg?: unknown) => {
+      if (!this.handles.has(handle)) throw new Error('Fixture handle is disposed');
+      return this.evaluateOn(subject, fn, arg);
+    };
+    const control = () => {
+      if (!this.handles.has(handle)) throw new Error('Fixture handle is disposed');
+      if (node?.nodeType !== 1) throw new Error('Expected a fixture element, got ' + Object.prototype.toString.call(subject));
+      return node as Element;
+    };
+    const handle = {
+      asElement: (): object | null => node ? handle : null,
+      evaluate,
+      evaluateHandle: async (fn: ElementExpression, arg?: unknown): Promise<object> => this.hostHandle(await evaluate(fn, arg)),
+      waitForElementState: async (state: string) => {
+        const el = control();
+        if (state !== 'enabled' || !el.isConnected || el.matches(':disabled')) {
+          throw new Error('Fixture control is not enabled');
+        }
+      },
+      scrollIntoViewIfNeeded: async () => control().scrollIntoView(),
+      dispose: async () => { this.handles.delete(handle); },
+    };
+    this.handles.set(handle, subject);
+    return handle;
+  }
+
+  private locator(selector: string, index?: number) {
     const fixture = this;
-    const node = (): Element | null => fixture.a.window.document.querySelector(selector);
-    const evaluate = (el: Element | null, expression: ElementExpression, arg?: unknown) => {
+    const nodes = (): Element[] => {
+      const matches = Array.from((fixture.a.window.document as Document).querySelectorAll(selector));
+      if (index === undefined) return matches;
+      const match = matches.at(index);
+      return match ? [match] : [];
+    };
+    const node = () => {
+      const matches = nodes();
+      if (matches.length > 1) throw new Error('Fixture locator matches multiple elements');
+      return matches[0] ?? null;
+    };
+    const evaluate = (expression: ElementExpression, arg?: unknown) => {
+      const el = node();
       if (!el) throw new Error('Fixture locator not found');
-      const value = typeof arg === 'object' && arg !== null ? fixture.elements.get(arg) ?? arg : arg;
-      const operation = fixture.a.window.eval(`(${String(expression)})`);
-      return typeof operation === 'function' ? operation(el, value) : operation;
+      return fixture.evaluateOn(el, expression, arg);
     };
     const result = {
-      first: () => result, nth: () => result,
-      count: async () => node() ? 1 : 0,
+      first: () => fixture.locator(selector, 0),
+      nth: (n: number) => fixture.locator(selector, n),
+      count: async () => nodes().length,
       isVisible: async () => !!node(),
-      evaluate: async (expression: ElementExpression, arg?: unknown) => evaluate(node(), expression, arg),
-      evaluateHandle: async (expression: ElementExpression, arg?: unknown) => {
-        const pinned = evaluate(node(), expression, arg) as HTMLElement;
-        if (!(pinned instanceof fixture.a.window.HTMLElement)) throw new Error('Expected fixture element handle');
-        const handle = {
-          evaluate: async (fn: ElementExpression, value?: unknown) => evaluate(pinned, fn, value),
-          waitForElementState: async (state: string) => {
-            if (state !== 'enabled' || !pinned.isConnected || pinned.matches(':disabled')) throw new Error('Fixture control is not enabled');
-          },
-          scrollIntoViewIfNeeded: async () => pinned.scrollIntoView(),
-          dispose: async () => { fixture.elements.delete(handle); },
-        };
-        fixture.elements.set(handle, pinned);
-        return handle;
-      },
+      evaluate: async (expression: ElementExpression, arg?: unknown) => evaluate(expression, arg),
+      evaluateAll: async (expression: ElementExpression, arg?: unknown) => fixture.evaluateOn(nodes(), expression, arg),
+      evaluateHandle: async (expression: ElementExpression, arg?: unknown) => fixture.hostHandle(await evaluate(expression, arg)),
       click: async () => {
         const el = node();
         if (!el || el.matches(':disabled')) throw new Error('Fixture control unavailable');
@@ -234,7 +275,9 @@ export class ContextFixture {
     const port = (this.server.address() as { port: number }).port;
     const page = {
       url: () => 'https://a.fixture.invalid/', title: async () => 'A', isClosed: () => false,
-      evaluate: (expression: unknown, argument?: unknown) => this.evaluate(this.a, 'A', expression, argument),
+      evaluate: (expression: unknown, argument?: unknown) => this.evaluate(this.a, 'A', expression, this.hostArgument(argument)),
+      evaluateHandle: async (expression: unknown, argument?: unknown) =>
+        this.hostHandle(await this.evaluate(this.a, 'A', expression, this.hostArgument(argument))),
       locator: (selector: string) => this.locator(selector),
       getByTestId: (testId: string) => this.locator(`[data-testid="${testId}"]`),
       mouse: {
