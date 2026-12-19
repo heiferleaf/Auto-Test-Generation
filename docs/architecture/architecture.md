@@ -439,7 +439,9 @@ MCP 可为一次整稿执行请求 `includeProgress`。工作台桥把选项交�
 - 该能力已由 `test/integration-dynamic-webview.test.ts`（LIVE 门控，真机验证监听激活 + 注入覆盖全部已枚举 target）覆盖。
 
 **嵌入式点选实现要点（M3-R5，适配器层，spec §2.3）**
-- `PlaywrightCdpAdapter` 实现 `Pickable`：`startPick(onPick)` 向当前 target 注入 DOM 点选监听（`PICK_INJECT`），合法命中后编码实际观察 Element 的 locator 写入 `window.__pickResult`，适配器轮询 `PICK_DRAIN` 取回，经 `onPick` 回调上抛；`cancelPick` 注入 `PICK_STOP` 解绑。与录制仅共享编码，不提升观察对象为交互祖先。一次性命中即停，与录制会话通过 UI 和内核租约互斥。
+- 连接状态可用时，工作台桥在向内核派发捕获前检查连接。适配器在持有活动租约之前再次检查。录制在页面中复用委托监听，停录时断开根节点观察器并停止输入轮询。工作台对同一平铺脚本的追加和末尾输入合并复用现有卡片，结构复杂时走完整布局。
+- 内嵌页连接层区分请求未发出与发出后未收到响应。只有实际写操作的回执丢失或部分点击才升级为动作未确认，执行器与共享会话沿用原有失败阶段和结果类型。正式 eval 步骤按可能写入处理，断言的只读求值、定位和点击前明确拒绝保留具体原因。文件选择沿用单独的文件派发与回执检查。
+- `PlaywrightCdpAdapter` 实现 `Pickable`：`startPick(onPick)` 向已枚举的各个 target 注入 DOM 点选监听（`PICK_INJECT`），合法命中后编码实际观察 Element 的 locator 写入 `window.__pickResult`，适配器轮询 `PICK_DRAIN` 取回，经 `onPick` 回调上抛；`cancelPick` 注入 `PICK_STOP` 解绑。与录制仅共享编码，不提升观察对象为交互祖先。一次性命中即停，与录制会话通过 UI 和内核租约互斥。
 - 跨 WS 边界：命中 locator 经 JSON 后 null 字段不丢，`sanitizePickLocator` 把 null 还原 undefined，避免下游 `loc.name ?? ''` 兜底失效（§4.1）。
 - ISP：`Pickable` 为可选能力，旧内核不实现时 UI 侧「在软件中点选」按钮禁用（`kernel.startPick` 缺省即禁用），不崩溃。waitUntil/assert 的 `assertion.locator` 与选择组(if)的 `control.condition.locator` 三处共用一套点选子模式。
 
