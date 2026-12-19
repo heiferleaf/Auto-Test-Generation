@@ -58,7 +58,7 @@
           "target": "{{HOST_TARGET_ID}}",
           "expect": {
             "kind": "expr",
-            "value": "[...document.querySelectorAll('button')].some(b=>b.getAttribute('aria-label')==='发送' && b.disabled && b.getBoundingClientRect().width>0)"
+            "value": "(()=>{\nconst visible=e=>!e.closest('[hidden],[inert],[aria-hidden=true]')&&e.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})&&e.getBoundingClientRect().width>0&&e.getBoundingClientRect().height>0;\nconst shown=(sel,root=document)=>[...root.querySelectorAll(sel)].filter(visible);\nconst editors=shown('[contenteditable=true][role=textbox]'),send=shown('button[aria-label=\"发送\"]');\nif(editors.length!==1||send.length!==1)return false;\nconst box=editors[0];\nif(box.parentElement.closest('[contenteditable]:not([contenteditable=false])')||box.querySelector('[contenteditable=false],img,input,textarea,video,audio,iframe'))return false;\nreturn box.textContent===''&&send[0].disabled\n})()"
           }
         },
         {
@@ -67,7 +67,7 @@
           "source": "agent",
           "target": "{{HOST_TARGET_ID}}",
           "locator": {
-            "css": "[contenteditable=\"true\"][role=\"textbox\"]"
+            "xpath": "//*[@contenteditable='true' and @role='textbox' and not(ancestor::*[@contenteditable and not(@contenteditable='false')]) and .='' and not(.//*[@contenteditable='false'] or .//img or .//input or .//textarea or .//video or .//audio or .//iframe)]"
           },
           "params": {
             "value": "请生成两份真实可打开的本地 Office 文件并列为本任务产物。请将 Word 文件“{{CASE_ID}}-样本室月报.docx”和 PPT 文件“{{CASE_ID}}-样本室月报.pptx”直接保存到这个专用测试目录：{{OUTPUT_DIR}}。月报只使用以下合成数据：收样 12 件，已完成 9 件，待复核 3 件。Word 正文与 PPT 每页均写明代号 {{CASE_ID}}。PPT 共三页，标题依次为“概况”“结果”“下一步”。两份文件均使用纯文字简版，无需配图、动画和逐页调整。请在会话的产物区给出两个文件。不要上传云端，不发送文件或公开分享链接。"
@@ -80,13 +80,22 @@
           "target": "{{HOST_TARGET_ID}}",
           "params": {
             "assertion": {
-              "kind": "textContains",
+              "kind": "visible",
               "locator": {
-                "css": "[contenteditable=\"true\"][role=\"textbox\"]"
-              },
-              "value": "收样 12 件，已完成 9 件，待复核 3 件"
+                "xpath": "//*[@contenteditable='true' and @role='textbox' and not(ancestor::*[@contenteditable and not(@contenteditable='false')]) and .=\"请生成两份真实可打开的本地 Office 文件并列为本任务产物。请将 Word 文件“{{CASE_ID}}-样本室月报.docx”和 PPT 文件“{{CASE_ID}}-样本室月报.pptx”直接保存到这个专用测试目录：{{OUTPUT_DIR}}。月报只使用以下合成数据：收样 12 件，已完成 9 件，待复核 3 件。Word 正文与 PPT 每页均写明代号 {{CASE_ID}}。PPT 共三页，标题依次为“概况”“结果”“下一步”。两份文件均使用纯文字简版，无需配图、动画和逐页调整。请在会话的产物区给出两个文件。不要上传云端，不发送文件或公开分享链接。\"]"
+              }
             },
             "timeoutMs": 15000
+          }
+        },
+        {
+          "id": "confirm-single-draft",
+          "type": "assert",
+          "source": "agent",
+          "target": "{{HOST_TARGET_ID}}",
+          "expect": {
+            "kind": "expr",
+            "value": "(()=>{\nconst visible=e=>!e.closest('[hidden],[inert],[aria-hidden=true]')&&e.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})&&e.getBoundingClientRect().width>0&&e.getBoundingClientRect().height>0;\nconst shown=(sel,root=document)=>[...root.querySelectorAll(sel)].filter(visible);\nconst editors=shown('[contenteditable=true][role=textbox]'),send=shown('button[aria-label=\"发送\"]');\nif(editors.length!==1||send.length!==1)return false;\nconst box=editors[0];\nif(box.parentElement.closest('[contenteditable]:not([contenteditable=false])')||box.querySelector('[contenteditable=false],img,input,textarea,video,audio,iframe'))return false;\nreturn box.innerText===box.textContent&&!send[0].matches(':disabled,[aria-disabled=true]')\n})()"
           }
         },
         {
@@ -95,9 +104,7 @@
           "source": "agent",
           "target": "{{HOST_TARGET_ID}}",
           "locator": {
-            "role": "button",
-            "name": "发送",
-            "textExact": true
+            "xpath": "//button[@aria-label='发送' and not(@disabled or @aria-disabled='true') and count(//*[@contenteditable='true' and @role='textbox' and not(ancestor::*[@contenteditable and not(@contenteditable='false')]) and not(ancestor-or-self::*[@hidden or @inert or @aria-hidden='true'])])=1 and //*[@contenteditable='true' and @role='textbox' and not(ancestor::*[@contenteditable and not(@contenteditable='false')]) and .=\"请生成两份真实可打开的本地 Office 文件并列为本任务产物。请将 Word 文件“{{CASE_ID}}-样本室月报.docx”和 PPT 文件“{{CASE_ID}}-样本室月报.pptx”直接保存到这个专用测试目录：{{OUTPUT_DIR}}。月报只使用以下合成数据：收样 12 件，已完成 9 件，待复核 3 件。Word 正文与 PPT 每页均写明代号 {{CASE_ID}}。PPT 共三页，标题依次为“概况”“结果”“下一步”。两份文件均使用纯文字简版，无需配图、动画和逐页调整。请在会话的产物区给出两个文件。不要上传云端，不发送文件或公开分享链接。\"][not(ancestor-or-self::*[@hidden or @inert or @aria-hidden='true'])]]"
           }
         }
       ]
@@ -215,7 +222,7 @@
           "source": "agent",
           "target": "{{HOST_TARGET_ID}}",
           "locator": {
-            "xpath": "//button[@aria-haspopup=\"menu\" and @aria-label=\"分享 {{CASE_ID}}-样本室月报.docx\" and ../..//*[@aria-label=\"保存 {{CASE_ID}}-样本室月报.docx\"]]"
+            "xpath": "//button[@aria-label='分享 {{CASE_ID}}-样本室月报.docx' and @aria-haspopup='menu' and (../*[@aria-label='保存 {{CASE_ID}}-样本室月报.docx'] or parent::span/../*[@aria-label='保存 {{CASE_ID}}-样本室月报.docx']) and not(@aria-expanded='true')]"
           }
         },
         {
@@ -227,7 +234,7 @@
             "assertion": {
               "kind": "visible",
               "locator": {
-                "xpath": "//button[@aria-haspopup=\"menu\" and @aria-label=\"分享 {{CASE_ID}}-样本室月报.docx\" and ../..//*[@aria-label=\"保存 {{CASE_ID}}-样本室月报.docx\"]][@aria-expanded=\"true\"]"
+                "xpath": "//button[@aria-label='分享 {{CASE_ID}}-样本室月报.docx' and @aria-haspopup='menu' and (../*[@aria-label='保存 {{CASE_ID}}-样本室月报.docx'] or parent::span/../*[@aria-label='保存 {{CASE_ID}}-样本室月报.docx']) and @aria-expanded='true']"
               }
             },
             "timeoutMs": 15000
@@ -240,10 +247,8 @@
           "target": "{{HOST_TARGET_ID}}",
           "params": {
             "assertion": {
-              "kind": "visible",
-              "locator": {
-                "xpath": "//*[@id = //button[@aria-label='分享 {{CASE_ID}}-样本室月报.docx' and @aria-expanded='true' and ../..//*[@aria-label='保存 {{CASE_ID}}-样本室月报.docx']]/@aria-controls or @aria-labelledby = //button[@aria-label='分享 {{CASE_ID}}-样本室月报.docx' and @aria-expanded='true' and ../..//*[@aria-label='保存 {{CASE_ID}}-样本室月报.docx']]/@id]//*[@role='menuitem'][starts-with(normalize-space(.),'发送链接')]"
-              }
+              "kind": "expr",
+              "value": "(()=>{\nconst visible=e=>!e.closest('[hidden],[inert],[aria-hidden=true]')&&e.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})&&e.getBoundingClientRect().width>0&&e.getBoundingClientRect().height>0;\nconst shown=(sel,root=document)=>[...root.querySelectorAll(sel)].filter(visible);\nconst one=nodes=>nodes.length===1?nodes[0]:null;\nconst b=one(shown('button[aria-label=\"分享 {{CASE_ID}}-样本室月报.docx\"][aria-haspopup=menu][aria-expanded=true]'));\nif(!b)return false;\nconst bar=b.parentElement.matches('span')?b.parentElement.parentElement:b.parentElement;\nif(!bar.querySelector(':scope > [aria-label=\"保存 {{CASE_ID}}-样本室月报.docx\"]')?.checkVisibility())return false;\nconst id=b.getAttribute('aria-controls');\nconst menu=one(shown('[role=menu],[role=none]').filter(m=>{\n  const owner=m.getAttribute('aria-labelledby');\n  if(owner)return owner===b.id&&(!id||id===m.id);\n  return id&&m.id===id&&one(shown('button[aria-controls]').filter(t=>t.getAttribute('aria-controls')===id))===b;\n}));\nif(!menu)return false;\nconst name='发送链接';\nconst item=one(shown(':scope > [role=menuitem]',menu).filter(e=>e.innerText.trim()===name||e.firstElementChild?.matches('div,span')&&visible(e.firstElementChild)&&\n    e.firstElementChild.innerText.trim()===name&&[...e.childNodes].every(n=>n===e.firstElementChild||n.nodeName==='SMALL'||!n.textContent.trim())));\nreturn !!item&&!item.matches(':disabled,[aria-disabled=true],[aria-labelledby]')&&(!item.hasAttribute('aria-label')||item.getAttribute('aria-label')===name)\n})()"
             },
             "timeoutMs": 15000
           }
@@ -255,10 +260,8 @@
           "target": "{{HOST_TARGET_ID}}",
           "params": {
             "assertion": {
-              "kind": "visible",
-              "locator": {
-                "xpath": "//*[@id = //button[@aria-label='分享 {{CASE_ID}}-样本室月报.docx' and @aria-expanded='true' and ../..//*[@aria-label='保存 {{CASE_ID}}-样本室月报.docx']]/@aria-controls or @aria-labelledby = //button[@aria-label='分享 {{CASE_ID}}-样本室月报.docx' and @aria-expanded='true' and ../..//*[@aria-label='保存 {{CASE_ID}}-样本室月报.docx']]/@id]//*[@role='menuitem'][starts-with(normalize-space(.),'发送文件到微信')]"
-              }
+              "kind": "expr",
+              "value": "(()=>{\nconst visible=e=>!e.closest('[hidden],[inert],[aria-hidden=true]')&&e.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})&&e.getBoundingClientRect().width>0&&e.getBoundingClientRect().height>0;\nconst shown=(sel,root=document)=>[...root.querySelectorAll(sel)].filter(visible);\nconst one=nodes=>nodes.length===1?nodes[0]:null;\nconst b=one(shown('button[aria-label=\"分享 {{CASE_ID}}-样本室月报.docx\"][aria-haspopup=menu][aria-expanded=true]'));\nif(!b)return false;\nconst bar=b.parentElement.matches('span')?b.parentElement.parentElement:b.parentElement;\nif(!bar.querySelector(':scope > [aria-label=\"保存 {{CASE_ID}}-样本室月报.docx\"]')?.checkVisibility())return false;\nconst id=b.getAttribute('aria-controls');\nconst menu=one(shown('[role=menu],[role=none]').filter(m=>{\n  const owner=m.getAttribute('aria-labelledby');\n  if(owner)return owner===b.id&&(!id||id===m.id);\n  return id&&m.id===id&&one(shown('button[aria-controls]').filter(t=>t.getAttribute('aria-controls')===id))===b;\n}));\nif(!menu)return false;\nconst name='发送文件到微信';\nconst item=one(shown(':scope > [role=menuitem]',menu).filter(e=>e.innerText.trim()===name||e.firstElementChild?.matches('div,span')&&visible(e.firstElementChild)&&\n    e.firstElementChild.innerText.trim()===name&&[...e.childNodes].every(n=>n===e.firstElementChild||n.nodeName==='SMALL'||!n.textContent.trim())));\nreturn !!item&&!item.matches(':disabled,[aria-disabled=true],[aria-labelledby]')&&(!item.hasAttribute('aria-label')||item.getAttribute('aria-label')===name)\n})()"
             },
             "timeoutMs": 15000
           }
@@ -270,10 +273,8 @@
           "target": "{{HOST_TARGET_ID}}",
           "params": {
             "assertion": {
-              "kind": "visible",
-              "locator": {
-                "xpath": "//*[@id = //button[@aria-label='分享 {{CASE_ID}}-样本室月报.docx' and @aria-expanded='true' and ../..//*[@aria-label='保存 {{CASE_ID}}-样本室月报.docx']]/@aria-controls or @aria-labelledby = //button[@aria-label='分享 {{CASE_ID}}-样本室月报.docx' and @aria-expanded='true' and ../..//*[@aria-label='保存 {{CASE_ID}}-样本室月报.docx']]/@id]//*[@role='menuitem'][starts-with(normalize-space(.),'发送文件到企业微信')]"
-              }
+              "kind": "expr",
+              "value": "(()=>{\nconst visible=e=>!e.closest('[hidden],[inert],[aria-hidden=true]')&&e.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})&&e.getBoundingClientRect().width>0&&e.getBoundingClientRect().height>0;\nconst shown=(sel,root=document)=>[...root.querySelectorAll(sel)].filter(visible);\nconst one=nodes=>nodes.length===1?nodes[0]:null;\nconst b=one(shown('button[aria-label=\"分享 {{CASE_ID}}-样本室月报.docx\"][aria-haspopup=menu][aria-expanded=true]'));\nif(!b)return false;\nconst bar=b.parentElement.matches('span')?b.parentElement.parentElement:b.parentElement;\nif(!bar.querySelector(':scope > [aria-label=\"保存 {{CASE_ID}}-样本室月报.docx\"]')?.checkVisibility())return false;\nconst id=b.getAttribute('aria-controls');\nconst menu=one(shown('[role=menu],[role=none]').filter(m=>{\n  const owner=m.getAttribute('aria-labelledby');\n  if(owner)return owner===b.id&&(!id||id===m.id);\n  return id&&m.id===id&&one(shown('button[aria-controls]').filter(t=>t.getAttribute('aria-controls')===id))===b;\n}));\nif(!menu)return false;\nconst name='发送文件到企业微信';\nconst item=one(shown(':scope > [role=menuitem]',menu).filter(e=>e.innerText.trim()===name||e.firstElementChild?.matches('div,span')&&visible(e.firstElementChild)&&\n    e.firstElementChild.innerText.trim()===name&&[...e.childNodes].every(n=>n===e.firstElementChild||n.nodeName==='SMALL'||!n.textContent.trim())));\nreturn !!item&&!item.matches(':disabled,[aria-disabled=true],[aria-labelledby]')&&(!item.hasAttribute('aria-label')||item.getAttribute('aria-label')===name)\n})()"
             },
             "timeoutMs": 15000
           }
@@ -284,7 +285,7 @@
           "source": "agent",
           "target": "{{HOST_TARGET_ID}}",
           "locator": {
-            "xpath": "//button[@aria-haspopup=\"menu\" and @aria-label=\"分享 {{CASE_ID}}-样本室月报.docx\" and ../..//*[@aria-label=\"保存 {{CASE_ID}}-样本室月报.docx\"]]"
+            "xpath": "//button[@aria-label='分享 {{CASE_ID}}-样本室月报.docx' and @aria-haspopup='menu' and (../*[@aria-label='保存 {{CASE_ID}}-样本室月报.docx'] or parent::span/../*[@aria-label='保存 {{CASE_ID}}-样本室月报.docx']) and @aria-expanded='true']"
           }
         },
         {
@@ -296,7 +297,7 @@
             "assertion": {
               "kind": "visible",
               "locator": {
-                "xpath": "//button[@aria-haspopup=\"menu\" and @aria-label=\"分享 {{CASE_ID}}-样本室月报.docx\" and ../..//*[@aria-label=\"保存 {{CASE_ID}}-样本室月报.docx\"]][@aria-expanded=\"false\"]"
+                "xpath": "//button[@aria-label='分享 {{CASE_ID}}-样本室月报.docx' and @aria-haspopup='menu' and (../*[@aria-label='保存 {{CASE_ID}}-样本室月报.docx'] or parent::span/../*[@aria-label='保存 {{CASE_ID}}-样本室月报.docx']) and @aria-expanded='false']"
               }
             },
             "timeoutMs": 15000
@@ -369,7 +370,7 @@
           "source": "agent",
           "target": "{{HOST_TARGET_ID}}",
           "locator": {
-            "xpath": "//button[@aria-haspopup=\"menu\" and @aria-label=\"分享 {{CASE_ID}}-样本室月报.pptx\" and ../..//*[@aria-label=\"保存 {{CASE_ID}}-样本室月报.pptx\"]]"
+            "xpath": "//button[@aria-label='分享 {{CASE_ID}}-样本室月报.pptx' and @aria-haspopup='menu' and (../*[@aria-label='保存 {{CASE_ID}}-样本室月报.pptx'] or parent::span/../*[@aria-label='保存 {{CASE_ID}}-样本室月报.pptx']) and not(@aria-expanded='true')]"
           }
         },
         {
@@ -381,7 +382,7 @@
             "assertion": {
               "kind": "visible",
               "locator": {
-                "xpath": "//button[@aria-haspopup=\"menu\" and @aria-label=\"分享 {{CASE_ID}}-样本室月报.pptx\" and ../..//*[@aria-label=\"保存 {{CASE_ID}}-样本室月报.pptx\"]][@aria-expanded=\"true\"]"
+                "xpath": "//button[@aria-label='分享 {{CASE_ID}}-样本室月报.pptx' and @aria-haspopup='menu' and (../*[@aria-label='保存 {{CASE_ID}}-样本室月报.pptx'] or parent::span/../*[@aria-label='保存 {{CASE_ID}}-样本室月报.pptx']) and @aria-expanded='true']"
               }
             },
             "timeoutMs": 15000
@@ -394,10 +395,8 @@
           "target": "{{HOST_TARGET_ID}}",
           "params": {
             "assertion": {
-              "kind": "visible",
-              "locator": {
-                "xpath": "//*[@id = //button[@aria-label='分享 {{CASE_ID}}-样本室月报.pptx' and @aria-expanded='true' and ../..//*[@aria-label='保存 {{CASE_ID}}-样本室月报.pptx']]/@aria-controls or @aria-labelledby = //button[@aria-label='分享 {{CASE_ID}}-样本室月报.pptx' and @aria-expanded='true' and ../..//*[@aria-label='保存 {{CASE_ID}}-样本室月报.pptx']]/@id]//*[@role='menuitem'][starts-with(normalize-space(.),'发送链接')]"
-              }
+              "kind": "expr",
+              "value": "(()=>{\nconst visible=e=>!e.closest('[hidden],[inert],[aria-hidden=true]')&&e.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})&&e.getBoundingClientRect().width>0&&e.getBoundingClientRect().height>0;\nconst shown=(sel,root=document)=>[...root.querySelectorAll(sel)].filter(visible);\nconst one=nodes=>nodes.length===1?nodes[0]:null;\nconst b=one(shown('button[aria-label=\"分享 {{CASE_ID}}-样本室月报.pptx\"][aria-haspopup=menu][aria-expanded=true]'));\nif(!b)return false;\nconst bar=b.parentElement.matches('span')?b.parentElement.parentElement:b.parentElement;\nif(!bar.querySelector(':scope > [aria-label=\"保存 {{CASE_ID}}-样本室月报.pptx\"]')?.checkVisibility())return false;\nconst id=b.getAttribute('aria-controls');\nconst menu=one(shown('[role=menu],[role=none]').filter(m=>{\n  const owner=m.getAttribute('aria-labelledby');\n  if(owner)return owner===b.id&&(!id||id===m.id);\n  return id&&m.id===id&&one(shown('button[aria-controls]').filter(t=>t.getAttribute('aria-controls')===id))===b;\n}));\nif(!menu)return false;\nconst name='发送链接';\nconst item=one(shown(':scope > [role=menuitem]',menu).filter(e=>e.innerText.trim()===name||e.firstElementChild?.matches('div,span')&&visible(e.firstElementChild)&&\n    e.firstElementChild.innerText.trim()===name&&[...e.childNodes].every(n=>n===e.firstElementChild||n.nodeName==='SMALL'||!n.textContent.trim())));\nreturn !!item&&!item.matches(':disabled,[aria-disabled=true],[aria-labelledby]')&&(!item.hasAttribute('aria-label')||item.getAttribute('aria-label')===name)\n})()"
             },
             "timeoutMs": 15000
           }
@@ -409,10 +408,8 @@
           "target": "{{HOST_TARGET_ID}}",
           "params": {
             "assertion": {
-              "kind": "visible",
-              "locator": {
-                "xpath": "//*[@id = //button[@aria-label='分享 {{CASE_ID}}-样本室月报.pptx' and @aria-expanded='true' and ../..//*[@aria-label='保存 {{CASE_ID}}-样本室月报.pptx']]/@aria-controls or @aria-labelledby = //button[@aria-label='分享 {{CASE_ID}}-样本室月报.pptx' and @aria-expanded='true' and ../..//*[@aria-label='保存 {{CASE_ID}}-样本室月报.pptx']]/@id]//*[@role='menuitem'][starts-with(normalize-space(.),'发送文件到微信')]"
-              }
+              "kind": "expr",
+              "value": "(()=>{\nconst visible=e=>!e.closest('[hidden],[inert],[aria-hidden=true]')&&e.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})&&e.getBoundingClientRect().width>0&&e.getBoundingClientRect().height>0;\nconst shown=(sel,root=document)=>[...root.querySelectorAll(sel)].filter(visible);\nconst one=nodes=>nodes.length===1?nodes[0]:null;\nconst b=one(shown('button[aria-label=\"分享 {{CASE_ID}}-样本室月报.pptx\"][aria-haspopup=menu][aria-expanded=true]'));\nif(!b)return false;\nconst bar=b.parentElement.matches('span')?b.parentElement.parentElement:b.parentElement;\nif(!bar.querySelector(':scope > [aria-label=\"保存 {{CASE_ID}}-样本室月报.pptx\"]')?.checkVisibility())return false;\nconst id=b.getAttribute('aria-controls');\nconst menu=one(shown('[role=menu],[role=none]').filter(m=>{\n  const owner=m.getAttribute('aria-labelledby');\n  if(owner)return owner===b.id&&(!id||id===m.id);\n  return id&&m.id===id&&one(shown('button[aria-controls]').filter(t=>t.getAttribute('aria-controls')===id))===b;\n}));\nif(!menu)return false;\nconst name='发送文件到微信';\nconst item=one(shown(':scope > [role=menuitem]',menu).filter(e=>e.innerText.trim()===name||e.firstElementChild?.matches('div,span')&&visible(e.firstElementChild)&&\n    e.firstElementChild.innerText.trim()===name&&[...e.childNodes].every(n=>n===e.firstElementChild||n.nodeName==='SMALL'||!n.textContent.trim())));\nreturn !!item&&!item.matches(':disabled,[aria-disabled=true],[aria-labelledby]')&&(!item.hasAttribute('aria-label')||item.getAttribute('aria-label')===name)\n})()"
             },
             "timeoutMs": 15000
           }
@@ -424,10 +421,8 @@
           "target": "{{HOST_TARGET_ID}}",
           "params": {
             "assertion": {
-              "kind": "visible",
-              "locator": {
-                "xpath": "//*[@id = //button[@aria-label='分享 {{CASE_ID}}-样本室月报.pptx' and @aria-expanded='true' and ../..//*[@aria-label='保存 {{CASE_ID}}-样本室月报.pptx']]/@aria-controls or @aria-labelledby = //button[@aria-label='分享 {{CASE_ID}}-样本室月报.pptx' and @aria-expanded='true' and ../..//*[@aria-label='保存 {{CASE_ID}}-样本室月报.pptx']]/@id]//*[@role='menuitem'][starts-with(normalize-space(.),'发送文件到企业微信')]"
-              }
+              "kind": "expr",
+              "value": "(()=>{\nconst visible=e=>!e.closest('[hidden],[inert],[aria-hidden=true]')&&e.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})&&e.getBoundingClientRect().width>0&&e.getBoundingClientRect().height>0;\nconst shown=(sel,root=document)=>[...root.querySelectorAll(sel)].filter(visible);\nconst one=nodes=>nodes.length===1?nodes[0]:null;\nconst b=one(shown('button[aria-label=\"分享 {{CASE_ID}}-样本室月报.pptx\"][aria-haspopup=menu][aria-expanded=true]'));\nif(!b)return false;\nconst bar=b.parentElement.matches('span')?b.parentElement.parentElement:b.parentElement;\nif(!bar.querySelector(':scope > [aria-label=\"保存 {{CASE_ID}}-样本室月报.pptx\"]')?.checkVisibility())return false;\nconst id=b.getAttribute('aria-controls');\nconst menu=one(shown('[role=menu],[role=none]').filter(m=>{\n  const owner=m.getAttribute('aria-labelledby');\n  if(owner)return owner===b.id&&(!id||id===m.id);\n  return id&&m.id===id&&one(shown('button[aria-controls]').filter(t=>t.getAttribute('aria-controls')===id))===b;\n}));\nif(!menu)return false;\nconst name='发送文件到企业微信';\nconst item=one(shown(':scope > [role=menuitem]',menu).filter(e=>e.innerText.trim()===name||e.firstElementChild?.matches('div,span')&&visible(e.firstElementChild)&&\n    e.firstElementChild.innerText.trim()===name&&[...e.childNodes].every(n=>n===e.firstElementChild||n.nodeName==='SMALL'||!n.textContent.trim())));\nreturn !!item&&!item.matches(':disabled,[aria-disabled=true],[aria-labelledby]')&&(!item.hasAttribute('aria-label')||item.getAttribute('aria-label')===name)\n})()"
             },
             "timeoutMs": 15000
           }
@@ -438,7 +433,7 @@
           "source": "agent",
           "target": "{{HOST_TARGET_ID}}",
           "locator": {
-            "xpath": "//button[@aria-haspopup=\"menu\" and @aria-label=\"分享 {{CASE_ID}}-样本室月报.pptx\" and ../..//*[@aria-label=\"保存 {{CASE_ID}}-样本室月报.pptx\"]]"
+            "xpath": "//button[@aria-label='分享 {{CASE_ID}}-样本室月报.pptx' and @aria-haspopup='menu' and (../*[@aria-label='保存 {{CASE_ID}}-样本室月报.pptx'] or parent::span/../*[@aria-label='保存 {{CASE_ID}}-样本室月报.pptx']) and @aria-expanded='true']"
           }
         },
         {
@@ -450,7 +445,7 @@
             "assertion": {
               "kind": "visible",
               "locator": {
-                "xpath": "//button[@aria-haspopup=\"menu\" and @aria-label=\"分享 {{CASE_ID}}-样本室月报.pptx\" and ../..//*[@aria-label=\"保存 {{CASE_ID}}-样本室月报.pptx\"]][@aria-expanded=\"false\"]"
+                "xpath": "//button[@aria-label='分享 {{CASE_ID}}-样本室月报.pptx' and @aria-haspopup='menu' and (../*[@aria-label='保存 {{CASE_ID}}-样本室月报.pptx'] or parent::span/../*[@aria-label='保存 {{CASE_ID}}-样本室月报.pptx']) and @aria-expanded='false']"
               }
             },
             "timeoutMs": 15000

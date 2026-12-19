@@ -73,9 +73,7 @@
             "assertion": {
               "kind": "visible",
               "locator": {
-                "role": "button",
-                "name": "将 {{CASE_ID}}-样本室月报.docx 上传到云端",
-                "textExact": true
+                "xpath": "//button[@aria-label='将 {{CASE_ID}}-样本室月报.docx 上传到云端' and not(@aria-expanded='true') and (../*[@aria-label='保存 {{CASE_ID}}-样本室月报.docx'] or parent::span/../*[@aria-label='保存 {{CASE_ID}}-样本室月报.docx'])]"
               }
             },
             "timeoutMs": 10000
@@ -87,9 +85,7 @@
           "target": "{{HOST_TARGET_ID}}",
           "source": "agent",
           "locator": {
-            "role": "button",
-            "name": "将 {{CASE_ID}}-样本室月报.docx 上传到云端",
-            "textExact": true
+            "xpath": "//button[@aria-label='将 {{CASE_ID}}-样本室月报.docx 上传到云端' and not(@aria-expanded='true') and (../*[@aria-label='保存 {{CASE_ID}}-样本室月报.docx'] or parent::span/../*[@aria-label='保存 {{CASE_ID}}-样本室月报.docx'])]"
           }
         },
         {
@@ -99,10 +95,8 @@
           "source": "agent",
           "params": {
             "assertion": {
-              "kind": "visible",
-              "locator": {
-                "xpath": "//*[@role='menu']//button[normalize-space(.)='资料库']"
-              }
+              "kind": "expr",
+              "value": "(()=>{\nconst visible=e=>!e.closest('[hidden],[inert],[aria-hidden=true]')&&e.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})&&e.getBoundingClientRect().width>0&&e.getBoundingClientRect().height>0;\nconst shown=(sel,root=document)=>[...root.querySelectorAll(sel)].filter(visible);\nconst one=nodes=>nodes.length===1?nodes[0]:null;\nconst b=one(shown('button[aria-label=\"将 {{CASE_ID}}-样本室月报.docx 上传到云端\"]:not([aria-expanded=false])'));\nif(!b)return false;\nconst bar=b.parentElement.matches('span')?b.parentElement.parentElement:b.parentElement;\nif(!bar.querySelector(':scope > [aria-label=\"保存 {{CASE_ID}}-样本室月报.docx\"]')?.checkVisibility())return false;\nconst id=b.getAttribute('aria-controls');\nconst menu=one(shown('[role=menu],[role=none]').filter(m=>{\n  const owner=m.getAttribute('aria-labelledby');\n  if(owner)return owner===b.id&&(!id||id===m.id);\n  return id&&m.id===id&&one(shown('button[aria-controls]').filter(t=>t.getAttribute('aria-controls')===id))===b;\n}));\nif(!menu)return false;\nconst name='资料库';\nconst item=one(shown(':scope > button',menu).filter(e=>e.innerText.trim()===name));\nreturn !!item&&!item.matches(':disabled,[aria-disabled=true],[aria-labelledby]')&&(!item.hasAttribute('aria-label')||item.getAttribute('aria-label')===name)\n})()"
             },
             "timeoutMs": 10000
           }
@@ -113,7 +107,7 @@
           "target": "{{HOST_TARGET_ID}}",
           "source": "agent",
           "locator": {
-            "xpath": "//*[@role='menu']//button[normalize-space(.)='资料库']"
+            "xpath": "//*[@role='menu' or @role='none'][(@aria-labelledby!='' and @aria-labelledby=//button[@aria-label='将 {{CASE_ID}}-样本室月报.docx 上传到云端' and not(@aria-expanded='false') and (../*[@aria-label='保存 {{CASE_ID}}-样本室月报.docx'] or parent::span/../*[@aria-label='保存 {{CASE_ID}}-样本室月报.docx'])]/@id) or (not(@aria-labelledby) and @id!='' and @id=//button[@aria-label='将 {{CASE_ID}}-样本室月报.docx 上传到云端' and not(@aria-expanded='false') and (../*[@aria-label='保存 {{CASE_ID}}-样本室月报.docx'] or parent::span/../*[@aria-label='保存 {{CASE_ID}}-样本室月报.docx'])]/@aria-controls and not(@id=//button[not(@aria-label='将 {{CASE_ID}}-样本室月报.docx 上传到云端') and not(ancestor-or-self::*[@hidden or @inert or @aria-hidden='true'])]/@aria-controls))]/button[normalize-space(.)='资料库'][not(@aria-label) or @aria-label='资料库'][not(@disabled or @aria-disabled='true' or @aria-labelledby)]"
           }
         }
       ]
@@ -212,10 +206,8 @@
           "source": "agent",
           "params": {
             "assertion": {
-              "kind": "visible",
-              "locator": {
-                "xpath": "//*[@role='dialog']//input[not(@type='file') and (contains(@placeholder,'搜索') or contains(@aria-label,'搜索') or @type='search')]"
-              }
+              "kind": "expr",
+              "value": "(()=>{\nconst visible=e=>!e.closest('[hidden],[inert],[aria-hidden=true]')&&e.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})&&e.getBoundingClientRect().width>0&&e.getBoundingClientRect().height>0;\nconst shown=(sel,root=document)=>[...root.querySelectorAll(sel)].filter(visible);\nconst fields=shown('[role=dialog] input').filter(e=>{\n  const names=[e.placeholder,e.getAttribute('aria-label')].filter(Boolean);\n  return ['search','text'].includes(e.type)&&names.length&&names.every(t=>t==='搜索文件');\n});\nreturn fields.length===1&&fields[0].value===''&&!fields[0].matches(':disabled,[readonly],[aria-disabled=true]')\n})()"
             },
             "timeoutMs": 10000
           }
@@ -226,7 +218,7 @@
           "target": "{{HOST_TARGET_ID}}",
           "source": "agent",
           "locator": {
-            "xpath": "//*[@role='dialog']//input[not(@type='file') and (contains(@placeholder,'搜索') or contains(@aria-label,'搜索') or @type='search')]"
+            "xpath": "//*[@role='dialog']//input[not(@type) or @type='text' or @type='search'][@placeholder='搜索文件' or @aria-label='搜索文件'][not(string(@placeholder)) or @placeholder='搜索文件'][not(string(@aria-label)) or @aria-label='搜索文件']"
           },
           "params": {
             "value": "{{CASE_ID}}-样本室月报.docx"
@@ -240,7 +232,7 @@
           "params": {
             "assertion": {
               "kind": "expr",
-              "value": "(()=>{const fields=[...document.querySelectorAll('[role=\"dialog\"] input[placeholder*=\"搜索\"],[role=\"dialog\"] input[aria-label*=\"搜索\"],[role=\"dialog\"] input[type=\"search\"]')].filter(e=>e.type!==\"file\"&&e.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}));if(fields.length!==1||fields[0].value!==\"{{CASE_ID}}-样本室月报.docx\")return false;const list=[...fields[0].closest('[role=\"dialog\"]').querySelectorAll('[role=\"option\"]')].filter(n=>n.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}));const rows=list.filter(n=>n.innerText.split('\\n')[0].trim()==='{{CASE_ID}}-样本室月报.docx');if(rows.length!==1)return false;const lines=rows[0].innerText.split('\\n').map(x=>x.trim());return lines[1]==='我的资料'&&lines.slice(2).some(t=>/代号(?:[：:]|\\s)\\s*{{CASE_ID}}(?![A-Za-z0-9-])/.test(t))})()"
+              "value": "(()=>{\nconst visible=e=>!e.closest('[hidden],[inert],[aria-hidden=true]')&&e.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})&&e.getBoundingClientRect().width>0&&e.getBoundingClientRect().height>0;\nconst shown=(sel,root=document)=>[...root.querySelectorAll(sel)].filter(visible);\nconst fields=shown('[role=dialog] input').filter(e=>{\n  const names=[e.placeholder,e.getAttribute('aria-label')].filter(Boolean);\n  return ['search','text'].includes(e.type)&&names.length&&names.every(t=>t==='搜索文件');\n});\nif(fields.length!==1||fields[0].value!=='{{CASE_ID}}-样本室月报.docx')return false;\nconst list=shown('[role=option]',fields[0].closest('[role=dialog]'));\nconst rows=list.filter(n=>n.innerText.split('\\n')[0].trim()==='{{CASE_ID}}-样本室月报.docx');\nif(rows.length!==1)return false;\nconst lines=rows[0].innerText.split('\\n').map(x=>x.trim());\nreturn lines[1]==='我的资料'&&lines.slice(2).some(t=>/代号(?:[：:]|\\s)\\s*{{CASE_ID}}(?![A-Za-z0-9-])/.test(t))})()"
             },
             "timeoutMs": 10000
           }
@@ -368,7 +360,7 @@
             "assertion": {
               "kind": "visible",
               "locator": {
-                "xpath": "//button[@aria-haspopup=\"menu\" and @aria-label=\"分享 {{CASE_ID}}-样本室月报.docx\" and ../..//*[@aria-label=\"保存 {{CASE_ID}}-样本室月报.docx\"]]"
+                "xpath": "//button[@aria-label='分享 {{CASE_ID}}-样本室月报.docx' and @aria-haspopup='menu' and (../*[@aria-label='保存 {{CASE_ID}}-样本室月报.docx'] or parent::span/../*[@aria-label='保存 {{CASE_ID}}-样本室月报.docx']) and not(@aria-expanded='true')]"
               }
             },
             "timeoutMs": 10000
@@ -380,7 +372,7 @@
           "source": "agent",
           "target": "{{HOST_TARGET_ID}}",
           "locator": {
-            "xpath": "//button[@aria-haspopup=\"menu\" and @aria-label=\"分享 {{CASE_ID}}-样本室月报.docx\" and ../..//*[@aria-label=\"保存 {{CASE_ID}}-样本室月报.docx\"]]"
+            "xpath": "//button[@aria-label='分享 {{CASE_ID}}-样本室月报.docx' and @aria-haspopup='menu' and (../*[@aria-label='保存 {{CASE_ID}}-样本室月报.docx'] or parent::span/../*[@aria-label='保存 {{CASE_ID}}-样本室月报.docx']) and not(@aria-expanded='true')]"
           }
         },
         {
@@ -392,7 +384,7 @@
             "assertion": {
               "kind": "visible",
               "locator": {
-                "xpath": "//button[@aria-haspopup=\"menu\" and @aria-label=\"分享 {{CASE_ID}}-样本室月报.docx\" and ../..//*[@aria-label=\"保存 {{CASE_ID}}-样本室月报.docx\"]][@aria-expanded=\"true\"]"
+                "xpath": "//button[@aria-label='分享 {{CASE_ID}}-样本室月报.docx' and @aria-haspopup='menu' and (../*[@aria-label='保存 {{CASE_ID}}-样本室月报.docx'] or parent::span/../*[@aria-label='保存 {{CASE_ID}}-样本室月报.docx']) and @aria-expanded='true']"
               }
             },
             "timeoutMs": 15000
@@ -405,10 +397,8 @@
           "source": "agent",
           "params": {
             "assertion": {
-              "kind": "visible",
-              "locator": {
-                "xpath": "//*[@role='menu' and @id=//button[@aria-label='分享 {{CASE_ID}}-样本室月报.docx' and @aria-expanded='true']/@aria-controls]//*[@role='menuitem' and starts-with(normalize-space(.),'发送链接')]"
-              }
+              "kind": "expr",
+              "value": "(()=>{\nconst visible=e=>!e.closest('[hidden],[inert],[aria-hidden=true]')&&e.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})&&e.getBoundingClientRect().width>0&&e.getBoundingClientRect().height>0;\nconst shown=(sel,root=document)=>[...root.querySelectorAll(sel)].filter(visible);\nconst one=nodes=>nodes.length===1?nodes[0]:null;\nconst b=one(shown('button[aria-label=\"分享 {{CASE_ID}}-样本室月报.docx\"][aria-haspopup=menu][aria-expanded=true]'));\nif(!b)return false;\nconst bar=b.parentElement.matches('span')?b.parentElement.parentElement:b.parentElement;\nif(!bar.querySelector(':scope > [aria-label=\"保存 {{CASE_ID}}-样本室月报.docx\"]')?.checkVisibility())return false;\nconst id=b.getAttribute('aria-controls');\nconst menu=one(shown('[role=menu],[role=none]').filter(m=>{\n  const owner=m.getAttribute('aria-labelledby');\n  if(owner)return owner===b.id&&(!id||id===m.id);\n  return id&&m.id===id&&one(shown('button[aria-controls]').filter(t=>t.getAttribute('aria-controls')===id))===b;\n}));\nif(!menu)return false;\nconst name='发送链接';\nconst item=one(shown(':scope > [role=menuitem]',menu).filter(e=>e.innerText.trim()===name||e.firstElementChild?.matches('div,span')&&visible(e.firstElementChild)&&\n    e.firstElementChild.innerText.trim()===name&&[...e.childNodes].every(n=>n===e.firstElementChild||n.nodeName==='SMALL'||!n.textContent.trim())));\nreturn !!item&&!item.matches(':disabled,[aria-disabled=true],[aria-labelledby]')&&(!item.hasAttribute('aria-label')||item.getAttribute('aria-label')===name)\n})()"
             },
             "timeoutMs": 10000
           }
@@ -419,7 +409,7 @@
           "target": "{{HOST_TARGET_ID}}",
           "source": "agent",
           "locator": {
-            "xpath": "//*[@role='menu' and @id=//button[@aria-label='分享 {{CASE_ID}}-样本室月报.docx' and @aria-expanded='true']/@aria-controls]//*[@role='menuitem' and starts-with(normalize-space(.),'发送链接')]"
+            "xpath": "//*[@role='menu' or @role='none'][(@aria-labelledby!='' and @aria-labelledby=//button[@aria-label='分享 {{CASE_ID}}-样本室月报.docx' and @aria-expanded='true' and @aria-haspopup='menu' and (../*[@aria-label='保存 {{CASE_ID}}-样本室月报.docx'] or parent::span/../*[@aria-label='保存 {{CASE_ID}}-样本室月报.docx'])]/@id) or (not(@aria-labelledby) and @id!='' and @id=//button[@aria-label='分享 {{CASE_ID}}-样本室月报.docx' and @aria-expanded='true' and @aria-haspopup='menu' and (../*[@aria-label='保存 {{CASE_ID}}-样本室月报.docx'] or parent::span/../*[@aria-label='保存 {{CASE_ID}}-样本室月报.docx'])]/@aria-controls and not(@id=//button[not(@aria-label='分享 {{CASE_ID}}-样本室月报.docx') and not(ancestor-or-self::*[@hidden or @inert or @aria-hidden='true'])]/@aria-controls))]/*[@role='menuitem'][normalize-space(.)='发送链接' or (*[1][self::div or self::span][normalize-space(.)='发送链接'] and not(text()[normalize-space(.)]) and not(*[position()>1 and not(self::small) and normalize-space(.)]))][not(@aria-label) or @aria-label='发送链接'][not(@disabled or @aria-disabled='true' or @aria-labelledby)]"
           }
         },
         {
@@ -429,10 +419,8 @@
           "source": "agent",
           "params": {
             "assertion": {
-              "kind": "visible",
-              "locator": {
-                "xpath": "//button[normalize-space(.)='复制链接']/ancestor::*[not(self::html or self::body) and .//button[@aria-label='关闭'] and .//button[normalize-space(.)='{{CASE_ID}}-样本室月报.docx']][1]//button[normalize-space(.)='复制链接' and not(@disabled)]"
-              }
+              "kind": "expr",
+              "value": "(()=>{\nconst visible=e=>!e.closest('[hidden],[inert],[aria-hidden=true]')&&e.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})&&e.getBoundingClientRect().width>0&&e.getBoundingClientRect().height>0;\nconst shown=(sel,root=document)=>[...root.querySelectorAll(sel)].filter(visible);\nconst panels=shown('button').filter(b=>b.innerText.trim()==='复制链接').filter(b=>{\n  const actions=b.parentElement,card=actions.matches('footer')?actions.parentElement:actions;\n  if(!card.matches('section,article,div,dialog,[role=dialog]'))return false;\n  const controls=shown(':scope > button',actions);\n  const buttons=shown(':scope > button',card);\n  const named=(t,label)=>!t.hasAttribute('aria-labelledby')&&(!t.hasAttribute('aria-label')||t.getAttribute('aria-label')===label)&&t.innerText.trim()===label;\n  const close=controls.filter(t=>t.getAttribute('aria-label')==='关闭'&&!t.hasAttribute('aria-labelledby')&&['','关闭'].includes(t.innerText.trim()));\n  return buttons.length===(card===actions?3:1)&&controls.length===(card===actions?3:2)&&\n    buttons.filter(t=>named(t,'{{CASE_ID}}-样本室月报.docx')).length===1&&\n    close.length===1&&named(b,'复制链接');\n});\nreturn panels.length===1\n})()"
             },
             "timeoutMs": 10000
           }
@@ -443,7 +431,7 @@
           "target": "{{HOST_TARGET_ID}}",
           "source": "agent",
           "locator": {
-            "xpath": "//button[normalize-space(.)='复制链接']/ancestor::*[not(self::html or self::body) and .//button[@aria-label='关闭'] and .//button[normalize-space(.)='{{CASE_ID}}-样本室月报.docx']][1]//button[normalize-space(.)='复制链接' and not(@disabled)]"
+            "xpath": "//button[normalize-space(.)='复制链接']/parent::*[self::section or self::article or self::div or self::dialog or @role='dialog' or self::footer/parent::*[self::section or self::article or self::div or self::dialog or @role='dialog']][(self::footer and count(../button)=1 and count(button)=2) or (not(self::footer) and count(button)=3)][count(button[normalize-space(.)='{{CASE_ID}}-样本室月报.docx' and not(@hidden or @aria-hidden='true' or @aria-labelledby) and (not(@aria-label) or @aria-label=normalize-space(.))] | self::footer/../button[normalize-space(.)='{{CASE_ID}}-样本室月报.docx' and not(@hidden or @aria-hidden='true' or @aria-labelledby) and (not(@aria-label) or @aria-label=normalize-space(.))])=1][count(button[normalize-space(.)='复制链接' and not(@aria-labelledby) and (not(@aria-label) or @aria-label='复制链接')])=1 and count(button[@aria-label='关闭' and not(@aria-labelledby) and (normalize-space(.)='' or normalize-space(.)='关闭')])=1]/button[normalize-space(.)='复制链接'][not(@disabled or @aria-disabled='true')]"
           }
         }
       ]
@@ -461,12 +449,22 @@
       },
       "children": [
         {
+          "id": "confirm-own-share-panel",
+          "type": "assert",
+          "target": "{{HOST_TARGET_ID}}",
+          "source": "agent",
+          "expect": {
+            "kind": "expr",
+            "value": "(()=>{\nconst visible=e=>!e.closest('[hidden],[inert],[aria-hidden=true]')&&e.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})&&e.getBoundingClientRect().width>0&&e.getBoundingClientRect().height>0;\nconst shown=(sel,root=document)=>[...root.querySelectorAll(sel)].filter(visible);\nconst panels=shown('button').filter(b=>b.innerText.trim()==='复制链接').filter(b=>{\n  const actions=b.parentElement,card=actions.matches('footer')?actions.parentElement:actions;\n  if(!card.matches('section,article,div,dialog,[role=dialog]'))return false;\n  const controls=shown(':scope > button',actions);\n  const buttons=shown(':scope > button',card);\n  const named=(t,label)=>!t.hasAttribute('aria-labelledby')&&(!t.hasAttribute('aria-label')||t.getAttribute('aria-label')===label)&&t.innerText.trim()===label;\n  const close=controls.filter(t=>t.getAttribute('aria-label')==='关闭'&&!t.hasAttribute('aria-labelledby')&&['','关闭'].includes(t.innerText.trim()));\n  return buttons.length===(card===actions?3:1)&&controls.length===(card===actions?3:2)&&\n    buttons.filter(t=>named(t,'{{CASE_ID}}-样本室月报.docx')).length===1&&\n    close.length===1&&named(b,'复制链接');\n});\nreturn panels.length===1\n})()"
+          }
+        },
+        {
           "id": "close-own-share-panel",
           "type": "click",
           "target": "{{HOST_TARGET_ID}}",
           "source": "agent",
           "locator": {
-            "xpath": "//button[normalize-space(.)='复制链接']/ancestor::*[not(self::html or self::body) and .//button[@aria-label='关闭'] and .//button[normalize-space(.)='{{CASE_ID}}-样本室月报.docx']][1]//button[@aria-label='关闭']"
+            "xpath": "//button[normalize-space(.)='复制链接']/parent::*[self::section or self::article or self::div or self::dialog or @role='dialog' or self::footer/parent::*[self::section or self::article or self::div or self::dialog or @role='dialog']][(self::footer and count(../button)=1 and count(button)=2) or (not(self::footer) and count(button)=3)][count(button[normalize-space(.)='{{CASE_ID}}-样本室月报.docx' and not(@hidden or @aria-hidden='true' or @aria-labelledby) and (not(@aria-label) or @aria-label=normalize-space(.))] | self::footer/../button[normalize-space(.)='{{CASE_ID}}-样本室月报.docx' and not(@hidden or @aria-hidden='true' or @aria-labelledby) and (not(@aria-label) or @aria-label=normalize-space(.))])=1][count(button[normalize-space(.)='复制链接' and not(@aria-labelledby) and (not(@aria-label) or @aria-label='复制链接')])=1 and count(button[@aria-label='关闭' and not(@aria-labelledby) and (normalize-space(.)='' or normalize-space(.)='关闭')])=1]/button[@aria-label='关闭'][not(@disabled or @aria-disabled='true')]"
           }
         },
         {
@@ -538,7 +536,7 @@
           "params": {
             "assertion": {
               "kind": "expr",
-              "value": "(()=>{const t=[...document.querySelectorAll('[role=tab][aria-selected=true]')].find(e=>e.innerText.trim()==='分享的文件');const panels=[...document.querySelectorAll('[role=tabpanel]')].filter(p=>p.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}));if(!t||panels.length!==1)return false;return panels[0].innerText.trim().length>0})()"
+              "value": "(()=>{const visible=e=>!e.closest('[hidden],[inert],[aria-hidden=true]')&&e.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})&&e.getBoundingClientRect().width>0&&e.getBoundingClientRect().height>0;const shown=(root,sel)=>[...root.querySelectorAll(sel)].filter(visible);const tabs=shown(document,'[role=tab][aria-selected=true]').filter(t=>t.innerText.trim()==='分享的文件');if(tabs.length!==1)return false;const id=tabs[0].getAttribute('aria-controls'),panels=shown(document,'[role=tabpanel]').filter(p=>id&&p.id===id);if(panels.length!==1)return false;const panel=panels[0],body=panel.innerText.trim();if(!body||/加载中|正在加载|加载失败/.test(body)||panel.matches('[aria-busy=true]')||shown(panel,'[aria-busy=true],[role=progressbar]').length)return false;return true})()"
             },
             "timeoutMs": 10000
           }
@@ -605,7 +603,7 @@
           "params": {
             "assertion": {
               "kind": "expr",
-              "value": "(()=>{const t=[...document.querySelectorAll('[role=tab][aria-selected=true]')].find(e=>e.innerText.trim()==='分享的文件');const panels=[...document.querySelectorAll('[role=tabpanel]')].filter(p=>p.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}));if(!t||panels.length!==1)return false;return panels[0].innerText.trim().length>0})()"
+              "value": "(()=>{const visible=e=>!e.closest('[hidden],[inert],[aria-hidden=true]')&&e.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})&&e.getBoundingClientRect().width>0&&e.getBoundingClientRect().height>0;const shown=(root,sel)=>[...root.querySelectorAll(sel)].filter(visible);const tabs=shown(document,'[role=tab][aria-selected=true]').filter(t=>t.innerText.trim()==='分享的文件');if(tabs.length!==1)return false;const id=tabs[0].getAttribute('aria-controls'),panels=shown(document,'[role=tabpanel]').filter(p=>id&&p.id===id);if(panels.length!==1)return false;const panel=panels[0],body=panel.innerText.trim();if(!body||/加载中|正在加载|加载失败/.test(body)||panel.matches('[aria-busy=true]')||shown(panel,'[aria-busy=true],[role=progressbar]').length)return false;return true})()"
             },
             "timeoutMs": 10000
           }
@@ -618,7 +616,7 @@
           "params": {
             "assertion": {
               "kind": "expr",
-              "value": "(()=>{const t=[...document.querySelectorAll('[role=tab][aria-selected=true]')].find(e=>e.innerText.trim()==='分享的文件');const panels=[...document.querySelectorAll('[role=tabpanel]')].filter(p=>p.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}));if(!t||panels.length!==1)return false;return [...panels[0].querySelectorAll('*')].filter(e=>e.childElementCount===0&&e.innerText?.trim()==='{{CASE_ID}}-样本室月报.docx'&&e.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})).length===1})()"
+              "value": "(()=>{const visible=e=>!e.closest('[hidden],[inert],[aria-hidden=true]')&&e.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})&&e.getBoundingClientRect().width>0&&e.getBoundingClientRect().height>0;const shown=(root,sel)=>[...root.querySelectorAll(sel)].filter(visible);const tabs=shown(document,'[role=tab][aria-selected=true]').filter(t=>t.innerText.trim()==='分享的文件');if(tabs.length!==1)return false;const id=tabs[0].getAttribute('aria-controls'),panels=shown(document,'[role=tabpanel]').filter(p=>id&&p.id===id);if(panels.length!==1)return false;const panel=panels[0],body=panel.innerText.trim();if(!body||/加载中|正在加载|加载失败/.test(body)||panel.matches('[aria-busy=true]')||shown(panel,'[aria-busy=true],[role=progressbar]').length)return false;const files=shown(panel,'[role=cell],td').filter(e=>e.closest('[role=tabpanel]')===panel&&e.innerText.trim()==='{{CASE_ID}}-样本室月报.docx');if(files.length!==1)return false;const row=files[0].closest('[role=row],tr');return !!row&&panel.contains(row)&&visible(row)&&!/已失效|已过期|已撤销|已取消分享|已删除/.test(row.innerText)})()"
             },
             "timeoutMs": 10000
           }

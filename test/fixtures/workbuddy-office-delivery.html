@@ -14,7 +14,7 @@
 <section id="preview" hidden>
   <div role="tab" aria-selected="true"></div>
   <div>
-    <div id="save" role="button"></div><button id="upload">上传到云端</button>
+    <div id="save" role="button"></div><button id="upload" aria-controls="destinations">上传到云端</button>
     <span><button id="share" aria-haspopup="menu" aria-expanded="false" aria-controls="channels"></button></span>
   </div>
   <!-- The file viewer has its own page. Only the host's error state is readable here. -->
@@ -87,6 +87,8 @@
     list.append(row);
   });
   function addChannel(container, name) {
+    // Capture the menu owner when the entry is created, before the active preview can change.
+    const file = container === menu ? opened.id : container.id;
     const channel = document.createElement('li');
     channel.setAttribute('role', 'menuitem');
     const caption = document.createElement('div');
@@ -95,8 +97,8 @@
     description.textContent = '查看此方式的说明';
     channel.append(caption, description);
     channel.onclick = () => {
-      evidence.channelClicks.push({ file: opened.id, name });
-      if (name === '发送链接') find('#link').hidden = false;
+      evidence.channelClicks.push({ file, name });
+      if (container === menu && file === opened.id && name === '发送链接') find('#link').hidden = false;
     };
     container.append(channel);
   }
