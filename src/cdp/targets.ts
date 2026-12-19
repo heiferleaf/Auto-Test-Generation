@@ -1,6 +1,7 @@
 // 目标（window/webview）枚举与选择，以及 Locator → Playwright 定位解析。
 // 设计依据：docs/design/design.md §5（target 选择、Locator 优先级）。
 
+import { randomUUID } from 'node:crypto';
 import type { Browser, CDPSession, Frame, Locator as PwLocator, Mouse, Page } from 'playwright';
 import type { WebSocket as WsType } from 'ws';
 import type { Locator } from '../types/step';
@@ -44,7 +45,11 @@ export function classifyTargetType(raw: RawCdpTarget): TargetType {
   return t;
 }
 
-/** 内部记录：TargetInfo 与其对应的统一 CdpTarget 实现绑定（方案 C）。 */
+// A fallback list can reorder on every refresh. Keep IDs tied to live Page objects
+// without retaining windows after the browser releases them.
+const fallbackIds = new WeakMap<Page, string>();
+
+/** 内部记录将公开目标信息与实际执行对象绑定。 */
 export type TargetEntry = {
   info: TargetInfo;
   target: CdpTarget;
@@ -214,8 +219,7 @@ export async function enumerateTargets(
   // 路径 B：回退到 Playwright Browser 枚举（page + 子 frame）。
   for (const context of browser.contexts()) {
     for (const page of context.pages()) {
-      const index = entries.length;
-      const id = `page-${index}`;
+      if (page.isClosed()) continue;
       let title = '';
       try {
         title = await page.title();
@@ -223,8 +227,14 @@ export async function enumerateTargets(
         // 页面可能正在导航/已关闭，标题非关键信息，忽略。
         title = '';
       }
+      if (page.isClosed()) continue;
+      let id = fallbackIds.get(page);
+      if (!id) {
+        id = 'page-' + randomUUID();
+        fallbackIds.set(page, id);
+      }
       entries.push({
-        info: { id, type: 'page', title, isMain: entries.length === 0 },
+        info: { id, type: 'page', title, isMain: false },
         target: new PlaywrightPageTarget(id, page),
         page,
       });
@@ -233,7 +243,12 @@ export async function enumerateTargets(
 
   // Missing native discovery must never turn a retired frame ID into a new recipient.
   const hosts = entries.flatMap(entry => entry.page ? [entry.page] : []);
-  return entries.concat(await discoverEmbeddedFrames(hosts, previous, new Map()));
+  const frames = await discoverEmbeddedFrames(hosts, previous, new Map());
+  // Another window can close while a sibling title or child document is being read.
+  // Publish the primary marker only after the last asynchronous discovery step.
+  const pages = entries.filter(entry => entry.page && !entry.page.isClosed());
+  if (pages.length) pages[0].info.isMain = true;
+  return pages.concat(frames);
 }
 
 /** 按 id 查找目标；找不到返回 undefined，由调用方决定报错。 */

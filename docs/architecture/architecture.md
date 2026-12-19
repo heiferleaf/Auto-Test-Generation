@@ -1,13 +1,13 @@
 
 # 技术选型手册
 
-2026-11-06：需求到设计的独立反推审查不通过，RD-01…RD-11 及修复状态见 `docs/audit/2026-11-06-design-correctness-status.md`。下述接口一致性、源码现状和局部通过证据不能代替需求正确性结论。
+最初的需求反推审查发现设计缺口。现行证据与未覆盖路径见[回归范围](../audit/2026-11-21-open-requirements.md)。
 
 ## 2026-11-05 覆盖与可靠回放增量
 
 可见编辑区投影采用私有 `cdp/edit-context-visual-owner.ts` renderer source，由 `dom-query.ts` 的视觉读数和 `recorder/inject.ts` 的截图绘框共同使用；零宽原生EditContext宿主只在唯一实际定位及同树可信code区域成立时投影。query仍返回原host的身份/文本，fill权限与视觉可见性分离，公共字段和调用不变。现有截图时序一致性范围不因这一几何修复扩大，详见 `docs/design/visual-editor-projection-20261106.md`。
 
-默认归属当前实施范围见 `docs/design/default-operation-context-20261106.md`：以Node内部运行上下文固定实际对象，每步从运行默认重新绑定，根租约覆盖失败取证；公共调用不变。此前 `docs/design/runtime-context-scope-20261106/` 的 observation.snapshot、assertion.run、protocol.negotiate 三内部RPC提案暂缓、未实施，作为历史方案保留，不作为本批前置。
+默认归属当前实施范围见 `docs/design/default-operation-context-20261106.md`：以Node内部运行上下文固定实际对象，每步从运行默认重新绑定，根租约覆盖失败取证；公共调用不变。早期拟议的 observation.snapshot、assertion.run、protocol.negotiate 三项内部接口未实施。
 
 F0 入口补强：`script/validate.ts` 是导入、CLI、WS 和直接执行器共用的浏览器兼容校验层。结构校验保留可编辑草稿，可执行性预检在连接/派发动作前检查整棵树；遍历、唯一 id 集合与起点检查均为 O(n) 时间/O(n) 空间。断言种类与步骤来源改从同一运行时常量推导类型，不增加持久化字段。显式 CDP 端口禁止跨应用回落；连接和目标枚举失败恢复原状态并释放新资源。
 
@@ -61,7 +61,7 @@ CDP 适配层通过 Playwright 1.60+ 附着到现有 Electron 浏览器上下文
 
 2026-11-06 RD-03：执行器保留每次运行局部的失败主题，阶段区分目标选择、动作、assert、waitUntil、后置条件与 if 条件读取；只记录最内层实际失败，外层控制流不能覆盖。原 runScript 保持签名，CLI 使用不从 index 重导出的内部入口接收 observer，再按本次 RunResult 对象以 WeakMap 关联不可变主题。KernelSession 在同一服务进程读取后生成既有 failure.rect/error/PNG，Step/Script、RunResult 与 WS/MCP JSON 不增加字段。动作后置失败使用真实 expect 对象，整页 title/url/expr 忽略残留 locator；旧适配器没有阶段且存在多个候选就说明无法确认区域，不猜框。目标选择失败不拍上一界面冒充现场。成功步骤截图对象策略保持原有实现，RD-04 来源缺口仍在。
 
-2026-11-06 RD-05：raw target 路径先经 Page 所属 BrowserContext 的公开 CDP session 读取真实 targetId，建唯一 id→Page 索引后匹配原始条目；URL、标题、位置和首项均不作为身份。原始 ID 重复、实际 ID 冲突或未确认的对象不形成伪可操作绑定。临时 session 单次探测有5秒总预算、至多一次 detach；迟到 attach 只清理，不发读取或回填过期 ID。串行本地等待下枚举 O(P+T) 工作量/O(P+T) 空间，最坏等待随 P×5s 增长；超时远端清理只确认尝试，不能宣称所有远端资源已释放。raw 仅 webview 时不应引入无关 Page 探测；原 webview 和无 raw 的 frame 回退保持原边界。位置型回退 ID、跨重建绑定、未确认对象的完整扫描缺口表达继续登记 RD-09/RD-11/R01，不由本项宣称全目标无遗漏。
+2026-11-06 RD-05：raw target 路径先经 Page 所属 BrowserContext 的公开 CDP session 读取真实 targetId，建唯一 id→Page 索引后匹配原始条目；URL、标题、位置和首项均不作为身份。原始 ID 重复、实际 ID 冲突或未确认的对象不形成伪可操作绑定。临时 session 单次探测有5秒总预算、至多一次 detach；迟到 attach 只清理，不发读取或回填过期 ID。串行本地等待下枚举 O(P+T) 工作量/O(P+T) 空间，最坏等待随 P×5s 增长；超时远端清理只确认尝试，不能宣称所有远端资源已释放。raw 仅 webview 时不应引入无关 Page 探测；独立内嵌页继续按原生身份连接。无原生清单时的页面与子页面身份见下文。跨重建对象重新绑定和未确认对象的完整扫描范围另验。
 
 2026-11-06 A24 增量：`executor/screenshot-assertion.ts` 负责基线路径、只读策略和比较编排，`executor/png-decoder.ts` 负责 PNG 包结构/CRC、资源预算、解压与完整 RGBA 样本规范化；断言注册表仅分派。基线显式准备，value 继续指向 `scripts/baselines/<name>.png`；路径/realpath 包含检查、坏图和预算失败在截图前尽早拒绝。比较尺寸与完整精度 RGBA（含全透明像素的原 RGB），8 位与 16 位按数学等价值比较；压缩/元数据差异不当作像素差异。解码使用 [pngjs 同步 API](https://github.com/pngjs/pngjs#sync-api)，锁定 7.0.0，类型包 6.0.5；仅共享主 node_modules 安装，当前工作树 package/lock 声明，旧依赖版本不变。
 
@@ -318,6 +318,8 @@ executor.runScript(adapter, script, onStep, fromStepId?)   ← 进度在 Node �
 **多应用接入**。已启用调试的目标应用可通过授权端口直接连接。需要由项目启动的应用可登记在 `scripts/targets.json`。适配层按 page、frame 和原生 CDP webview 选择通信方式，`dom-query.ts` 提供共用的渲染器快照与元素查询逻辑。快照在各开放 DOM 根中枚举交互对象，使用现有角色和标签语义，以实际对象及可核实的编辑区域报告位置。应用版本和目标类型的实测范围分别记录。
 
 目标枚举先保留已核实的普通页面和原生 CDP 内嵌页，再由 [embedded-frames](../../src/cdp/embedded-frames.ts) 补列可证实属于宿主的同源子文档。两种发现路径共用绑定策略。子文档复用 webview 类型和 PlaywrightFrameTarget。发现时按 Frame 对象识别，操作时复查同源关系，重建后的新 Frame 不接收旧标识的操作。详情见[子页面发现设计](../design/electron-coverage-and-replay.md#540-从主页面发现没有独立端点的同源子页面)。
+
+原生清单不可用时，适配器用弱映射将普通页面的临时标识绑定到 Page 实例。窗口重排保留标识，关闭后同位置的新页面不继承旧身份。每个页面的标识查找平均 O(1)，额外存储随存活的页面数线性增长。
 
 补列时遍历 P 个宿主、R 条原生记录、E 条上次记录和 F 个子页面。计入每个子页面的父链深度 d，额外工作量为 O(P + R + E + F + Σd)，全部逐层嵌套时父链检查最坏为 O(F²)。索引和并行探测的额外空间为 O(P + R + E + F)。每个 Frame 同时最多保留一次探测。子页面读取超时后跳过该项，底层请求可能仍在执行。一秒上限只约束对子页面探测结果的等待。
 
