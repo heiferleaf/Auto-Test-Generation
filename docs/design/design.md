@@ -68,6 +68,8 @@
 
 所有模式共用 `src/types/step.ts`。schema 可以是 `electron-auto-test/step/v1` 或 `v2`；`io.ts` 兼容扁平 v1。步骤可带递归 `children` 与 `control.kind`（`sequence` / `if` / `while`），这是 CFG 与执行器已经在用的加法扩展，不是新文件格式。
 
+选择组的 `children` 按真、假顺序放置分支。每枝需要多步时放一个顺序组。[错位分支的处理](electron-coverage-and-replay.md#560-在执行前发现错放的分支)在导入及整稿执行前一致生效。
+
 叶子类型包括 `click`、`fill`、`select`、`selectFile`、`wait`、`assert`、`hover`、`eval`、`snapshot` 和 `waitUntil`。`repeat` 必须作为带 `children` 的循环组出现。
 
 `selectFile` 使用 `params.files` 保存相对引用。执行宿主先打开整稿涉及的每个测试文件，确认可读后释放句柄，再按业务顺序选择文件。派发回执缺失时停止后续步骤，本轮状态为 `unknown`。详见[文件选择与结果核对](electron-coverage-and-replay.md#510-通过业务附件检验操作覆盖)。

@@ -82,6 +82,18 @@ function validateFileReferences(files: unknown, path: string, id: string): void 
     }
   }
 }
+// Never drop a branch supplied outside children. Keep metadata and empty draft placeholders intact.
+function checkBranchPlacement(owner: Obj, path: string, stepId: string): void {
+  for (const [field, index] of [['thenChildren', 0], ['elseChildren', 1]] as const) {
+    const value = owner[field];
+    const hasSteps = Array.isArray(value) ? value.length > 0
+      : object(value) && ('id' in value || 'type' in value || 'control' in value || 'children' in value);
+    if (hasSteps) {
+      fail(`${path}.${field}`, `请将分支放在选择步骤的 children[${index}]，多个步骤请组合成顺序组`, stepId);
+    }
+  }
+}
+
 function optionalStrings(v: Obj, keys: string[], path: string, stepId?: string): void {
   for (const key of keys) if (v[key] !== undefined && typeof v[key] !== 'string') fail(`${path}.${key}`, '必须是字符串', stepId);
 }
@@ -169,6 +181,10 @@ export function validateScript(v: unknown): Script {
       if (s.control !== undefined) {
         if (!object(s.control)) fail(`${path}.control`, '必须是对象', id);
         if (!(CONTROL_KINDS as readonly unknown[]).includes(s.control.kind)) fail(`${path}.control.kind`, '未知控制流类型 ' + String(s.control.kind) + '，合法值 ' + CONTROL_KINDS.join(' / '), id);
+        if (s.control.kind === 'if') {
+          checkBranchPlacement(s, path, id);
+          checkBranchPlacement(s.control, `${path}.control`, id);
+        }
         optionalStrings(s.control, ['name'], `${path}.control`, id);
         duration(s.control.loopCount, `${path}.control.loopCount`, id, true);
         if (s.control.condition !== undefined) assertion(s.control.condition, `${path}.control.condition`, id);

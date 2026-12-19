@@ -4,6 +4,10 @@
 > 项目约定见 [项目约定](../../AGENTS.md)。日常使用 `npm test` 启动默认回归，真机用例按环境开关启用，
 > 真机测试靠 `CODEBUDDY_LIVE=1` / `WORKBUDDY_LIVE=1` 环境变量开启，命令仍是 `npm test -- <文件>`。
 
+## 选择组的分支位置
+
+运行 `npm test -- test/misplaced-branch.test.ts`。在未选路径中错放备用操作，在其前面放一笔可观察的写入。通过 MCP 导入、打开、执行，检查字段路径、修正提示、原稿和零写入。再用两版脚本对照单分支、双分支和同名元数据。
+
 ## 完整定位与可见性
 
 - `npm test -- test/condition-identity-transport.test.ts` 测损坏响应、未命中、隐藏和可见状态，并在工作台上比较断言、等待和脚本分支。核对查询次数、未执行路径和副作用。
