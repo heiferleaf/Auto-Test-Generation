@@ -1,6 +1,6 @@
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chromium, type BrowserContext, type Page } from 'playwright';
@@ -13,7 +13,6 @@ import { RpcClient, type RpcSocket } from '../src/transport/rpc-client';
 import type { Script } from '../src/types/step';
 import type { SessionSnapshot } from '../src/session/shared-state';
 import { PlaywrightPageTarget } from '../src/cdp/webview-session';
-import { RECORD_DRAIN } from '../src/recorder/inject';
 
 const enabled = process.env.INDEPENDENT_RUNTIME_LIVE === '1';
 const evidence: { startedAt: string; port?: number; profile?: string; cases: unknown[]; finishedAt?: string } = { startedAt: new Date().toISOString(), cases: [] };
@@ -35,16 +34,32 @@ const reset = () => page.evaluate(() => {
   (window as any).__runtimeCounts = { input: 0, change: 0, commit: 0, next: 0 };
 });
 
-async function freshOwnedChrome(prefix: string, trace?: (name: string, extra?: unknown) => void) {
-  trace?.('fresh-close-previous');
-  await context?.close(); context = undefined;
-  const reservation = createServer(); await new Promise<void>(resolve => reservation.listen(0, '127.0.0.1', resolve));
-  const port = (reservation.address() as AddressInfo).port; await new Promise<void>(resolve => reservation.close(() => resolve()));
+type Trace = (name: string, extra?: unknown) => void;
+
+async function launchOwnedChrome(prefix: string, trace?: Trace) {
   const profile = mkdtempSync(join(tmpdir(), prefix));
-  trace?.('fresh-launch', { port, profile });
-  context = await chromium.launchPersistentContext(profile, { executablePath: process.env.INDEPENDENT_CHROME_EXE!, headless: true, args: [`--remote-debugging-port=${port}`] });
-  trace?.('fresh-context-ready');
-  page = await context.newPage(); await page.goto('data:text/html,<title>Fresh runtime recording</title><input aria-label="Fresh input" data-testid="fresh-input">');
+  trace?.('fresh-launch', { profile });
+  const browserContext = await chromium.launchPersistentContext(profile, {
+    executablePath: process.env.INDEPENDENT_CHROME_EXE!, headless: true, args: ['--remote-debugging-port=0'],
+  });
+  try {
+    const port = Number(readFileSync(join(profile, 'DevToolsActivePort'), 'utf8').split(/\r?\n/)[0]);
+    expect(port).toBeGreaterThan(0);
+    trace?.('fresh-context-ready', { port });
+    // A persistent context already has a tab. A second page would make targetless playback ambiguous.
+    const firstPage = browserContext.pages()[0] ?? await browserContext.newPage();
+    expect(browserContext.pages()).toHaveLength(1);
+    return { context: browserContext, page: firstPage, port, profile };
+  } catch (error) {
+    await browserContext.close();
+    throw error;
+  }
+}
+
+async function attachRecordingChrome(owned: Awaited<ReturnType<typeof launchOwnedChrome>>, trace?: Trace) {
+  ({ context, page } = owned);
+  const { port, profile } = owned;
+  await page.goto('data:text/html,<title>Fresh runtime recording</title><input aria-label="Fresh input" data-testid="fresh-input">');
   trace?.('fresh-page-ready');
   await kernel.connect({ port });
   trace?.('fresh-kernel-connected');
@@ -53,15 +68,19 @@ async function freshOwnedChrome(prefix: string, trace?: (name: string, extra?: u
   return { port, profile, target: target.id };
 }
 
+async function freshOwnedChrome(prefix: string, trace?: Trace) {
+  trace?.('fresh-close-previous');
+  await context?.close(); context = undefined;
+  return attachRecordingChrome(await launchOwnedChrome(prefix, trace), trace);
+}
+
 beforeAll(async () => {
   if (!enabled) return;
   const executablePath = process.env.INDEPENDENT_CHROME_EXE;
   if (!executablePath || !existsSync(executablePath)) throw new Error('Set INDEPENDENT_CHROME_EXE to an explicitly selected installed Chrome');
-  const reservation = createServer(); await new Promise<void>(resolve => reservation.listen(0, '127.0.0.1', resolve));
-  const port = (reservation.address() as AddressInfo).port; await new Promise<void>(resolve => reservation.close(() => resolve()));
-  const profile = mkdtempSync(join(tmpdir(), 'atg-runtime-boundary-')); evidence.port = port; evidence.profile = profile;
-  context = await chromium.launchPersistentContext(profile, { executablePath, headless: true, args: [`--remote-debugging-port=${port}`] });
-  page = await context.newPage();
+  const owned = await launchOwnedChrome('atg-runtime-boundary-');
+  ({ context, page } = owned);
+  const { port, profile } = owned; evidence.port = port; evidence.profile = profile;
   await page.goto('data:text/html,' + encodeURIComponent('<!doctype html><title>Independent runtime boundary</title><select aria-label="Runtime plan" data-testid="runtime-plan"><option value="">Empty plan</option><option value="beta-id">Beta plan</option><option value="same">Alpha</option><option value="same">Beta</option></select><button data-testid="runtime-commit">Commit once</button><button data-testid="runtime-next">Must not run</button><script>window.__runtimeCounts={input:0,change:0,commit:0,next:0};document.querySelector("select").addEventListener("input",()=>window.__runtimeCounts.input++);document.querySelector("select").addEventListener("change",()=>window.__runtimeCounts.change++);document.querySelector("[data-testid=runtime-commit]").onclick=()=>window.__runtimeCounts.commit++;document.querySelector("[data-testid=runtime-next]").onclick=()=>window.__runtimeCounts.next++;</script>'));
   adapter = new PlaywrightCdpAdapter(); server = createServer(); bridge = attachKernelBridge(server, 9222, adapter);
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -71,6 +90,7 @@ beforeAll(async () => {
   await kernel.connect({ port });
   const target = kernel.listTargets().find(entry => entry.title === 'Independent runtime boundary');
   if (!target) throw new Error('The controlled browser target was not enumerated');
+  expect(kernel.listTargets().filter(entry => entry.type === 'page')).toEqual([target]);
   await kernel.selectTarget(target.id);
   const png = await kernel.screenshot();
   const bytes = Buffer.from(String(png), 'base64');
@@ -86,7 +106,7 @@ afterAll(async () => {
   evidence.finishedAt = new Date().toISOString(); mkdirSync('test/reports/runtime-boundary', { recursive: true });
   writeFileSync('test/reports/runtime-boundary/results.json', JSON.stringify(evidence, null, 2), 'utf8');
   vi.restoreAllMocks();
-});
+}, 60_000);
 
 describe('independent real WS/JSON/CDP runtime boundary', () => {
   it.runIf(enabled)('normalizes optional select values across actual JSON and changes the exact native option once', async () => {
@@ -179,12 +199,15 @@ describe('independent real WS/JSON/CDP runtime boundary', () => {
       expect(state).toMatchObject({ connected: true, connectedPort: evidence.port }); expect(state.targets.length).toBeGreaterThan(0);
       evidence.cases.push({ name: 'optional-connect', wire: JSON.stringify([option]), connectedPort: state.connectedPort });
     }
-    let last: any; observer.on('session-state', state => { last = state; });
-    await context!.close(); context = undefined;
-    await vi.waitFor(() => { expect(last).toMatchObject({ connected: false, targets: [] }); expect(Object.hasOwn(last, 'connectedPort')).toBe(false); });
-    await expect(rpc.call('playback', [actionScript])).rejects.toThrow(/CDP_NOT_CONNECTED/);
-    evidence.cases.push({ name: 'actual-browser-close', state: last });
-  });
+    let last: any; const onState = (state: unknown) => { last = state; };
+    observer.on('session-state', onState);
+    try {
+      await context!.close(); context = undefined;
+      await vi.waitFor(() => { expect(last).toMatchObject({ connected: false, targets: [] }); expect(Object.hasOwn(last, 'connectedPort')).toBe(false); });
+      await expect(rpc.call('playback', [actionScript])).rejects.toThrow(/CDP_NOT_CONNECTED/);
+      evidence.cases.push({ name: 'actual-browser-close', state: last });
+    } finally { observer.off('session-state', onState); }
+  }, 60_000);
 
   it.runIf(enabled).each([
     { mode: 'recording', start: 'startRecording', stop: 'stopRecording' },
@@ -244,26 +267,46 @@ describe('independent real WS/JSON/CDP runtime boundary', () => {
 
   it.runIf(enabled)('does not publish a delayed old drain into a fresh recording after real disconnect and explicit reconnect', async () => {
     const old = await freshOwnedChrome('atg-runtime-old-drain-');
-    const originalEvaluate = PlaywrightPageTarget.prototype.evaluate; let oldDrains = 0; let releaseOld: ((events: unknown[]) => void) | undefined;
+    // Prepare the replacement before delaying a real CDP response so browser startup cannot consume the read timeout.
+    const replacement = await launchOwnedChrome('atg-runtime-new-drain-');
+    const originalEvaluate = PlaywrightPageTarget.prototype.evaluate;
+    let heldAt = 0, releaseOld!: () => void;
+    const delayed = new Promise<void>(resolve => { releaseOld = resolve; });
+    let closing: Promise<void> | undefined;
     const pushed: any[] = []; const onRecording = (value: unknown) => pushed.push(value); observer.on('recording', onRecording);
     const evaluateSpy = vi.spyOn(PlaywrightPageTarget.prototype, 'evaluate').mockImplementation(async function (this: PlaywrightPageTarget, expr: string) {
-      if (this.id === old.target && expr === RECORD_DRAIN && ++oldDrains === 2) return await new Promise<never>(resolve => { releaseOld = events => resolve(events as never); });
-      return await originalEvaluate.call(this, expr) as never;
+      const result = await originalEvaluate.call(this, expr);
+      // Hold the actual user event regardless of the polling expression, batching mode or poll number.
+      if (this.id === old.target && Array.isArray(result) && result.some(event => event?.params?.value === 'obsolete-generation-value')) {
+        heldAt = Date.now();
+        await delayed;
+      }
+      return result as never;
     });
     try {
-      await rpc.call('startRecording'); await vi.waitFor(() => expect(releaseOld).toBeTypeOf('function'));
-      const fresh = await freshOwnedChrome('atg-runtime-new-drain-');
       await rpc.call('startRecording');
-      releaseOld!([{ type: 'fill', locator: { testId: 'obsolete-input' }, params: { value: 'obsolete-generation-value' } }]);
+      await page.waitForFunction(() => (window as any).__recActive === true && (window as any).__recInstalled === true, undefined, { timeout: 5000 });
+      await page.locator('[data-testid="fresh-input"]').fill('obsolete-generation-value');
+      await vi.waitFor(() => expect(heldAt).toBeGreaterThan(0), { timeout: 3000 });
+      closing = context!.close();
+      await vi.waitFor(async () => expect(await observer.call('session.state')).toMatchObject({ connected: false, mode: 'idle', targets: [] }));
+      const fresh = await attachRecordingChrome(replacement);
+      await rpc.call('startRecording');
+      expect(await observer.call('session.state')).toMatchObject({ connected: true, connectedPort: fresh.port, mode: 'recording' });
+      const delayMs = Date.now() - heldAt;
+      releaseOld();
+      await page.waitForFunction(() => (window as any).__recActive === true && (window as any).__recInstalled === true, undefined, { timeout: 5000 });
       await page.locator('[data-testid="fresh-input"]').fill('fresh-generation-value');
       await vi.waitFor(() => expect(pushed.some(event => event.target === fresh.target && event.params?.value === 'fresh-generation-value')).toBe(true), { timeout: 3000 });
       const history = await rpc.call<any[]>('stopRecording');
-      evidence.cases.push({ name: 'late-old-drain', oldTarget: old.target, freshTarget: fresh.target, pushed, history });
+      evidence.cases.push({ name: 'late-old-drain', oldTarget: old.target, freshTarget: fresh.target, delayMs, pushed, history });
       expect(pushed.some(event => event.params?.value === 'obsolete-generation-value')).toBe(false);
       expect(history.some(event => event.params?.value === 'obsolete-generation-value')).toBe(false);
       expect(history.some(event => event.target === fresh.target && event.params?.value === 'fresh-generation-value')).toBe(true);
     } finally {
-      releaseOld?.([]); await rpc.call('stopRecording').catch(() => {}); observer.off('recording', onRecording); evaluateSpy.mockRestore();
+      releaseOld(); await rpc.call('stopRecording').catch(() => {}); observer.off('recording', onRecording); evaluateSpy.mockRestore();
+      if (context !== replacement.context) await replacement.context.close();
+      await closing;
     }
   }, 90_000);
 
