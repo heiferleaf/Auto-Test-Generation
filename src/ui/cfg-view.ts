@@ -209,7 +209,7 @@ export function buildCfgGraph(script: Script): CfgGraph {
 // 从 types/step 引入（而非 './shell'）：CfgView 是与列表同级的视图组件，
 // 不应反向依赖编排者 UiShell（架构文档：CfgView 仅依赖 Script/Step 类型）。
 import type { StepRunStatus } from '../types/step';
-import { compactLabel, describeStepBody, describeAssertion, TYPE_LABEL } from './step-label';
+import { compactLabel, describeStepBody, describeDecision, TYPE_LABEL } from './step-label';
 
 /** 流图画布点阵间距：铺满 pan 世界，不要密成整页钉板。 */
 const CFG_DOT_GAP_PX = 20;
@@ -776,18 +776,11 @@ export class CfgView {
     // 同上：穷尽性 switch，新增控制流类型时编译期报错而非静默标成"顺序 sequence"。
     const kind: ControlKind = node.kind;
     let base: string;
-    const named = compactLabel(this.stepIndex.get(node.id)?.control?.name?.trim() ?? '');
+    const control = this.stepIndex.get(node.id)?.control;
     switch (kind) {
-      case 'while': {
-        const condition = this.stepIndex.get(node.id)?.control?.condition;
-        const count = node.loopCount ?? 1;
-        base = condition
-          ? `${named || '循环'} · 最多 ${count} 次 · ${describeAssertion(condition)}`
-          : `${named || '循环'} ×${count}`;
-        break;
-      }
-      case 'if': base = `${named || '选择'} · ${describeAssertion(this.stepIndex.get(node.id)?.control?.condition)}`; break;
-      case 'sequence': base = named || '顺序组'; break;
+      case 'while':
+      case 'if': base = describeDecision(kind, control, node.loopCount); break;
+      case 'sequence': base = compactLabel(control?.name?.trim() ?? '') || '顺序组'; break;
       default:
         // 运行时脏数据：明确显示"未知"，绝不伪装成"顺序 sequence"（那会误导用户）。
         warnUnknownControlKind(kind);

@@ -2477,8 +2477,7 @@ export class UiShell {
       this.showBlankPreview();
       return;
     }
-    const step = this.findStep(id);
-    if (step && this.isNonAtomic(step)) {
+    if (!this.previewTargetOf(id)) {
       this.showBlankPreview();
       return;
     }
@@ -2832,11 +2831,11 @@ export class UiShell {
     this.render();
   }
 
-  /** 非原子组/框选没有逐步截图，舞台留空，避免残留上一步的图。 */
+  /** 普通组没有步骤图。若判断本身失败，选中组时应恢复该次判断的现场。 */
   private previewTargetOf(stepId: string): string | undefined {
     const step = this.findStep(stepId);
     if (!step) return undefined;
-    if (this.isNonAtomic(step)) return undefined;
+    if (this.isNonAtomic(step) && this.failureScene?.stepId !== stepId) return undefined;
     return stepId;
   }
 

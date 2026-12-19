@@ -110,11 +110,23 @@ export function describeStepBody(step: Step, format: LabelText = compactLabel): 
     ? `${body} · 后置校验 ${describeAssertion(step.expect, format)}` : body;
 }
 
+/** 组标题和运行提示展示实际参与决策的条件，避免误读承载组的叶子类型。 */
+export function describeDecision(kind: 'if' | 'while', control?: Step['control'], count = control?.loopCount ?? 1): string {
+  const named = compactLabel(control?.name?.trim() ?? '');
+  if (kind === 'if') return `${named || '选择'} · ${describeAssertion(control?.condition)}`;
+  return control?.condition
+    ? `${named || '循环'} · 最多 ${count} 次 · ${describeAssertion(control.condition)}`
+    : `${named || '循环'} ×${count}`;
+}
+
 /**
  * 简短描述（供 CFG 节点这类窄空间使用）：动词 + 定位目标。
  * 无定位信息时回退到 step.id，保证节点上永远有可读文字而非空白。
  */
 export function describeStepBrief(step: Step, format: LabelText = compactLabel): string {
+  if (step.control?.kind === 'if' || step.control?.kind === 'while') {
+    return describeDecision(step.control.kind, step.control);
+  }
   const verb = TYPE_LABEL[step.type] ?? step.type;
   return `${verb} ${describeStepBody(step, format)}`;
 }
