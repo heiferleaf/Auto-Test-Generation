@@ -183,6 +183,8 @@ export interface CdpAdapter {
   hover(loc: Locator): Promise<void>;
   wait(opts: { text?: string; durationMs?: number }): Promise<void>;
   eval(code: string): Promise<unknown>;
+  /** Guarded, synchronous condition. A missing capability must not fall back to eval. */
+  readExpression?(source: string): Promise<boolean>;
   snapshot(): Promise<SerializedNode[]>;
   /** Remote adapters select and capture on the process that owns the renderer. */
   snapshotTarget?(id: string): Promise<SerializedNode[]>;
@@ -700,9 +702,21 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
   }
 
   async eval(code: string): Promise<unknown> {
-    // 以表达式求值语义执行，贴合 assertion 的 expr 用法。
+    // This is an explicit, potentially mutating action. Conditions use readExpression.
     const entry = this.operationEntry();
     return entry.target.evaluate(await bindGuestOperation(entry, `(() => (${code}))()`));
+  }
+
+  async readExpression(source: string): Promise<boolean> {
+    const entry = this.operationEntry();
+    if (!entry.target.readExpression) throw new Error('当前界面不支持只读表达式');
+    const scope = await guestScope(entry);
+    const result = await entry.target.readExpression(source);
+    if (scope) {
+      await entry.target.evaluate(scope.bind('true'));
+      await scope.verify();
+    }
+    return result;
   }
 
   async snapshot(): Promise<SerializedNode[]> {

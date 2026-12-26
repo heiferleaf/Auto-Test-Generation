@@ -5,10 +5,18 @@ import type { RestoreWindowRequest, WindowState } from '../cdp/window-restore';
 import type { OptionsRequest, OptionsPage } from '../cdp/option-observation';
 import type { TextRequest, TextObservation } from '../cdp/text-observation';
 import type { Script, Locator } from '../types/step';
+import { isLeafStep } from '../types/step';
 import { requiredCapabilities } from '../script/capabilities';
 import type { InteractionEvent } from '../recorder/recorder';
 import { RpcTransportError, type RpcClient } from '../transport/rpc-client';
 import type { RunResult, RunResultWithProgress, RunResultWithTrace } from '../types/run';
+
+function throwReadFailure(error: unknown, subject: string): never {
+  if (error instanceof RpcTransportError) {
+    throw new Error(`${subject}读取中断（${error.code}），请检查工作台连接`, { cause: error });
+  }
+  throw error;
+}
 
 /** MCP delegates to the workbench's adapter; it does not create a second CDP connection. */
 export class WorkbenchAdapter implements CdpAdapter, VisualCapable {
@@ -71,6 +79,15 @@ export class WorkbenchAdapter implements CdpAdapter, VisualCapable {
   hover(locator: Locator): Promise<void> { return this.call('hover', locator); }
   wait(options: { text?: string; durationMs?: number }): Promise<void> { return this.call('wait', options); }
   eval(code: string): Promise<unknown> { return this.call('eval', code); }
+  async readExpression(source: string): Promise<boolean> {
+    try { return await this.call('readExpression', source); }
+    catch (error) {
+      if (error instanceof Error && /未知方法.*readExpression/.test(error.message)) {
+        throw new Error('当前工作台不支持只读表达式，请更新后重启工作台');
+      }
+      throwReadFailure(error, '表达式');
+    }
+  }
   snapshot(): ReturnType<CdpAdapter['snapshot']> { return this.call('snapshot'); }
   async snapshotTarget(id: string): ReturnType<CdpAdapter['snapshot']> {
     try { return await this.call('snapshotTarget', id); }
@@ -94,25 +111,19 @@ export class WorkbenchAdapter implements CdpAdapter, VisualCapable {
   async readOptions(request: OptionsRequest): Promise<OptionsPage> {
     try { return await this.call('readOptions', request); }
     catch (error) {
-      if (error instanceof RpcTransportError) {
-        throw new Error(`选项读取中断（${error.code}），请检查工作台连接`, { cause: error });
-      }
       if (error instanceof Error && error.message === '未知方法: readOptions') {
         throw new Error('当前工作台不支持读取选项，请用更新后的版本重新启动工作台');
       }
-      throw error;
+      throwReadFailure(error, '选项');
     }
   }
   async readText(request: TextRequest): Promise<TextObservation> {
     try { return await this.call('readText', request); }
     catch (error) {
-      if (error instanceof RpcTransportError) {
-        throw new Error(`正文读取中断（${error.code}），请检查工作台连接`, { cause: error });
-      }
       if (error instanceof Error && error.message === '未知方法: readText') {
         throw new Error('当前工作台未支持读取正文，请用更新后的版本重新启动工作台');
       }
-      throw error;
+      throwReadFailure(error, '正文');
     }
   }
   async checkElement(kind: 'visible' | 'exists', locator: Locator): Promise<boolean> {
@@ -163,7 +174,7 @@ export class WorkbenchAdapter implements CdpAdapter, VisualCapable {
     const client = await this.getClient();
     const required = requiredCapabilities(script);
     if (!required.length) return client;
-    const unsupported = '当前工作台无法确认脚本的组后置校验能力，请更新并重新启动工作台。未发送脚本';
+    const unsupported = `当前工作台无法确认脚本所需的能力（${required.join('、')}），请更新并重新启动工作台。未发送脚本`;
     let advertised: unknown;
     try {
       advertised = await client.call('script.capabilities', [], 3000);
@@ -187,6 +198,17 @@ export class WorkbenchAdapter implements CdpAdapter, VisualCapable {
 
   async execute(script: Script, fromStepId?: string, kind: 'script' | 'probe' = 'script', includeProgress = false) {
     const options = includeProgress ? { kind, includeProgress } : { kind };
-    return (await this.scriptClient(script)).call<RunResult | RunResultWithProgress>('playback', [script, fromStepId, options], 900_000);
+    const client = await this.scriptClient(script);
+    try {
+      return await client.call<RunResult | RunResultWithProgress>('playback', [script, fromStepId, options], 900_000);
+    } catch (error) {
+      // Only a public single-step wait is a guaranteed read. A script can have
+      // committed writes before reaching its wait, and clicks are also probes.
+      const [step] = script.steps;
+      if (kind === 'probe' && script.steps.length === 1 && isLeafStep(step) && step.type === 'waitUntil') {
+        throwReadFailure(error, '等待条件');
+      }
+      throw error;
+    }
   }
 }

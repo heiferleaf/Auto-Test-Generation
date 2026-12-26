@@ -180,7 +180,8 @@ export function attachKernelBridge(
       try {
         const method = req.method;
         if (method === 'script.capabilities') {
-          send({ id: req.id, ok: true, result: SCRIPT_CAPABILITIES });
+          const features = SCRIPT_CAPABILITIES.filter(feature => feature !== 'readExpression' || typeof adapter.readExpression === 'function');
+          send({ id: req.id, ok: true, result: features });
           return;
         }
         if (method === 'session.state') { send({ id: req.id, ok: true, result: session.state }); return; }
@@ -298,6 +299,16 @@ export function attachKernelBridge(
         if (method === 'query' && (req.args?.[1] === 'visible' || req.args?.[1] === 'exists')) {
           // Only the owner can distinguish a definitive miss from a snapshot-only adapter.
           const result = await runAssertion(adapter, { kind: req.args[1], locator: req.args[0] as Locator });
+          send({ id: req.id, ok: true, result });
+          return;
+        }
+        if (method === 'readExpression') {
+          session.assertIdle();
+          if (!adapter.readExpression) throw new Error('当前适配器不支持只读表达式');
+          if (!Array.isArray(req.args) || req.args.length !== 1 || typeof req.args[0] !== 'string') {
+            throw new Error('readExpression 需要一个同步表达式');
+          }
+          const result = await adapter.readExpression(req.args[0]);
           send({ id: req.id, ok: true, result });
           return;
         }

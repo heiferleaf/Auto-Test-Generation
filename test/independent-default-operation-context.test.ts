@@ -67,7 +67,7 @@ describe('independent default operation context public behavior', () => {
     const actionShot = decodeShot(f.shots().postcondition);
 
     f.a.window.ready = false;
-    const pollGate = gate(); f.evaluationGate = { includes: '(window.ready)', gate: pollGate };
+    const pollGate = gate(); f.readExpressionGate = pollGate;
     const polling = f.session.playback(script({ id: 'polling', type: 'waitUntil', target: 'A', source: 'agent', params: { timeoutMs: 1000, assertion: { kind: 'expr', value: 'window.ready' } } }));
     await bounded(pollGate.entered, 'first condition read');
     try { await f.observe('B'); f.a.window.ready = true; } finally { pollGate.release(); }
@@ -81,7 +81,8 @@ describe('independent default operation context public behavior', () => {
     try { await f.observe('B'); } finally { failureGate.release(); }
     const failureResult = await failing;
     const failureShot = decodeShot(f.session.state.run?.failure?.pngBase64);
-    const conditionReads = f.trace.filter(event => event.operation === 'evaluate' && (event.detail?.includes('(document.title)') || event.detail?.includes('(window.ready)')));
+    const conditionReads = f.trace.filter(event => event.operation === 'evaluate' && (event.detail?.includes('(document.title)') || event.detail?.includes('window.ready')));
+    const guardedReads = f.trace.filter(event => event.operation === 'read-expression' && event.detail?.includes('window.ready'));
     evidence('DOC-03', { actionResult, actionShot, pollingResult, pollingShot, failureResult, failureShot, counts: f.counts(), conditionReads, trace: f.trace });
     expect.soft(actionResult).toMatchObject({ ok: true });
     expect.soft(actionShot).toBe('capture:A:count=0');
@@ -91,7 +92,8 @@ describe('independent default operation context public behavior', () => {
     expect.soft(failureShot).toBe('capture:A:count=2');
     expect.soft(f.counts()).toEqual({ A: 2, B: 0 });
     expect.soft(conditionReads.every(event => event.object === 'A')).toBe(true);
-    expect.soft(conditionReads.filter(event => event.detail?.includes('(window.ready)')).length).toBeGreaterThanOrEqual(2);
+    expect.soft(guardedReads.length).toBeGreaterThanOrEqual(2);
+    expect.soft(guardedReads.map(event => event.detail)).toEqual(conditionReads.filter(event => event.detail?.includes('window.ready')).map(event => event.detail));
   });
 
   it('DOC-04 a missing explicit target fails before dispatch and does not borrow main evidence', async () => {

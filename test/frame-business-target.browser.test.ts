@@ -6,6 +6,7 @@ import { httpToKernelWs } from '../src/mcp/bridge-rpc';
 import type { SessionSnapshot } from '../src/session/shared-state';
 import { RpcClient, type RpcSocket } from '../src/transport/rpc-client';
 import { useOrderSession } from './helpers/independent-order-session';
+import { observeOrderReads, orderCondition } from './helpers/observe-order-reads';
 
 const order = { frameText: '订单 A17', timeoutMs: 8000 };
 const text = (value: string) => ({ kind: 'textContains', value });
@@ -19,7 +20,7 @@ const fill = {
 };
 const poll = {
   id: 'wait', type: 'waitUntil', source: 'agent', target: order,
-  params: { assertion: { kind: 'expr', value: 'window.readApproval()' }, timeoutMs: 5000 },
+  params: { assertion: orderCondition('readOrderApproval'), timeoutMs: 5000 },
 };
 const finish = click('finish', '结束');
 const refresh = click('refresh', '刷新订单');
@@ -102,6 +103,14 @@ describe.runIf(process.env.FRAME_BUSINESS_TARGET_LIVE === '1')('公开 MCP 按�
   const run = (script: object) => call<{ runId: string; progress: object; trace: { events: object[] } }>(
     'actions.execute_steps', { script, includeTrace: true },
   );
+
+  function runApproval(script: object) {
+    return observeOrderReads(session.page, async () => {
+      await open(script);
+      expect(await session.page.frame({ name: 'live' })!.locator('output').innerText()).toBe('待办理');
+      return run(script);
+    });
+  }
 
   async function failedSelection(script: object, expectedProgress: object, expectedActions: string[], reason: RegExp) {
     await open(script);
@@ -345,11 +354,10 @@ describe.runIf(process.env.FRAME_BUSINESS_TARGET_LIVE === '1')('公开 MCP 按�
     const live = session.page.frame({ name: 'live' })!;
     const polling = mode === 'poll';
     const script = polling ? draft(submit, poll, finish) : draft({ ...submit, expect: text('审核成功') }, finish);
-    await open(script);
-    expect(await live.locator('output').innerText()).toBe('待办理');
-    const result = await run(script);
-    if (polling) expect(events.slice(0, 3)).toEqual([...action('submit', 'live'), 'live/read/订单 A17/正在办理']);
-    expect.soft(events.filter(e => !e.startsWith('live/read/'))).toEqual(action('submit', 'live'));
+    const result = await runApproval(script);
+    expect.soft(events).toEqual(polling
+      ? [...action('submit', 'live'), 'live/read/订单 A17/正在办理']
+      : action('submit', 'live'));
     expect(live).toBe(session.page.frame({ name: 'live' }));
     expect(await live.locator('#line').innerText()).toBe('订单 B83');
     expect(await live.locator('output').innerText()).toBe('审核成功');
@@ -361,8 +369,7 @@ describe.runIf(process.env.FRAME_BUSINESS_TARGET_LIVE === '1')('公开 MCP 按�
   it('轮询中仍为同一订单，读到这笔回执才允许下一步', async () => {
     await mount('poll-stable');
     const script = draft(submit, poll, finish);
-    await open(script);
-    const result = await run(script);
+    const result = await runApproval(script);
     expect(result).toMatchObject({ ok: true, progress: { submit: 'pass', wait: 'pass', finish: 'pass' } });
     expect(events).toEqual([
       ...action('submit', 'live'), 'live/read/订单 A17/正在办理', 'live/read/订单 A17/审核成功', ...action('finish'),

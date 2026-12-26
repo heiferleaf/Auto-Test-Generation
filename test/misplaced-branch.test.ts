@@ -49,7 +49,8 @@ async function workbench() {
   prepareTransportConnection();
   await adapter.connect({ port: 9222 });
   const write = vi.spyOn(adapter, 'click').mockResolvedValue(undefined);
-  const read = vi.spyOn(adapter, 'eval').mockImplementation(async code => code === 'true');
+  const evaluate = vi.spyOn(adapter, 'eval');
+  const read = vi.spyOn(adapter, 'readExpression').mockImplementation(async code => code === 'true');
   vi.spyOn(adapter, 'captureRunScene').mockResolvedValue(Buffer.from('orders'));
   vi.spyOn(adapter, 'captureClickScene').mockResolvedValue(Buffer.from('orders'));
   http.listen(0, '127.0.0.1');
@@ -71,7 +72,7 @@ async function workbench() {
     if (reply.isError) throw new Error(text);
     return JSON.parse(text);
   }
-  return { call, request, write, read, state: bridge.getState };
+  return { call, request, write, read, evaluate, state: bridge.getState };
 }
 
 const misplaced = [
@@ -81,7 +82,7 @@ const misplaced = [
   ['array', 'object'].map(shape => ({ field, slot, owner, shape }))));
 
 async function expectRejection(name: string, script: Script, group: string, field: string, slot: string) {
-  const { call, request, state, write, read } = await workbench();
+  const { call, request, state, write, read, evaluate } = await workbench();
   const current = draft(v2, click('existing'));
   expect(await call('script.open', current)).toMatchObject({ opened: true });
   expect(state().script).toEqual(current);
@@ -90,6 +91,7 @@ async function expectRejection(name: string, script: Script, group: string, fiel
   expect.soft(state().script).toEqual(current);
   expect.soft(write).not.toHaveBeenCalled();
   expect.soft(read).not.toHaveBeenCalled();
+  expect.soft(evaluate).not.toHaveBeenCalled();
   const error = replyText(reply);
   expect(reply.isError, error).toBe(true);
   expect(error).toContain(group + '.' + field);
@@ -127,7 +129,7 @@ describe.each(['script.import', 'script.open', 'actions.execute_steps'])('UC-09 
 
 describe.each([v1, v2] as const)('UC-09 %s', schema => {
   it('preserves placeholders and metadata, skips a missing fallback and selects the two canonical paths', async () => {
-    const { call, state, write, read } = await workbench();
+    const { call, state, write, read, evaluate } = await workbench();
     const metadata = { thenChildren: [click('note')], elseChildren: click('reference') };
     const single = choose('optional', false, click('skip'));
     Object.assign(single, { thenChildren: [], elseChildren: null, metadata });
@@ -143,6 +145,7 @@ describe.each([v1, v2] as const)('UC-09 %s', schema => {
     const result = await call('actions.execute_steps', imported);
     expect(result.ok, result.error).toBe(true);
     expect(read.mock.calls).toEqual([['false'], ['true'], ['false']]);
+    expect(evaluate).not.toHaveBeenCalled();
     expect(write.mock.calls).toEqual([[{ css: '#ship' }], [{ css: '#escalate' }], [{ css: '#finish' }]]);
   });
 });

@@ -74,12 +74,13 @@ it('初始稿在首次渲染前即可读取和导出有效步骤截图，忽略�
 it('带图文件经工作台运行后，未执行步骤在发送稿和新客户端读取的共享稿中保留原图', async () => {
   const received: Script[] = [];
   const clicks: string[] = [];
+  const readExpression = vi.fn(async (code: string) => code === 'false' ? false : unexpected());
   const adapter: BridgeAdapter = {
     ...offline, connect: async () => {}, disconnect: async () => {},
     getConnectionState: () => ({ connected: true, connectedPort: 9222 }),
     listTargets: () => [{ id: 'orders', type: 'page', title: '订单' }],
     startPick: unexpected, cancelPick: unexpected,
-    eval: async code => code === 'false' ? false : unexpected(),
+    readExpression,
     click: async locator => { clicks.push(locator.testId!); },
     screenshot: async () => pixel(101),
     playback: (script, onStep, fromStepId) => {
@@ -117,6 +118,7 @@ it('带图文件经工作台运行后，未执行步骤在发送稿和新客户�
     expect(button('run-all').disabled).toBe(false);
   });
   expect(received).toHaveLength(1);
+  expect(readExpression.mock.calls).toEqual([['false']]);
   checkImages(received[0].shots);
   const reader = new RpcClient('ws://' + host + '/kernel-ws', { createSocket: url => new WebSocket(url) });
   try {

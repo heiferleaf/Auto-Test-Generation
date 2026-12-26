@@ -94,7 +94,7 @@ describe('non-idempotent action and observation contract', () => {
     vi.useFakeTimers();
     const f = fixture();
     const read = vi.fn(async () => true);
-    f.adapter.eval = read;
+    f.adapter.readExpression = read;
     const done = runAssertion(f.adapter, { kind: 'expr', value: 'true', waitMs: 100 });
     await vi.advanceTimersByTimeAsync(99);
     expect(read).not.toHaveBeenCalled();
@@ -131,7 +131,7 @@ describe('control-flow target and empty branch contract', () => {
   it('preserves the failing child id instead of blaming its parent if', async () => {
     const f = fixture();
     f.adapter.click = async () => { throw new Error('real click failed'); };
-    f.adapter.eval = async () => true;
+    f.adapter.readExpression = async code => code === 'true';
     await expect(runScript(f.adapter, script([{
       id: 'choose', type: 'wait', source: 'agent', control: { kind: 'if', condition: { kind: 'expr', value: 'true' } }, children: [click('child')],
     }]))).rejects.toMatchObject({ stepId: 'child' });

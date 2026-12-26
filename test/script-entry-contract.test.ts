@@ -89,10 +89,11 @@ describe('preflight before any application effect', () => {
   it('a start inside a branch that was not selected reports that it was never reached', async () => {
     const adapter = new PlaywrightCdpAdapter();
     prepareTransportConnection(); await adapter.connect({ port: 9222 });
-    vi.spyOn(adapter, 'eval').mockResolvedValue(false);
+    const read = vi.spyOn(adapter, 'readExpression').mockResolvedValue(false);
     const dispatch = vi.spyOn(adapter, 'click').mockResolvedValue();
     const data = script([{ id: 'choice', type: 'wait', source: 'agent', control: { kind: 'if', condition: { kind: 'expr', value: 'false' } }, children: [click] }]);
     await expect(runScript(adapter, data, undefined, 'submit')).rejects.toThrow(/submit/);
+    expect(read.mock.calls).toEqual([['false']]);
     expect(dispatch).not.toHaveBeenCalled();
   });
   it('non-finite values are rejected before JSON can coerce them to null', () => {

@@ -13,10 +13,11 @@ import type { TargetType } from './targets';
 import type { SerializedNode } from './adapter';
 import type { Page, Frame } from 'playwright';
 import { asPlaywrightExpression } from '../recorder/inject';
+import { expressionRequest, expressionResult, readPageExpression } from './expression-read';
 import { RENDERED_TEXT_SOURCE } from './rendered-text';
 import { hoverSubjectReader, imageElementSource, READ_PAGE_TEXT_SOURCE, SNAPSHOT_COLLECT } from './dom-query';
 import { cropViewport, type CssBox } from './viewport-image';
-import type { GuestScope } from './guest-owner';
+import { bindFrameOperation, type GuestScope } from './guest-owner';
 import { GUEST_FRAME_SOURCE, NESTED_GUEST_POINT, requireGuestDocument } from './guest-document';
 import { nativeFillSource } from './native-fill';
 import { dispatchFileSelection, prepareFileSelection } from './native-file';
@@ -40,6 +41,7 @@ function rendererResult(reply: {
 /** 一个执行上下文（含 webview host 默认 context 与内层 iframe context）。 */
 export type ExecContext = {
   id: number;
+  uniqueId?: string;
   auxData?: { isDefault?: boolean; frameId?: string };
 };
 
@@ -92,6 +94,7 @@ export interface CdpTarget {
   pickContexts?(): Promise<number[]>;
   /** 在目标作用域内求值；webview 默认转发到内层 UI context。 */
   evaluate<T = unknown>(expr: string, ctxId?: number): Promise<T>;
+  readExpression?(source: string): Promise<boolean>;
   snapshot(): Promise<SerializedNode[]>;
   /**
    * 整页可读文本（含非交互元素）。断言层搜文本时的兜底视野。
@@ -459,6 +462,35 @@ export class WebviewCdpTarget implements CdpTarget {
     return this.resolveContext();
   }
 
+  private async expressionWorld() {
+    await this.session.waitUntilReady();
+    await this.waitForContext();
+    this.session.assertActive();
+    // Recorder worlds can see the DOM, but not the page's own JS state. Never
+    // substitute one for a missing default world, even for a single document.
+    const frames = this.frameContexts();
+    const id = frames.size > 1 ? await this.documentContext(frames) : frames.values().next().value?.id;
+    const world = id === undefined ? undefined : this.contexts.get(id);
+    if (!world?.auxData?.isDefault || !world.uniqueId) {
+      throw new Error('无法确认内嵌页面的默认执行上下文，未读取表达式');
+    }
+    return world;
+  }
+
+  async readExpression(source: string): Promise<boolean> {
+    const world = await this.expressionWorld();
+    const reply = await this.session.send('Runtime.evaluate', { uniqueContextId: world.uniqueId, ...expressionRequest(source) });
+    try {
+      const passed = expressionResult(reply);
+      if (this.contexts.get(world.id) !== world || await this.expressionWorld() !== world) {
+        throw new Error('只读表达式读取期间内嵌页面的执行上下文已变化');
+      }
+      return passed;
+    } finally {
+      this.releaseException(reply);
+    }
+  }
+
   async evaluate<T = unknown>(expr: string, ctxId?: number): Promise<T> {
     const ctx = await this.resolveContext(ctxId);
     const r = await this.session.send('Runtime.evaluate', {
@@ -469,16 +501,21 @@ export class WebviewCdpTarget implements CdpTarget {
       // Limit synchronous work in a multi-frame renderer, including host-defined property accessors.
       ...(this.uiContextId === ctx ? {} : { timeout: 3_000 }),
     });
-    // Even a by-value evaluation can retain remote exception objects. Release
-    // both handles without making the original failure wait for another CDP reply.
-    if (r?.exceptionDetails) {
-      const handles = new Set([r.result?.objectId, r.exceptionDetails.exception?.objectId]);
-      for (const objectId of handles) {
-        if (typeof objectId !== 'string' || !objectId) continue;
-        void this.session.send('Runtime.releaseObject', { objectId }).catch(() => undefined);
-      }
-    }
+    this.releaseException(r);
     return rendererResult(r).value as T;
+  }
+
+  // By-value reads can still retain error handles. Release both without waiting
+  // for another reply or replacing the original error.
+  private releaseException(reply: {
+    result?: { objectId?: string };
+    exceptionDetails?: { exception?: { objectId?: string } };
+  }): void {
+    if (!reply?.exceptionDetails) return;
+    const handles = new Set([reply.result?.objectId, reply.exceptionDetails.exception?.objectId]);
+    for (const objectId of handles) {
+      if (objectId) void this.session.send('Runtime.releaseObject', { objectId }).catch(() => undefined);
+    }
   }
 
   async hover(loc: Locator, scope?: GuestScope): Promise<void> {
@@ -718,6 +755,10 @@ export class PlaywrightPageTarget implements CdpTarget {
     return [{ id: 0, auxData: { isDefault: true } }];
   }
 
+  readExpression(source: string): Promise<boolean> {
+    return readPageExpression(this.page, source);
+  }
+
   async evaluate<T = unknown>(expr: string, _ctxId?: number): Promise<T> {
     // Playwright 把 string 当表达式。注入脚本是多段语句，必须经 asPlaywrightExpression
     // 才能在 VS Code 主窗口（page 目标，含右侧聊天）装上监听。
@@ -772,6 +813,12 @@ export class PlaywrightFrameTarget implements CdpTarget {
 
   listContexts(): ExecContext[] {
     return [{ id: 0, auxData: { isDefault: true } }];
+  }
+
+  readExpression(source: string): Promise<boolean> {
+    // Keep the existing visibility and modal checks inside the read deadline.
+    const verifyHost = () => this.evaluate(bindFrameOperation('true'));
+    return readPageExpression(this.frame.page(), source, this.frame, verifyHost);
   }
 
   async evaluate<T = unknown>(expr: string, _ctxId?: number): Promise<T> {

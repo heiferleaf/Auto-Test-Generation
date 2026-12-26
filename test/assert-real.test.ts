@@ -1,7 +1,7 @@
 // 测试先行（M1.5）：验证 visible/titleIs/urlMatches/expr 的真实判定（消除假绿）。
-// 用可控 stub adapter（eval/snapshot 返回预设值）隔离 CDP，覆盖真判断分支。
+// 用可控 stub adapter 隔离 CDP，覆盖真判断分支。
 
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import type { CdpAdapter } from '../src/cdp/adapter';
 import type { SerializedNode } from '../src/cdp/adapter';
 import { runAssertion } from '../src/executor/assert';
@@ -47,16 +47,16 @@ describe('真实断言判定（消除假绿）', () => {
     expect((await runAssertion(adapter, { kind: 'urlMatches', value })).passed).toBe(false);
   });
 
-  it('expr 为真返回 true', async () => {
-    const a = stubAdapter({ eval: async code => { expect(code).toBe('1 + 1 === 2'); return true; } });
-    const r = await runAssertion(a, { kind: 'expr', value: '1 + 1 === 2' });
-    expect(r.passed).toBe(true);
-  });
-
-  it('expr 为假返回 false', async () => {
-    const a = stubAdapter({ eval: async code => { expect(code).toBe('1 > 2'); return false; } });
-    const r = await runAssertion(a, { kind: 'expr', value: '1 > 2' });
-    expect(r.passed).toBe(false);
+  it.each([
+    { value: '1 + 1 === 2', passed: true },
+    { value: '1 > 2', passed: false },
+  ])('expr $value 返回 $passed', async ({ value, passed }) => {
+    const readExpression = vi.fn(async (_code: string) => passed);
+    const evaluate = vi.fn(async () => null);
+    const r = await runAssertion(stubAdapter({ readExpression, eval: evaluate }), { kind: 'expr', value });
+    expect(r.passed).toBe(passed);
+    expect(readExpression.mock.calls).toEqual([[value]]);
+    expect(evaluate).not.toHaveBeenCalled();
   });
 
   it('visible 命中且快照标记为可见返回 true', async () => {

@@ -109,16 +109,15 @@
     if (mode === 'postcondition') submit.onclick = unrelatedSuccess
     if (mode === 'poll' || mode === 'poll-stable') {
       submit.onclick = () => { receipt.textContent = '正在办理' }
-      // Only the wait condition calls this probe. Keep the first observation pending
-      // and let the app publish its result after that read, independent of CDP latency.
-      window.readApproval = () => {
+      window.readOrderApproval = function readOrderApproval() { return receipt.textContent === '审核成功' }
+      // Called independently by the test observer after the synchronous read.
+      window.observeOrderRead = () => {
         const observed = receipt.textContent
         console.log('action:live/read/' + line.textContent.trim() + '/' + observed)
-        if (observed === '正在办理') queueMicrotask(() => {
+        if (observed === '正在办理') {
           if (mode === 'poll') unrelatedSuccess()
           else receipt.textContent = '审核成功'
-        })
-        return observed === '审核成功'
+        }
       }
     }
     if (mode.startsWith('native') || mode.startsWith('editable')) {

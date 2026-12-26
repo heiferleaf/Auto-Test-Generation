@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { useOrderSession } from './helpers/independent-order-session';
+import { observeOrderReads, orderCondition } from './helpers/observe-order-reads';
 
 type Target = { id: string; type: string; title: string };
 type Step = Record<string, unknown>;
@@ -16,10 +17,10 @@ const batch = {
 };
 const route = {
   id: 'queue', type: 'repeat', source: 'agent',
-  control: { kind: 'while', condition: { kind: 'expr', value: 'window.pending()' }, loopCount: 4 },
+  control: { kind: 'while', condition: orderCondition('readOrderQueue'), loopCount: 4 },
   children: [{
     id: 'choose', type: 'assert', source: 'agent',
-    control: { kind: 'if', condition: { kind: 'expr', value: 'window.priority()' } },
+    control: { kind: 'if', condition: orderCondition('readOrderPriority') },
     children: [click('rush'), click('normal')],
   }],
 };
@@ -54,14 +55,14 @@ describe.runIf(process.env.STEP_TRACE_LIVE === '1')('UC-09 工作台回放的步
         const log = message => console.log('order:' + message)
         const booked = []
         let attempts = 0
-        window.pending = () => {
-          log('queue/' + (queue[0] || 'empty'))
+        window.readOrderQueue = function readOrderQueue() {
           if (mode === 'offline' && queue.length === 1) throw new Error('订单队列离线')
           return queue.length > 0
         }
-        window.priority = () => {
-          log('choose/' + queue[0])
-          return queue[0] === 'A'
+        window.readOrderPriority = function readOrderPriority() { return queue[0] === 'A' }
+        window.observeOrderRead = name => {
+          if (name === 'readOrderQueue') log('queue/' + (queue[0] || 'empty'))
+          else if (name === 'readOrderPriority') log('choose/' + queue[0])
         }
         for (const button of document.querySelectorAll('button')) button.onclick = event => {
           log(button.id + '/' + event.isTrusted)
@@ -92,16 +93,23 @@ describe.runIf(process.env.STEP_TRACE_LIVE === '1')('UC-09 工作台回放的步
     expect(events).toEqual(history);
   }
 
+  function runRoute(mode: 'normal' | 'reverse' | 'offline', options: Step) {
+    return observeOrderReads(session.page, async () => {
+      const run = await open([route, click('finish')], mode);
+      return run(options);
+    });
+  }
+
   it('相同进度和次数，按实际订单区分分支顺序，每次判断只读取一次', async () => {
     const progress = { queue: 'pass', choose: 'pass', rush: 'pass', normal: 'pass', finish: 'pass' };
     const counts = { queue: 3, choose: 2, rush: 1, normal: 1, finish: 1 };
     const a = [decide('queue', true), decide('choose', true), pass('rush')];
     const b = [decide('queue', true), decide('choose', false), pass('normal')];
-    const first = await (await open([route, click('finish')]))({ includeTrace: true });
+    const first = await runRoute('normal', { includeTrace: true });
     await checkLedger('A/rush B/normal', [
       'queue/A', 'choose/A', 'rush/true', 'queue/B', 'choose/B', 'normal/true', 'queue/empty', 'finish/true',
     ]);
-    const second = await (await open([route, click('finish')], 'reverse'))({ includeTrace: true, includeProgress: false });
+    const second = await runRoute('reverse', { includeTrace: true, includeProgress: false });
     await checkLedger('B/normal A/rush', [
       'queue/B', 'choose/B', 'normal/true', 'queue/A', 'choose/A', 'rush/true', 'queue/empty', 'finish/true',
     ]);
@@ -115,8 +123,7 @@ describe.runIf(process.env.STEP_TRACE_LIVE === '1')('UC-09 工作台回放的步
   }, 30_000);
 
   it('第二次读队列失败时无虚构判断，也不再处理订单或结账', async () => {
-    const run = await open([route, click('finish')], 'offline');
-    const result = await run({ includeTrace: true, includeProgress: true });
+    const result = await runRoute('offline', { includeTrace: true, includeProgress: true });
     await checkLedger('A/rush', ['queue/A', 'choose/A', 'rush/true', 'queue/B']);
     expect(result).toEqual({
       ok: false, failedStepId: 'queue', error: expect.stringContaining('订单队列离线'),

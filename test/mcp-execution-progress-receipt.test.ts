@@ -91,8 +91,10 @@ describe('actions.execute_steps progress receipts over the public stdio session'
   }, 45_000);
 
   beforeEach(() => {
-    target.a.window.actionCount = 0;
-    target.b.window.actionCount = 0;
+    for (const surface of [target.a, target.b]) {
+      surface.window.actionCount = 0;
+      surface.window.document.getElementById('status').textContent = 'idle';
+    }
     target.a.window.ready = false;
   });
 
@@ -292,6 +294,11 @@ describe('actions.execute_steps progress receipts over the public stdio session'
   it('keeps a lost receipt unconfirmed after a single write that a public read can verify', async () => {
     const draft = script(click('register'));
     await call(first, 'script.open', { script: draft });
+    const receipt = { kind: 'expr', value: 'document.getElementById("status").textContent === "completed:A:1"' };
+    const statuses = () => [target.a, target.b].map(surface => surface.window.document.getElementById('status').textContent);
+    expect(statuses()).toEqual(['idle', 'idle']);
+    expect(await call(second, 'assert.run', receipt)).toMatchObject({ passed: false });
+    expect(target.counts()).toEqual({ A: 0, B: 0 });
     const pause = holdNextPlaybackReply();
     const pending = first.callTool({ name: toolName, arguments: { script: draft, includeProgress: true } });
     try {
@@ -300,7 +307,8 @@ describe('actions.execute_steps progress receipts over the public stdio session'
       const reply = await pending;
       expect(reply.isError).toBe(true);
       expect(replyText(reply)).toMatch(/未确认/);
-      expect(await call(second, 'assert.run', { kind: 'expr', value: 'document.getElementById("status").textContent === "completed:A:1"' })).toEqual({ passed: true });
+      expect(statuses()).toEqual(['completed:A:1', 'idle']);
+      expect(await call(second, 'assert.run', receipt)).toEqual({ passed: true });
       expect(target.counts()).toEqual({ A: 1, B: 0 });
     } finally {
       pause.restore();

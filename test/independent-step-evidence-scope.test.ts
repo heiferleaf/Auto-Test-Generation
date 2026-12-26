@@ -75,6 +75,9 @@ async function workbench(twoWindows = false, device: {
     eval: async code => {
       if (code === 'document.title') return '订单';
       if (code === 'location.href') return 'app://orders/list';
+      throw new Error('Unexpected evaluation ' + code);
+    },
+    readExpression: async code => {
       if (code === 'true' || code === 'false') return code === 'true';
       throw new Error('Unexpected expression ' + code);
     },

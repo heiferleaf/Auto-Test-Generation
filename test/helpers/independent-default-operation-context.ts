@@ -119,7 +119,7 @@ export class ContextFixture {
   session!: KernelSession;
   clickGate?: ReturnType<typeof gate>;
   captureGate?: ReturnType<typeof gate>;
-  evaluationGate?: { includes: string; gate: ReturnType<typeof gate> };
+  readExpressionGate?: ReturnType<typeof gate>;
   private server?: WebSocketServer;
   private closed = false;
 
@@ -127,13 +127,7 @@ export class ContextFixture {
     const source = typeof expression === 'function' ? `(${String(expression)})(window.__fixtureArgument)` : String(expression);
     this.trace.push({ object, operation: 'evaluate', detail: source });
     dom.window.__fixtureArgument = argument;
-    const value = dom.window.eval(source);
-    const stop = this.evaluationGate;
-    if (stop && source.includes(stop.includes)) {
-      this.evaluationGate = undefined;
-      await stop.gate.wait();
-    }
-    return value;
+    return dom.window.eval(source);
   }
 
   private async releaseHostPointer() {
@@ -300,7 +294,23 @@ export class ContextFixture {
       pages: () => options.noMain ? [] : [page],
       newCDPSession: async (candidate: unknown) => {
         if (candidate !== page) throw new Error('Wrong Page identity probe');
-        return { send: async (method: string) => {
+        return { send: async (method: string, params?: Record<string, unknown>) => {
+          // Check the requested CDP mode here. Real Chromium enforces the side-effect guard in the live suites.
+          if (method === 'Runtime.evaluate') {
+            if (typeof params?.expression !== 'string' || params.throwOnSideEffect !== true ||
+                params.returnByValue !== true || params.awaitPromise === true ||
+                typeof params.timeout !== 'number' || !Number.isFinite(params.timeout) || params.timeout <= 0) {
+              throw new Error('Expected bounded, synchronous, side-effect-checked evaluation');
+            }
+            try {
+              this.trace.push({ object: 'A', operation: 'read-expression', detail: params.expression });
+              const value = await this.evaluate(this.a, 'A', params.expression);
+              const stop = this.readExpressionGate;
+              this.readExpressionGate = undefined;
+              if (stop) await stop.wait();
+              return { result: remoteValue(value) };
+            } catch (error) { return { exceptionDetails: { text: String(error) } }; }
+          }
           if (method !== 'Target.getTargetInfo') throw new Error(`Unexpected Page CDP method ${method}`);
           this.trace.push({ object: 'A', operation: 'native-identity' });
           return { targetInfo: { targetId: 'A', type: 'page' } };
@@ -339,7 +349,7 @@ export class ContextFixture {
   async observe(id: string) { this.adapter.selectTarget(id); return this.adapter.snapshot(); }
   shots() { return this.session.state.script?.shots ?? {}; }
   async stop() {
-    this.clickGate?.release(); this.captureGate?.release(); this.evaluationGate?.gate.release();
+    this.clickGate?.release(); this.captureGate?.release(); this.readExpressionGate?.release();
     this.session?.dispose();
     await this.adapter?.disconnect();
     if (this.server) {

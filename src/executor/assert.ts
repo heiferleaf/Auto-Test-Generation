@@ -165,8 +165,10 @@ export const assertionHandlers: Record<AssertionKind, AssertionHandler> = {
   },
 
   expr: async (adapter, assertion, ctx) => {
-    const result = await adapter.eval(assertion.value ?? 'false');
-    return observed(Boolean(result), ctx, () => '表达式求值不为真：' + preview(assertion.value ?? ''));
+    if (!adapter.readExpression) throw new Error('当前适配器不支持只读表达式，未执行条件');
+    const result = await adapter.readExpression(assertion.value ?? 'false');
+    if (typeof result !== 'boolean') throw new Error('读取只读表达式时返回了无效结果');
+    return observed(result, ctx, () => '表达式求值不为真：' + preview(assertion.value ?? ''));
   },
 
   // 视觉断言：元素整体位于视口内且可见（M2 §3.2/§3.3）。

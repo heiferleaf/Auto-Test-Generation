@@ -79,15 +79,18 @@ export async function guestScope(entry: TargetEntry): Promise<GuestScope | undef
   return { bind, verify: () => verifyOwner(host, id) };
 }
 
-export async function bindGuestOperation(entry: TargetEntry, source: string): Promise<string> {
-  // Direct access to a same-origin frame still works when the parent hides or blocks it.
-  // Read the receipt in the same renderer turn as the host check.
-  if (entry.frame) return `(() => {
+/** Direct frame access is still possible when the parent hides or blocks the frame. */
+export function bindFrameOperation(source: string): string {
+  return `(() => {
     const owner = window.frameElement;
     if (!owner) throw new Error('内嵌页面的宿主不可见，未执行操作');
     ${REQUIRE_VISIBLE_FRAME_HOSTS}
     (${MODAL_SCOPE_SOURCE})(owner.ownerDocument).require(owner);
     return ${source};
   })()`;
+}
+
+export async function bindGuestOperation(entry: TargetEntry, source: string): Promise<string> {
+  if (entry.frame) return bindFrameOperation(source);
   return (await guestScope(entry))?.bind(source) ?? source;
 }

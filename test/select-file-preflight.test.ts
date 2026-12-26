@@ -53,6 +53,10 @@ describe('selectFile preflight on unselected branches', () => {
     adapter = new PlaywrightCdpAdapter();
     await adapter.connect({ port: 9222 });
     vi.spyOn(adapter, 'click').mockImplementation(async () => { submitted++; });
+    vi.spyOn(adapter, 'readExpression').mockImplementation(async code => {
+      expect(code).toBe('false');
+      return false;
+    });
   });
 
   afterEach(async () => {
@@ -73,6 +77,7 @@ describe('selectFile preflight on unselected branches', () => {
   it('executes the preceding action only once when all references are available', async () => {
     await runScript(adapter, conditional([reference]));
     expect(submitted).toBe(1);
+    expect(adapter.readExpression).toHaveBeenCalledOnce();
   });
 
   it('imports and exports before root configuration, but cannot run until configured', async () => {
