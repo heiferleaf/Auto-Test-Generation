@@ -46,14 +46,50 @@ export function insertStep(script: Script, step: Step, atIndex?: number): Script
   return { ...script, steps };
 }
 
+/** Removing one outcome of an if must never change the condition for the other.
+ * Keep an empty True body only when False still needs its second slot. */
+export function removeFromTree(steps: Step[], stepId: string, shots?: Script['shots']): Step[] {
+  const drop = (list: Step[]): Step[] => {
+    const out: Step[] = [];
+    for (const step of list) {
+      if (!step || step.id === stepId) continue;
+      const children = step.children;
+      if (!children) { out.push(step); continue; }
+      if (step.control?.kind === 'if' && children[0]?.id === stepId && children.length > 1) {
+        const used = new Set(flatten(steps).map(s => s.id));
+        for (const key of Object.keys(shots ?? {})) used.add(key);
+        let index = 1;
+        while (used.has(`${step.id}-empty-${index}`)) index++;
+        const empty: Step = {
+          id: `${step.id}-empty-${index}`, type: 'repeat', source: 'manual',
+          control: { kind: 'sequence', name: 'True' }, children: [],
+        };
+        out.push({ ...step, children: [empty, ...children.slice(1)] });
+      } else {
+        out.push({ ...step, children: drop(children) });
+      }
+    }
+    return out;
+  };
+  return drop(steps);
+}
+
+/** Moving a step keeps its images. Deleting a subtree also retires its images. */
+export function removeSubtree(script: Script, stepId: string): Script {
+  const { shots } = script;
+  const remaining = removeFromTree(script.steps, stepId, shots);
+  if (!shots) return { ...script, steps: remaining };
+  const kept = new Set(flatten(remaining).map(step => step.id));
+  return {
+    ...script, steps: remaining,
+    shots: Object.fromEntries(Object.entries(shots).filter(([id]) => kept.has(id))),
+  };
+}
+
 /** 不可变 removeStep：递归删除任意深度节点。找不到抛错。 */
 export function removeStep(script: Script, stepId: string): Script {
   if (!findStep(script.steps, stepId)) throw new Error(`step not found: ${stepId}`);
-  const drop = (steps: Step[]): Step[] =>
-    steps
-      .filter((s) => s.id !== stepId)
-      .map((s) => (s.children ? { ...s, children: drop(s.children) } : s));
-  return { ...script, steps: drop(script.steps) };
+  return removeSubtree(script, stepId);
 }
 
 /** 不可变 updateStep：递归按 id 深合并 patch。找不到抛错。 */
@@ -223,7 +259,7 @@ export function removeElse(script: Script, groupId: string): Script {
   if (found.control?.kind !== 'if') throw new Error(`removeElse: 非 if 组: ${groupId}`);
   const kids = found.children ?? [];
   if (kids.length < 2) return script; // 没有 else，原样返回。
-  return updateStep(script, groupId, { children: [kids[0]] });
+  return removeSubtree(script, kids[1].id);
 }
 
 /** 不可变 clearSteps：清空 steps，保留 app/schema 等元信息。 */

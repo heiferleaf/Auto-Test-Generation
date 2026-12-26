@@ -5,6 +5,7 @@
 
 import type { Script, Step } from '../types/step';
 import { isLeafStep } from '../types/step';
+import { removeFromTree, removeSubtree } from '../script/edit';
 import { importScript, exportScript } from '../script/io';
 
 /** 原子顺序组：一步一组、没有可提升的 children。这种节点不能拆包。 */
@@ -76,7 +77,7 @@ export class ScriptEditor {
 
   /** 不可变删除：按 step.id 删除，返回新 Script。 */
   static remove(script: Script, stepId: string): Script {
-    return { ...script, steps: removeFromTree(script.steps, stepId) };
+    return removeSubtree(script, stepId);
   }
 
   /** 不可变更新：按 step.id 合并补丁，返回新 Script（仅顶层）。 */
@@ -274,7 +275,7 @@ export class ScriptEditor {
     if (!found || found.control?.kind !== 'if') return script;
     const kids = found.children ?? [];
     if (!kids[1]) return script;
-    return ScriptEditor.updateNested(script, groupId, { children: [kids[0]] });
+    return removeSubtree(script, kids[1].id);
   }
 
   /**
@@ -362,17 +363,6 @@ function isIfBranchWrapper(parent: Step | null, step: Step): boolean {
   if (!parent || parent.control?.kind !== 'if') return false;
   const kids = parent.children ?? [];
   return kids[0]?.id === step.id || kids[1]?.id === step.id;
-}
-
-function removeFromTree(steps: Step[], id: string): Step[] {
-  const out: Step[] = [];
-  for (const s of steps) {
-    if (s == null) continue;
-    if (s.id === id) continue;
-    if (s.children) out.push({ ...s, children: removeFromTree(s.children, id) });
-    else out.push(s);
-  }
-  return out;
 }
 
 function insertIntoList(steps: Step[], dropId: string, moved: Step, mode: 'before' | 'after' | 'into'): Step[] {

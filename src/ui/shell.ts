@@ -2108,7 +2108,7 @@ export class UiShell {
 
     const results: DryRunStepResult[] = [];
     for (const step of this.flattenSteps()) {
-      if (step.children?.length) continue;
+      if (!isLeafStep(step)) continue;
       const loc = shotLocatorOf(step);
       // 整页断言（textContains）与纯等待没有"要操作的元素"，谈不上定位，跳过。
       if (!loc) continue;
@@ -2172,7 +2172,7 @@ export class UiShell {
   private buildShotPlan(): StepShotPlan {
     const plan: StepShotPlan = Object.create(null);
     for (const step of this.flattenSteps()) {
-      if (step.children?.length) continue;
+      if (!isLeafStep(step)) continue;
       const entry: { highlight?: Locator; target?: string } = {};
       const loc = shotLocatorOf(step);
       if (loc) entry.highlight = loc;
@@ -2446,7 +2446,7 @@ export class UiShell {
     for (const id of [...this.previewSteps.keys()]) {
       if (gen !== this.shotBackfillGen) return;
       const step = this.previewSteps.get(id);
-      if (!step || step.children?.length || this.missingRunShots.has(id)) continue;
+      if (!step || !isLeafStep(step) || this.missingRunShots.has(id)) continue;
       if (this.stepShots.has(id) || this.shotRequests.has(id)) continue;
       await this.captureDraftShot(step);
     }
