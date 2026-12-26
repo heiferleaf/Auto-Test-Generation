@@ -22,6 +22,7 @@ export { pidsListeningOnPort } from './target-process';
 export function createLiveSession(root = PROJECT_ROOT, options: { workbenchUrl?: string } = {}): McpDeps & { dispose: () => Promise<void> } {
   let lastPort: number | undefined;
   const ownedTargets = new Map<number, OwnedTarget>();
+  const stopping = new WeakMap<OwnedTarget, Promise<boolean>>();
   let workbench: WorkbenchHandle | undefined;
   const recorded: InteractionEvent[] = [];
 
@@ -155,7 +156,9 @@ export function createLiveSession(root = PROJECT_ROOT, options: { workbenchUrl?:
         lastPort = result.port;
         return result;
       }
-      const handle = await launchOwnedTarget(request);
+      // On Windows a child in Node's default job can be killed on stdio EOF.
+      // Keep its explicit stop handle, but allow the user to keep using the application.
+      const handle = await launchOwnedTarget({ ...request, detached: true });
       const result = handle.result;
       ownedTargets.set(result.port, handle);
       lastPort = result.port;
@@ -166,9 +169,16 @@ export function createLiveSession(root = PROJECT_ROOT, options: { workbenchUrl?:
       if (!port) return { stopped: false };
       const owned = ownedTargets.get(port);
       if (!owned) throw new Error(`端口 ${port} 没有属于当前会话的启动记录，拒绝停止应用`);
-      const stopped = await owned.stop();
-      if (stopped) ownedTargets.delete(port);
-      return { stopped, port };
+      // The port can be reused while the old process is still exiting.
+      let pending = stopping.get(owned);
+      if (!pending) {
+        pending = owned.stop().then(stopped => {
+          if (stopped && ownedTargets.get(port) === owned) ownedTargets.delete(port);
+          return stopped;
+        }).finally(() => stopping.delete(owned));
+        stopping.set(owned, pending);
+      }
+      return { stopped: await pending, port };
     },
     async startWorkbench(opts) {
       const selected = await ensureWorkbench(opts ?? {});

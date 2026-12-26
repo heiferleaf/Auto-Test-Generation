@@ -15,10 +15,10 @@
 // 退出码：0 就绪 / 1 失败
 
 import { spawn } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, realpathSync, readdirSync, readFileSync } from 'node:fs';
 import net from 'node:net';
 import { homedir, platform } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import process from 'node:process';
 
@@ -155,70 +155,31 @@ export function resolveMacExe(exe, io = { existsSync, readdirSync, readFileSync 
   return join(macosDir, entries[0]);
 }
 
-/** Windows 常见安装位置兜底（用户没给路径时用，按靶机名猜）。 */
-function windowsCandidates(name) {
-  const local = process.env.LOCALAPPDATA ?? join(homedir(), 'AppData', 'Local');
-  const pf = process.env.ProgramFiles ?? 'C:\\Program Files';
-  const map = {
-    vscode: [
-      join(local, 'Programs', 'Microsoft VS Code', 'Code.exe'),
-      join(pf, 'Microsoft VS Code', 'Code.exe'),
-    ],
-    codebuddy: [join(local, 'Programs', 'CodeBuddy CN', 'CodeBuddy CN.exe')],
-    workbuddy: [join(local, 'Programs', 'WorkBuddy', 'WorkBuddy.exe')],
-    // Chrome 走系统目录而非用户目录，故 ProgramFiles 与 ProgramFiles(x86) 都要试。
-    chrome: [
-      join(pf, 'Google', 'Chrome', 'Application', 'chrome.exe'),
-      join(process.env['ProgramFiles(x86)'] ?? pf, 'Google', 'Chrome', 'Application', 'chrome.exe'),
-      join(local, 'Google', 'Chrome', 'Application', 'chrome.exe'),
-    ],
-  };
-  return map[name] ?? [];
-}
-
-function macCandidates(name) {
-  const map = {
-    vscode: [
-      '/Applications/Visual Studio Code.app',
-      join(homedir(), 'Applications', 'Visual Studio Code.app'),
-    ],
-    codebuddy: ['/Applications/CodeBuddy CN.app', join(homedir(), 'Applications', 'CodeBuddy CN.app')],
-    workbuddy: ['/Applications/WorkBuddy.app', join(homedir(), 'Applications', 'WorkBuddy.app')],
-    chrome: [
-      '/Applications/Google Chrome.app',
-      join(homedir(), 'Applications', 'Google Chrome.app'),
-    ],
-  };
-  return map[name] ?? [];
-}
-
-function linuxCandidates(name) {
-  const map = {
-    vscode: ['/usr/bin/code', '/usr/share/code/code', '/snap/bin/code'],
-    codebuddy: ['/usr/bin/codebuddy', '/opt/CodeBuddy CN/codebuddy'],
-    workbuddy: ['/usr/bin/workbuddy', '/opt/WorkBuddy/workbuddy'],
-    // 发行版打包名不统一：google-chrome / google-chrome-stable / chromium 都要试。
-    chrome: [
-      '/usr/bin/google-chrome',
-      '/usr/bin/google-chrome-stable',
-      '/usr/bin/chromium',
-      '/usr/bin/chromium-browser',
-      '/snap/bin/chromium',
-    ],
-  };
-  return map[name] ?? [];
-}
-
-/**
- * 按平台给出该靶机的候选路径（都失败才报错）。
- * 未识别的平台直接抛错——静默回落到 linux 候选会在 macOS 之外的系统上
- * 拿一堆不存在的路径去试，错误信息比显式失败难懂得多。
- */
+/** 安装信息随目录一起分发。显式 --exe 不要求存在目录。 */
 function candidatesFor(name) {
-  if (PLATFORM === 'win32') return windowsCandidates(name);
-  if (PLATFORM === 'darwin') return macCandidates(name);
-  if (PLATFORM === 'linux') return linuxCandidates(name);
-  throw new Error(`不支持的平台 ${PLATFORM}（仅支持 win32 / darwin / linux）`);
+  if (!['win32', 'darwin', 'linux'].includes(PLATFORM)) {
+    throw new Error(`不支持的平台 ${PLATFORM}（仅支持 win32 / darwin / linux）`);
+  }
+  const catalog = JSON.parse(readFileSync(new URL('./targets.json', import.meta.url), 'utf8'));
+  const target = catalog.targets.find(item => item.name.toLowerCase() === name.toLowerCase());
+  const branch = target?.platforms?.[PLATFORM];
+  if (branch?.exe && branch.exe !== 'auto-detect') return [branch.exe];
+  const discovery = branch?.discovery;
+  if (!discovery?.paths.length) return [];
+  // Check implicit links before normalizing .app packages. A different registered name is OK.
+  const names = new Set(discovery.paths.map(path => basename(path).toLowerCase()));
+  const matches = path => {
+    if (!existsSync(path)) return true; // retain missing locations for the diagnostic below
+    try { return names.has(basename(realpathSync(path)).toLowerCase()); }
+    catch { return false; }
+  };
+  if (PLATFORM !== 'win32') {
+    return discovery.paths.map(path => path.startsWith('~/') ? join(homedir(), path.slice(2)) : path).filter(matches);
+  }
+  const local = process.env.LOCALAPPDATA ?? join(homedir(), 'AppData', 'Local');
+  const roots = [join(local, 'Programs'), process.env.ProgramFiles, process.env['ProgramFiles(x86)']];
+  if (discovery.localAppData) roots.push(local);
+  return roots.filter(Boolean).flatMap(root => discovery.paths.map(path => join(root, path))).filter(matches);
 }
 
 /** 选出第一个真实存在的文件。 */
@@ -236,7 +197,7 @@ function normalizeExe(exe) {
 }
 
 async function main() {
-  const exeArg = process.env.ATG_TARGET_EXE ?? argValue('--exe');
+  const exeArg = argValue('--exe') ?? process.env.ATG_TARGET_EXE;
   const name = process.env.ATG_TARGET_NAME ?? argValue('--name');
   const portArg = Number(process.env.CDP_PORT ?? argValue('--port'));
   const dryRun = process.argv.includes('--dry-run');
@@ -253,10 +214,11 @@ async function main() {
       log('需要 --exe（可执行文件完整路径）或 --name（靶机名，到默认安装位置找）');
       process.exit(1);
     }
-    exe = firstExisting(candidatesFor(name)) ?? firstExisting(candidatesFor(name).map(normalizeExe));
+    const candidates = candidatesFor(name);
+    exe = firstExisting(candidates) ?? firstExisting(candidates.map(normalizeExe));
     if (!exe) {
       log(`未找到 ${name} 的可执行文件。请用 --exe 直接给出完整路径。`);
-      log(`  本平台（${PLATFORM}）已试过：${candidatesFor(name).join(', ') || '（该靶机无默认位置）'}`);
+      log(`  本平台（${PLATFORM}）已试过：${candidates.join(', ') || '（该靶机无默认位置）'}`);
       process.exit(1);
     }
   }
@@ -290,7 +252,6 @@ async function main() {
   // 既没法描述步骤也没法录制。旧版 .cmd 用 start 拉起、不带这个参数，
   // 打开的就是用户自己那个软件。要的就是这个行为。
   const args = [`--remote-debugging-port=${port}`];
-  if (name === 'vscode') args.push('--disable-workspace-trust');
 
   // 这里绝不能加 windowsHide：它在 Windows 上等价于 CREATE_NO_WINDOW，
   // 会让被测软件的窗口"创建出来却不显示"——页面照常渲染、CDP 也能枚举到 target，

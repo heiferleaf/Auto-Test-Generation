@@ -20,9 +20,19 @@ export function pidsListeningOnPort(netstatOut: string, port: number): number[] 
   return [...pids];
 }
 
+export async function tcpListeners(): Promise<string> {
+  return (await exec('netstat.exe', ['-ano', '-p', 'tcp'], {
+    windowsHide: true, timeout: 8000, maxBuffer: 2 * 1024 * 1024, encoding: 'utf8',
+  })).stdout;
+}
+
+export async function listeningProcesses(port: number): Promise<number[]> {
+  return pidsListeningOnPort(await tcpListeners(), port);
+}
+
 export async function chooseFreePort(port: number, explicit: boolean): Promise<number> {
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error(`非法调试端口 ${port}`);
-  const listening = process.platform === 'win32' ? (await exec('netstat.exe', ['-ano', '-p', 'tcp'], { windowsHide: true, timeout: 8000, maxBuffer: 2 * 1024 * 1024, encoding: 'utf8' })).stdout : '';
+  const listening = process.platform === 'win32' ? await tcpListeners() : '';
   for (let candidate = port; candidate <= Math.min(65535, explicit ? port : port + 256); candidate++) {
     // A Windows ghost listener may still allow a bind; never launch into an existing listener.
     if (pidsListeningOnPort(listening, candidate).length) continue;
@@ -76,7 +86,12 @@ export async function waitForTargetReady(child: ChildProcess, port: number, time
 
 export function spawnTargetProcess(executable: string, args: string[], detached = false): ChildProcess {
   const env = { ...process.env }; delete env.ELECTRON_RUN_AS_NODE;
-  const child = spawn(executable, args, { env, detached, stdio: 'ignore', windowsHide: true, shell: false });
+  // An explicit GUI target must choose its own initial window state. SW_HIDE
+  // leaves some Electron apps attached to CDP but unable to process a click.
+  const desktopTarget = args.some(arg => arg.startsWith('--remote-debugging-port='));
+  const launchArgs = desktopTarget && process.platform === 'win32' && !args.includes('--disable-backgrounding-occluded-windows')
+    ? [...args, '--disable-backgrounding-occluded-windows'] : args;
+  const child = spawn(executable, launchArgs, { env, detached, stdio: 'ignore', windowsHide: !desktopTarget, shell: false });
   child.on('error', error => spawnErrors.set(child, error));
   return child;
 }
@@ -89,12 +104,21 @@ async function readBrowserEndpoint(port: number): Promise<string> {
   return data.webSocketDebuggerUrl;
 }
 
+/** Constrain discovery to the requested local port. Ownership is checked on the command socket. */
+export async function localBrowserEndpoint(port: number): Promise<string | undefined> {
+  const endpoint = await readBrowserEndpoint(port);
+  const url = new URL(endpoint);
+  if (url.protocol !== 'ws:' || url.hostname !== '127.0.0.1' || Number(url.port || 80) !== port || url.username || url.password) return;
+  return endpoint;
+}
+
 /** Keep the verified WebSocket URL so attaching does not rediscover a different browser by port. */
 export async function ownedBrowserEndpoint(pid: number, port: number): Promise<string | undefined> {
-  if (!Number.isInteger(pid) || pid <= 0) throw new Error('Invalid owned process id');
-  const endpoint = await readBrowserEndpoint(port);
-  const info = await sendBrowserCommand(endpoint, 'SystemInfo.getProcessInfo') as { processInfo?: { type: string; id: number }[] };
-  return info.processInfo?.some(process => process.type === 'browser' && process.id === pid) ? endpoint : undefined;
+  if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error('Invalid owned process id');
+  const endpoint = await localBrowserEndpoint(port);
+  if (!endpoint) return;
+  const info = await sendBrowserCommand(endpoint, 'SystemInfo.getProcessInfo', { pid });
+  return info ? endpoint : undefined;
 }
 
 export async function browserCommand(port: number, method: string): Promise<unknown> {
@@ -102,23 +126,47 @@ export async function browserCommand(port: number, method: string): Promise<unkn
 }
 
 /** One bounded read/close CDP command; no input action is retried. */
-export function sendBrowserCommand(endpoint: string, method: string): Promise<unknown> {
+export function sendBrowserCommand(
+  endpoint: string, method: string, owner?: { pid: number; confirm?: () => Promise<boolean> },
+): Promise<unknown> {
   return new Promise((resolve, reject) => {
     const socket = new WebSocket(endpoint, { handshakeTimeout: 1500 });
+    const identity = 'SystemInfo.getProcessInfo';
+    let expected = 1;
     let settled = false;
     const finish = (error?: Error, result?: unknown) => {
       if (settled) return; settled = true; clearTimeout(timer); socket.terminate();
       if (error) reject(error); else resolve(result);
     };
-    const timer = setTimeout(() => finish(new Error(`CDP ${method} 超时`)), 2000);
-    socket.on('open', () => socket.send(JSON.stringify({ id: 1, method })));
+    const timeout = () => finish(new Error(`CDP ${method} 超时`));
+    let timer = setTimeout(timeout, 2000);
+    socket.on('open', () => socket.send(JSON.stringify({ id: 1, method: owner ? identity : method })));
     socket.on('error', error => finish(error));
     socket.on('close', () => finish(new Error(`CDP ${method} 连接关闭`)));
-    socket.on('message', raw => {
+    socket.on('message', async raw => {
       try {
         const message = JSON.parse(String(raw));
-        if (message.id !== 1) return;
-        finish(message.error ? new Error(message.error.message) : undefined, message.result);
+        if (settled || !expected || message.id !== expected) return;
+        if (message.error) return finish(new Error(message.error.message));
+        if (owner && expected === 1) {
+          const entries = message.result?.processInfo;
+          const browsers = Array.isArray(entries) && entries.filter(entry => entry?.type === 'browser');
+          if (!browsers || browsers.length !== 1 || browsers[0].id !== owner.pid) return finish();
+          if (method !== identity) {
+            // Pin this socket across the OS identity check. Reconnecting by URL
+            // after the check could send Browser.close to a replacement listener.
+            expected = 0;
+            clearTimeout(timer);
+            timer = setTimeout(timeout, 13_000);
+            if (!await owner.confirm?.() || settled) return finish();
+            clearTimeout(timer);
+            timer = setTimeout(timeout, 2000);
+            expected = 2;
+            socket.send(JSON.stringify({ id: 2, method }));
+            return;
+          }
+        }
+        finish(undefined, message.result);
       } catch (error) { finish(error instanceof Error ? error : new Error(String(error))); }
     });
   });

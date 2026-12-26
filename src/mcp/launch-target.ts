@@ -1,5 +1,6 @@
 // Windows 通过进程句柄和 CDP 身份管理独立实例。其他平台由目录指定的 Node 启动器返回实际端口。
 import { windowsTargetRuntime, type TargetRuntime } from './target-process';
+import type { AdoptedBrowser } from './launcher-handoff';
 import { spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -15,6 +16,14 @@ export type PlatformSpec = {
   /** 可执行文件完整路径；'auto-detect' 表示交给启动脚本按平台默认位置找。 */
   exe: string;
   launchScript: string;
+  /** 可选安装元数据。显式路径不依赖自动发现。 */
+  discovery?: {
+    paths: string[];
+    command?: string;
+    displayNames?: string[];
+    excludeDisplayNames?: string[];
+    localAppData?: boolean;
+  };
 };
 
 export type TargetSpec = {
@@ -172,17 +181,31 @@ export async function launchOwnedTarget(opts: LaunchOptions): Promise<OwnedTarge
   const profile = await runtime.createProfile(spec.name);
   const child = runtime.spawn(executable, [`--remote-debugging-port=${port}`, `--user-data-dir=${profile}`], opts.detached ?? false);
   trace(`spawned ${child.pid} port ${port}`);
+  let adopted: AdoptedBrowser | undefined;
+  let direct = false;
   const stop = async (): Promise<boolean> => {
-    if (!child.pid || child.exitCode !== null || child.signalCode !== null) return false;
-    return runtime.terminate(child, port);
+    // Keep both identities available for another stop attempt if the browser
+    // did not exit. The launcher handle alone says nothing about its child.
+    const browser = await adopted?.stopBrowser();
+    if (browser === 'unconfirmed') return false;
+    if (!child.pid || child.exitCode !== null || child.signalCode !== null) return browser === 'stopped';
+    const exited = !direct && runtime.adoptBrowser
+      ? await runtime.terminate(child, port, 'launcher-only')
+      : await runtime.terminate(child, port);
+    return exited && browser !== 'already-exited';
   };
   try {
     if (!child.pid) { await runtime.ready(child, port, opts.timeoutMs ?? 20_000); throw new Error('启动应用未返回进程号'); }
     trace('ready'); await runtime.ready(child, port, opts.timeoutMs ?? 20_000);
-    trace('ownsPort'); if (!await runtime.ownsPort(child.pid, port)) throw new Error(`CDP 端口 ${port} 的所有权不属于本次启动`);
-    // A live ChildProcess cannot have its PID reused; stop() independently verifies creation identity.
+    trace('ownsPort');
+    direct = await runtime.ownsPort(child.pid, port);
+    if (!direct) {
+      try { adopted = await runtime.adoptBrowser?.(child, port, profile); }
+      catch (cause) { throw new Error(`无法核实 CDP 端口 ${port} 的进程身份`, { cause }); }
+      if (!adopted) throw new Error(`CDP 端口 ${port} 的所有权不属于本次启动`);
+    }
     if (child.exitCode !== null || child.signalCode !== null) throw new Error('应用在就绪检查期间退出');
-    if (opts.detached) child.unref();
+    if (opts.detached) child.unref?.();
     trace('returned');
     return {
       result: {
@@ -190,10 +213,15 @@ export async function launchOwnedTarget(opts: LaunchOptions): Promise<OwnedTarge
         ...(exe !== 'auto-detect' ? { exe } : {}),
         jsonUrl: `http://127.0.0.1:${port}/json`,
       },
-      pid: child.pid, profile, stop,
+      pid: adopted?.pid ?? child.pid, profile, stop,
     };
   } catch (error) {
-    try { await stop(); } catch (cleanup) {
+    try {
+      if (!await stop() && child.pid && child.exitCode === null && child.signalCode === null) {
+        throw new Error(`未确认应用退出（端口 ${port}），请在重试前检查原实例`);
+      }
+    } catch (cleanup) {
+      if (opts.detached) child.unref?.();
       throw new Error(`${error instanceof Error ? error.message : String(error)}；清理失败：${cleanup instanceof Error ? cleanup.message : String(cleanup)}`, { cause: error });
     }
     throw error;
