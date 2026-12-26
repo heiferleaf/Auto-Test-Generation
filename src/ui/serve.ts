@@ -92,7 +92,7 @@ server.listen(actualPort, '127.0.0.1', () => {
   if (actualPort !== PORT) {
     console.warn(`端口 ${PORT} 被占用，已自动改用 ${actualPort}`);
   }
-  console.log(`可视化蒙版面板已启动: http://localhost:${actualPort}  (Ctrl+C 退出)`);
+  console.log(`可视化蒙版面板已启动: http://localhost:${actualPort}  sessionId=${bridge.getState().sessionId}  (Ctrl+C 退出)`);
   console.log(`真机桥已挂载: ws://localhost:${actualPort}/kernel-ws  (目标应用调试端口 ${CDP_PORT})`);
 });
 

@@ -7,7 +7,7 @@ import type { InteractionEvent } from '../recorder/recorder';
 import type { Script } from '../types/step';
 import { launchOwnedTarget, runLaunchTarget, type OwnedTarget } from './launch-target';
 import { discoverWindowsApps } from './windows-discovery';
-import { PendingWorkbenchCleanup, startWorkbench, stopWorkbench, type WorkbenchHandle } from './workbench';
+import { PendingWorkbenchCleanup, WorkbenchExitedDuringStart, startWorkbench, stopWorkbench, type WorkbenchHandle } from './workbench';
 import WebSocket from 'ws';
 import { RpcClient, type RpcSocket } from '../transport/rpc-client';
 import { WorkbenchAdapter } from './workbench-adapter';
@@ -113,7 +113,7 @@ export function createLiveSession(root = PROJECT_ROOT, options: { workbenchUrl?:
             closeRpc();
             workbench = error.handle;
             cleanupOnly = true;
-          } else if (sameBorrowedPort && workbench?.reused) loseWorkbench();
+          } else if (error instanceof WorkbenchExitedDuringStart || (sameBorrowedPort && workbench?.reused)) loseWorkbench();
           throw error;
         })
         .finally(() => { starting = undefined; });
@@ -124,6 +124,14 @@ export function createLiveSession(root = PROJECT_ROOT, options: { workbenchUrl?:
     if (conflicts(selected)) throw new Error('本会话已有工作台，请先停止再选择新端口');
     return selected;
   };
+  const assertCurrent = (handle: WorkbenchHandle) => {
+    requireLive();
+    if (workbench !== handle) throw new Error('工作台已停止或已切换，请重新连接');
+    if (handle.child?.exitCode != null || handle.child?.signalCode != null) {
+      loseWorkbench();
+      throw new Error('工作台进程已退出，未发送请求。请通过 workbench.start 重新选择');
+    }
+  };
   // One connector per handle. Do not publish a socket to other requests until it is verified.
   const connecting = new WeakMap<WorkbenchHandle, Promise<RpcClient>>();
   const connectWorkbench = async (handle: WorkbenchHandle) => {
@@ -132,11 +140,7 @@ export function createLiveSession(root = PROJECT_ROOT, options: { workbenchUrl?:
     if (handle.reused && handle.check && rpc?.isClosed && !identity?.sessionId) {
       throw new Error('旧工作台连接已断开，无法核实原会话，请通过 workbench.start 重新选择');
     }
-    const assertCurrent = () => {
-      requireLive();
-      if (workbench !== handle) throw new Error('工作台已停止或已切换，请重新连接');
-    };
-    assertCurrent();
+    assertCurrent(handle);
     const candidate = new RpcClient(httpToKernelWs(handle.url), { createSocket: url => new WebSocket(url) as unknown as RpcSocket });
     openingSocket = candidate;
     try {
@@ -145,7 +149,7 @@ export function createLiveSession(root = PROJECT_ROOT, options: { workbenchUrl?:
         const state = await candidate.call<{ sessionId?: string }>('session.state', [], 3000);
         if (state?.sessionId !== identity.sessionId) throw new Error('工作台会话身份已更换，请重新连接');
       }
-      assertCurrent();
+      assertCurrent(handle);
       return rpc = candidate;
     } catch (error) {
       candidate.close();
@@ -156,8 +160,7 @@ export function createLiveSession(root = PROJECT_ROOT, options: { workbenchUrl?:
   };
   const resolveRpc = async () => {
     const handle = await ensureWorkbench();
-    requireLive();
-    if (workbench !== handle) throw new Error('工作台已停止或已切换，请重新连接');
+    assertCurrent(handle);
     if (rpc && !rpc.isClosed) return rpc;
     let pending = connecting.get(handle);
     if (!pending) {
@@ -221,8 +224,7 @@ export function createLiveSession(root = PROJECT_ROOT, options: { workbenchUrl?:
       if (!selected.reused && selected.check && !await selected.check()) {
         throw new Error('工作台端口已被占用或服务身份未确认，请核实服务后重新启动');
       }
-      requireLive();
-      if (workbench !== selected) throw new Error('工作台已停止或已切换，请重新连接');
+      assertCurrent(selected);
       return { url: selected.url, reused: selected.reused };
     },
     async stopWorkbench() {

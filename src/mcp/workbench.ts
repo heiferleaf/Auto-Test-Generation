@@ -5,6 +5,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { get } from 'node:http';
 import { createConnection } from 'node:net';
 import { join } from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import { parseWorkbenchUrl } from './parse-output';
 import { asOptionalNumber } from './json-args';
 
@@ -94,11 +95,30 @@ export async function findExistingWorkbench(
   return index < 0 ? undefined : `http://localhost:${ports[index]}/`;
 }
 
-function collectText(child: ChildProcess): { get: () => string } {
-  let out = '';
-  child.stdout?.on('data', (b: Buffer) => { out += b.toString('utf8'); });
-  child.stderr?.on('data', (b: Buffer) => { out += b.toString('utf8'); });
-  return { get: () => out };
+export class WorkbenchExitedDuringStart extends Error {}
+
+function collectStartup(child: ChildProcess) {
+  let diagnostics = '';
+  let partial = '';
+  let ready: { url: string; sessionId: string } | undefined;
+  const decoder = new StringDecoder('utf8');
+  const record = (text: string) => { diagnostics = (diagnostics + text).slice(-800); };
+  child.stderr?.on('data', (chunk: Buffer) => record(chunk.toString('utf8')));
+  child.stdout?.on('data', (chunk: Buffer) => {
+    if (ready) return;
+    const text = decoder.write(chunk);
+    record(text);
+    // Bind the first complete ready line to this child, never to a URL in diagnostics.
+    const lines = (partial + text).split(/\r?\n/);
+    partial = lines.pop()!.slice(-1024);
+    for (const line of lines) {
+      const match = /^可视化蒙版面板已启动: +(http:\/\/localhost:\d{1,5}\/?)[ \t]+sessionId=([\w-]+)(?:\s|$)/.exec(line);
+      if (!match) continue;
+      const url = parseWorkbenchUrl(match[1]);
+      if (url) { ready = { url: url + '/', sessionId: match[2] }; break; }
+    }
+  });
+  return { ready: () => ready, diagnostics: () => diagnostics };
 }
 
 export async function startWorkbench(opts: StartWorkbenchOpts): Promise<WorkbenchHandle> {
@@ -142,15 +162,19 @@ export async function startWorkbench(opts: StartWorkbenchOpts): Promise<Workbenc
   const child = spawnUi(process.execPath, ['--import', 'tsx', join(opts.root, 'src/ui/serve.ts')], env);
   let spawnError: Error | undefined;
   child.once('error', error => { spawnError = error; });
-  const buf = collectText(child);
+  const startup = collectStartup(child);
   const deadline = Date.now() + (opts.waitMs ?? 20_000);
 
   while (Date.now() < deadline) {
     if (spawnError) throw spawnError;
-    const url = parseWorkbenchUrl(buf.get());
-    if (url) return { url: url.endsWith('/') ? url : `${url}/`, child, reused: false, check: availability(url) };
-    if (child.exitCode !== null) {
-      throw new Error(`工作台进程已退出（${child.exitCode}）: ${buf.get().slice(-800)}`);
+    if (child.exitCode != null || child.signalCode != null) {
+      throw new WorkbenchExitedDuringStart(`工作台进程已退出（${child.exitCode ?? child.signalCode}）: ${startup.diagnostics()}`);
+    }
+    const ready = startup.ready();
+    if (ready) {
+      const port = Number(new URL(ready.url).port || 80);
+      known.set(port, ready.sessionId);
+      return { ...ready, child, reused: false, check: availability(ready.url) };
     }
     await new Promise((r) => setTimeout(r, 150));
   }
@@ -159,7 +183,7 @@ export async function startWorkbench(opts: StartWorkbenchOpts): Promise<Workbenc
   if (!result.stopped) {
     throw new PendingWorkbenchCleanup('工作台启动超时且退出未确认，请先调用 workbench.stop 再重新启动', pending);
   }
-  throw new Error(`工作台未在超时内打印 URL。输出: ${buf.get().slice(-800)}`);
+  throw new Error(`工作台未在超时内打印 URL。输出: ${startup.diagnostics()}`);
 }
 
 type StopReceipt = { stopped: boolean; url?: string; reused?: boolean };
