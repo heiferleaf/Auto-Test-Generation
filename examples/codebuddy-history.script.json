@@ -1,0 +1,199 @@
+{
+  "schema": "electron-auto-test/step/v2",
+  "app": {
+    "name": "CodeBuddy",
+    "version": "5.1.0"
+  },
+  "steps": [
+    {
+      "source": "agent",
+      "id": "history-open",
+      "type": "repeat",
+      "control": {
+        "kind": "sequence",
+        "name": "打开对话历史"
+      },
+      "children": [
+        {
+          "source": "agent",
+          "target": "{{CHAT_TARGET_ID}}",
+          "id": "initial-chat-tools-ready",
+          "type": "waitUntil",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "role": "button",
+                "name": "Switch buddy",
+                "textExact": true
+              }
+            },
+            "timeoutMs": 7000
+          }
+        },
+        {
+          "source": "agent",
+          "target": "{{CHAT_TARGET_ID}}",
+          "id": "history-initially-closed",
+          "type": "waitUntil",
+          "params": {
+            "timeoutMs": 6000,
+            "assertion": {
+              "kind": "expr",
+              "value": "!document.body.innerText.split(/\\r?\\n/).some(line => line.trim() === 'History')"
+            }
+          }
+        },
+        {
+          "source": "agent",
+          "target": "{{HOST_TARGET_ID}}",
+          "id": "history-available",
+          "type": "waitUntil",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "role": "button",
+                "name": "History",
+                "textExact": true
+              }
+            },
+            "timeoutMs": 7000
+          }
+        },
+        {
+          "source": "agent",
+          "target": "{{HOST_TARGET_ID}}",
+          "id": "history-show",
+          "type": "click",
+          "locator": {
+            "role": "button",
+            "name": "History",
+            "textExact": true
+          }
+        },
+        {
+          "source": "agent",
+          "target": "{{CHAT_TARGET_ID}}",
+          "id": "history-drawer-open",
+          "type": "waitUntil",
+          "params": {
+            "timeoutMs": 6000,
+            "assertion": {
+              "kind": "expr",
+              "value": "document.body.innerText.split(/\\r?\\n/).some(line => line.trim() === 'History')"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "id": "history-refresh",
+      "type": "repeat",
+      "control": {
+        "kind": "sequence",
+        "name": "刷新历史列表"
+      },
+      "children": [
+        {
+          "source": "agent",
+          "target": "{{CHAT_TARGET_ID}}",
+          "id": "history-tools-ready",
+          "type": "waitUntil",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "role": "button",
+                "name": "Refresh",
+                "textExact": true
+              }
+            },
+            "timeoutMs": 7000
+          }
+        },
+        {
+          "source": "agent",
+          "target": "{{CHAT_TARGET_ID}}",
+          "id": "history-request-refresh",
+          "type": "click",
+          "locator": {
+            "role": "button",
+            "name": "Refresh",
+            "textExact": true
+          }
+        },
+        {
+          "source": "agent",
+          "target": "{{CHAT_TARGET_ID}}",
+          "id": "history-import-visible",
+          "type": "waitUntil",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "role": "button",
+                "name": "Import Conversation",
+                "textExact": true
+              }
+            },
+            "timeoutMs": 7000
+          }
+        }
+      ]
+    },
+    {
+      "source": "agent",
+      "id": "history-return",
+      "type": "repeat",
+      "control": {
+        "kind": "sequence",
+        "name": "关闭历史并返回对话"
+      },
+      "children": [
+        {
+          "source": "agent",
+          "target": "{{CHAT_TARGET_ID}}",
+          "id": "history-close",
+          "type": "click",
+          "locator": {
+            "role": "button",
+            "name": "Close",
+            "textExact": true
+          }
+        },
+        {
+          "source": "agent",
+          "target": "{{CHAT_TARGET_ID}}",
+          "id": "history-closed",
+          "type": "waitUntil",
+          "params": {
+            "timeoutMs": 6000,
+            "assertion": {
+              "kind": "expr",
+              "value": "!document.body.innerText.split(/\\r?\\n/).some(line => line.trim() === 'History')"
+            }
+          }
+        },
+        {
+          "source": "agent",
+          "target": "{{CHAT_TARGET_ID}}",
+          "id": "chat-ready",
+          "type": "waitUntil",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "role": "button",
+                "name": "Switch buddy",
+                "textExact": true
+              }
+            },
+            "timeoutMs": 7000
+          }
+        }
+      ]
+    }
+  ]
+}

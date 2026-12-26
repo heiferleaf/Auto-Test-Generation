@@ -1,0 +1,791 @@
+{
+  "schema": "electron-auto-test/step/v2",
+  "app": {
+    "name": "WorkBuddy",
+    "version": "5.13.2"
+  },
+  "steps": [
+    {
+      "id": "lookup-before",
+      "type": "repeat",
+      "source": "agent",
+      "control": {
+        "kind": "sequence",
+        "name": "先查个人资料，已有记录则停止上传"
+      },
+      "children": [
+        {
+          "id": "before-enter-library",
+          "type": "click",
+          "target": "{{HOST_TARGET_ID}}",
+          "source": "agent",
+          "locator": {
+            "role": "tab",
+            "name": "资料库",
+            "textExact": true
+          }
+        },
+        {
+          "id": "before-library-search-area",
+          "type": "waitUntil",
+          "source": "agent",
+          "target": "{{HOST_TARGET_ID}}",
+          "params": {
+            "assertion": {
+              "kind": "expr",
+              "value": "[...document.querySelectorAll('[data-testid=\"library-file-drop-surface\"] button')].some(b=>['展开侧边栏','搜索'].includes(b.getAttribute('aria-label'))&&b.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})&&b.getBoundingClientRect().width>0)"
+            },
+            "timeoutMs": 10000
+          }
+        },
+        {
+          "id": "before-show-library-navigation",
+          "type": "wait",
+          "source": "agent",
+          "target": "{{HOST_TARGET_ID}}",
+          "control": {
+            "kind": "if",
+            "name": "需要时展开资料库侧栏",
+            "condition": {
+              "kind": "visible",
+              "locator": {
+                "xpath": "//*[@data-testid='library-file-drop-surface']//button[@aria-label='展开侧边栏']"
+              }
+            }
+          },
+          "children": [
+            {
+              "id": "before-expand-library-sidebar",
+              "source": "agent",
+              "type": "click",
+              "target": "{{HOST_TARGET_ID}}",
+              "locator": {
+                "xpath": "//*[@data-testid='library-file-drop-surface']//button[@aria-label='展开侧边栏']"
+              }
+            }
+          ]
+        },
+        {
+          "id": "before-personal-library-loaded",
+          "type": "waitUntil",
+          "target": "{{HOST_TARGET_ID}}",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "xpath": "//*[@data-testid='library-file-drop-surface']//*[self::a or @role='link'][normalize-space(.)='我的资料']"
+              }
+            },
+            "timeoutMs": 10000
+          }
+        },
+        {
+          "id": "before-open-library-search",
+          "type": "click",
+          "target": "{{HOST_TARGET_ID}}",
+          "source": "agent",
+          "locator": {
+            "xpath": "//*[@data-testid='library-file-drop-surface']//button[@aria-label='搜索']"
+          }
+        },
+        {
+          "id": "before-confirm-library-search",
+          "type": "waitUntil",
+          "source": "agent",
+          "target": "{{HOST_TARGET_ID}}",
+          "params": {
+            "assertion": {
+              "kind": "expr",
+              "value": "(()=>{\nconst visible=e=>!e.closest('[hidden],[inert],[aria-hidden=true]')&&e.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})&&e.getBoundingClientRect().width>0&&e.getBoundingClientRect().height>0;\nconst shown=(sel,root=document)=>[...root.querySelectorAll(sel)].filter(visible);\nconst fields=shown('[role=dialog] input');const field=fields[0];return fields.length===1&&['search','text'].includes(field.type)&&field.value===''&&!field.matches(':disabled,[readonly],[aria-disabled=true]')&&field.placeholder.startsWith('搜索')&&!/联系人|协作|好友|成员/.test(field.placeholder+' '+(field.getAttribute('aria-label')||''))&&field.closest('[role=dialog]').innerText.includes('最近浏览')&&shown('[data-testid=library-file-drop-surface]').length===1})()"
+            },
+            "timeoutMs": 3500
+          }
+        },
+        {
+          "id": "before-search-this-word",
+          "source": "agent",
+          "type": "fill",
+          "target": "{{HOST_TARGET_ID}}",
+          "locator": {
+            "xpath": "//*[@role='dialog']//input[starts-with(@placeholder,'搜索')][not(@type) or @type='text' or @type='search']"
+          },
+          "params": {
+            "value": "{{CASE_ID}}-样本室月报.docx"
+          }
+        },
+        {
+          "id": "library-has-no-current-file",
+          "type": "waitUntil",
+          "source": "agent",
+          "target": "{{HOST_TARGET_ID}}",
+          "params": {
+            "assertion": {
+              "kind": "expr",
+              "value": "(()=>{\nconst visible=e=>!e.closest('[hidden],[inert],[aria-hidden=true]')&&e.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})&&e.getBoundingClientRect().width>0&&e.getBoundingClientRect().height>0;\nconst shown=(sel,root=document)=>[...root.querySelectorAll(sel)].filter(visible);\nconst fields=shown('[role=dialog] input');const field=fields[0];if(fields.length!==1||field.value!=='{{CASE_ID}}-样本室月报.docx')return false;const d=field.closest('[role=dialog]'),m=d.innerText.match(/搜索结果\\s*[(（](\\d+)[)）]/);return !!m&&!/加载中|正在搜索|加载失败|搜索失败/.test(d.innerText)&&Number(m[1])===shown('[role=option]',d).length&&!d.innerText.includes('{{CASE_ID}}')&&!d.matches('[aria-busy=true]')})()"
+            },
+            "timeoutMs": 3500
+          }
+        },
+        {
+          "id": "close-library-search",
+          "source": "agent",
+          "target": "{{HOST_TARGET_ID}}",
+          "type": "click",
+          "locator": {
+            "xpath": "//*[@role='dialog']//button[@aria-label='关闭窗口']"
+          }
+        }
+      ]
+    },
+    {
+      "id": "upload-personal-word",
+      "type": "repeat",
+      "source": "agent",
+      "control": {
+        "kind": "sequence",
+        "name": "只在查重通过后上传本地文件一次"
+      },
+      "children": [
+        {
+          "id": "task-navigation-clear",
+          "type": "waitUntil",
+          "target": "{{HOST_TARGET_ID}}",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "expr",
+              "value": "![...document.querySelectorAll('[role=dialog]')].some(d=>d.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})&&d.getBoundingClientRect().width>0)"
+            },
+            "timeoutMs": 3000
+          }
+        },
+        {
+          "id": "find-own-task",
+          "type": "waitUntil",
+          "target": "{{HOST_TARGET_ID}}",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "css": "[role=\"button\"] :is(div,span,p,strong,b):not(:has(*))",
+                "text": "{{TASK_TITLE}}",
+                "textExact": true
+              }
+            },
+            "timeoutMs": 10000
+          }
+        },
+        {
+          "id": "return-to-own-task",
+          "type": "click",
+          "target": "{{HOST_TARGET_ID}}",
+          "source": "agent",
+          "locator": {
+            "css": "[role=\"button\"] :is(div,span,p,strong,b):not(:has(*))",
+            "text": "{{TASK_TITLE}}",
+            "textExact": true
+          }
+        },
+        {
+          "id": "wait-for-own-artifacts",
+          "type": "waitUntil",
+          "target": "{{HOST_TARGET_ID}}",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "role": "button",
+                "name": "查看所有产物"
+              }
+            },
+            "timeoutMs": 10000
+          }
+        },
+        {
+          "id": "local-file-missing",
+          "type": "wait",
+          "source": "agent",
+          "target": "{{HOST_TARGET_ID}}",
+          "control": {
+            "kind": "if",
+            "name": "需要时从产物列表打开指定文档",
+            "condition": {
+              "kind": "expr",
+              "value": "(()=>{const file='{{CASE_ID}}-样本室月报.docx',visible=e=>e.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})&&e.getBoundingClientRect().width>0;\nconst tabs=[...document.querySelectorAll('[role=tab][aria-selected=true]')].filter(t=>visible(t)&&[t.title,t.innerText.trim(),t.getAttribute('aria-label')].includes(file));\nconst share=[...document.querySelectorAll('button[aria-label]')].filter(b=>visible(b)&&b.getAttribute('aria-label')==='分享 '+file);\nconst bar=share[0]?.parentElement.parentElement;\nreturn tabs.length===0})()"
+            }
+          },
+          "children": [
+            {
+              "id": "local-file-missing-then",
+              "type": "repeat",
+              "source": "agent",
+              "target": "{{HOST_TARGET_ID}}",
+              "control": {
+                "kind": "sequence",
+                "name": "需要时从产物列表打开指定文档"
+              },
+              "children": [
+                {
+                  "id": "open-list-word",
+                  "type": "click",
+                  "source": "agent",
+                  "target": "{{HOST_TARGET_ID}}",
+                  "locator": {
+                    "role": "button",
+                    "name": "查看所有产物"
+                  }
+                },
+                {
+                  "id": "wait-row-word",
+                  "type": "waitUntil",
+                  "source": "agent",
+                  "target": "{{HOST_TARGET_ID}}",
+                  "params": {
+                    "assertion": {
+                      "kind": "visible",
+                      "locator": {
+                        "xpath": "//div[@role='button' and normalize-space(.)='{{CASE_ID}}-样本室月报.docx']"
+                      }
+                    },
+                    "timeoutMs": 15000
+                  }
+                },
+                {
+                  "id": "open-word",
+                  "type": "click",
+                  "source": "agent",
+                  "target": "{{HOST_TARGET_ID}}",
+                  "locator": {
+                    "xpath": "//div[@role='button' and normalize-space(.)='{{CASE_ID}}-样本室月报.docx']"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "check-local-active-word",
+          "type": "waitUntil",
+          "source": "agent",
+          "target": "{{HOST_TARGET_ID}}",
+          "params": {
+            "assertion": {
+              "kind": "expr",
+              "value": "(()=>{const file='{{CASE_ID}}-样本室月报.docx',visible=e=>e.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})&&e.getBoundingClientRect().width>0;\nconst tabs=[...document.querySelectorAll('[role=tab][aria-selected=true]')].filter(t=>visible(t)&&[t.title,t.innerText.trim(),t.getAttribute('aria-label')].includes(file));\nconst share=[...document.querySelectorAll('button[aria-label]')].filter(b=>visible(b)&&b.getAttribute('aria-label')==='分享 '+file);\nconst bar=share[0]?.parentElement.parentElement;\nif(tabs.length!==1||share.length!==1||!bar)return false;const controls=[...bar.querySelectorAll('button,[role=button]')].filter(visible);return controls.some(b=>b.getAttribute('aria-label')==='上传到云端')&&!/文件出错或已被删除|预览加载中|页面加载中/.test(bar.parentElement.innerText)})()"
+            },
+            "timeoutMs": 12000
+          }
+        },
+        {
+          "id": "show-upload-choices",
+          "type": "click",
+          "target": "{{HOST_TARGET_ID}}",
+          "source": "agent",
+          "locator": {
+            "xpath": "//button[@aria-label='分享 {{CASE_ID}}-样本室月报.docx']/../..//*[@role='button' and @aria-label='上传到云端' and not(@aria-expanded='true') and not(@aria-disabled='true')]"
+          }
+        },
+        {
+          "id": "require-personal-library-option",
+          "type": "waitUntil",
+          "source": "agent",
+          "target": "{{HOST_TARGET_ID}}",
+          "params": {
+            "assertion": {
+              "kind": "expr",
+              "value": "(()=>{const file='{{CASE_ID}}-样本室月报.docx',visible=e=>e.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})&&e.getBoundingClientRect().width>0;\nconst tabs=[...document.querySelectorAll('[role=tab][aria-selected=true]')].filter(t=>visible(t)&&[t.title,t.innerText.trim(),t.getAttribute('aria-label')].includes(file));\nconst share=[...document.querySelectorAll('button[aria-label]')].filter(b=>visible(b)&&b.getAttribute('aria-label')==='分享 '+file);\nconst bar=share[0]?.parentElement.parentElement;\nconst upload=bar&&[...bar.querySelectorAll('[role=button][aria-label=\"上传到云端\"]')].filter(visible);const b=upload?.[0],menus=[...document.querySelectorAll('[role=menu]')].filter(visible);const m=menus[0],items=m&&[...m.querySelectorAll('[role=menuitem]')].filter(x=>visible(x)&&x.innerText.trim()==='资料库');const item=items?.[0];return !!bar&&!/文件出错或已被删除|预览加载中|页面加载中/.test(bar.parentElement.innerText)&&tabs.length===1&&share.length===1&&upload?.length===1&&menus.length===1&&bar.contains(m)&&m.parentElement.parentElement.contains(b)&&items?.length===1&&!item.matches(':disabled,[aria-disabled=true]')&&(!item.hasAttribute('aria-label')||item.getAttribute('aria-label')==='资料库')})()"
+            },
+            "timeoutMs": 3500
+          }
+        },
+        {
+          "id": "choose-library-once",
+          "type": "click",
+          "target": "{{HOST_TARGET_ID}}",
+          "source": "agent",
+          "locator": {
+            "xpath": "//button[@aria-label='分享 {{CASE_ID}}-样本室月报.docx']/../..//*[@role='menu' and ../../descendant::*[@role='button' and @aria-label='上传到云端']]//*[@role='menuitem' and normalize-space(.)='资料库' and (not(@aria-label) or @aria-label='资料库') and not(@disabled or @aria-disabled='true')]"
+          }
+        }
+      ]
+    },
+    {
+      "id": "lookup-after",
+      "type": "repeat",
+      "source": "agent",
+      "control": {
+        "kind": "sequence",
+        "name": "从个人资料库重开并核对月报"
+      },
+      "children": [
+        {
+          "id": "after-enter-library",
+          "type": "click",
+          "target": "{{HOST_TARGET_ID}}",
+          "source": "agent",
+          "locator": {
+            "role": "tab",
+            "name": "资料库",
+            "textExact": true
+          }
+        },
+        {
+          "id": "after-library-search-area",
+          "type": "waitUntil",
+          "source": "agent",
+          "target": "{{HOST_TARGET_ID}}",
+          "params": {
+            "assertion": {
+              "kind": "expr",
+              "value": "[...document.querySelectorAll('[data-testid=\"library-file-drop-surface\"] button')].some(b=>['展开侧边栏','搜索'].includes(b.getAttribute('aria-label'))&&b.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})&&b.getBoundingClientRect().width>0)"
+            },
+            "timeoutMs": 10000
+          }
+        },
+        {
+          "id": "after-show-library-navigation",
+          "type": "wait",
+          "source": "agent",
+          "target": "{{HOST_TARGET_ID}}",
+          "control": {
+            "kind": "if",
+            "name": "需要时展开资料库侧栏",
+            "condition": {
+              "kind": "visible",
+              "locator": {
+                "xpath": "//*[@data-testid='library-file-drop-surface']//button[@aria-label='展开侧边栏']"
+              }
+            }
+          },
+          "children": [
+            {
+              "id": "after-expand-library-sidebar",
+              "source": "agent",
+              "type": "click",
+              "target": "{{HOST_TARGET_ID}}",
+              "locator": {
+                "xpath": "//*[@data-testid='library-file-drop-surface']//button[@aria-label='展开侧边栏']"
+              }
+            }
+          ]
+        },
+        {
+          "id": "after-personal-library-loaded",
+          "type": "waitUntil",
+          "target": "{{HOST_TARGET_ID}}",
+          "source": "agent",
+          "params": {
+            "assertion": {
+              "kind": "visible",
+              "locator": {
+                "xpath": "//*[@data-testid='library-file-drop-surface']//*[self::a or @role='link'][normalize-space(.)='我的资料']"
+              }
+            },
+            "timeoutMs": 10000
+          }
+        },
+        {
+          "id": "after-open-library-search",
+          "type": "click",
+          "target": "{{HOST_TARGET_ID}}",
+          "source": "agent",
+          "locator": {
+            "xpath": "//*[@data-testid='library-file-drop-surface']//button[@aria-label='搜索']"
+          }
+        },
+        {
+          "id": "after-confirm-library-search",
+          "type": "waitUntil",
+          "source": "agent",
+          "target": "{{HOST_TARGET_ID}}",
+          "params": {
+            "assertion": {
+              "kind": "expr",
+              "value": "(()=>{\nconst visible=e=>!e.closest('[hidden],[inert],[aria-hidden=true]')&&e.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})&&e.getBoundingClientRect().width>0&&e.getBoundingClientRect().height>0;\nconst shown=(sel,root=document)=>[...root.querySelectorAll(sel)].filter(visible);\nconst fields=shown('[role=dialog] input');const field=fields[0];return fields.length===1&&['search','text'].includes(field.type)&&field.value===''&&!field.matches(':disabled,[readonly],[aria-disabled=true]')&&field.placeholder.startsWith('搜索')&&!/联系人|协作|好友|成员/.test(field.placeholder+' '+(field.getAttribute('aria-label')||''))&&field.closest('[role=dialog]').innerText.includes('最近浏览')&&shown('[data-testid=library-file-drop-surface]').length===1})()"
+            },
+            "timeoutMs": 3500
+          }
+        },
+        {
+          "id": "after-search-this-word",
+          "source": "agent",
+          "type": "fill",
+          "target": "{{HOST_TARGET_ID}}",
+          "locator": {
+            "xpath": "//*[@role='dialog']//input[starts-with(@placeholder,'搜索')][not(@type) or @type='text' or @type='search']"
+          },
+          "params": {
+            "value": "{{CASE_ID}}-样本室月报.docx"
+          }
+        },
+        {
+          "id": "read-personal-library-result",
+          "type": "waitUntil",
+          "source": "agent",
+          "target": "{{HOST_TARGET_ID}}",
+          "params": {
+            "assertion": {
+              "kind": "expr",
+              "value": "(()=>{\nconst visible=e=>!e.closest('[hidden],[inert],[aria-hidden=true]')&&e.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})&&e.getBoundingClientRect().width>0&&e.getBoundingClientRect().height>0;\nconst shown=(sel,root=document)=>[...root.querySelectorAll(sel)].filter(visible);\nconst fields=shown('[role=dialog] input');const field=fields[0];const active=shown('[data-testid=library-file-drop-surface]').length===1;if(!active)return false;if(fields.length!==1||fields[0].value!=='{{CASE_ID}}-样本室月报.docx')return false;\nconst list=shown('[role=option]',fields[0].closest('[role=dialog]'));\nconst pane=field.closest('[role=dialog]'),count=pane.innerText.match(/搜索结果\\s*[(（](\\d+)[)）]/);if(!count||Number(count[1])!==list.length||pane.matches('[aria-busy=true]')||/加载中|正在搜索|加载失败|搜索失败/.test(pane.innerText))return false;const rows=list.filter(n=>n.innerText.split('\\n')[0].trim()==='{{CASE_ID}}-样本室月报.docx');\nif(rows.length!==1)return false;\nconst lines=rows[0].innerText.split('\\n').map(x=>x.trim());\nconst pos=lines[1]==='我的资料'?1:2;\nreturn lines[pos]==='我的资料'&&(pos===1||/^(今天|昨天|\\d{1,2}月\\d{1,2}日)\\s+\\d{1,2}:\\d{2}$/.test(lines[1]))&&lines.slice(pos+1).some(t=>/代号(?:[：:]|\\s)\\s*{{CASE_ID}}(?![A-Za-z0-9-])/.test(t))})()"
+            },
+            "timeoutMs": 6500
+          }
+        },
+        {
+          "id": "open-saved-word",
+          "type": "click",
+          "target": "{{HOST_TARGET_ID}}",
+          "source": "agent",
+          "locator": {
+            "xpath": "//*[@role='dialog'][.//input]//*[@role='option'][.//*[not(*) and normalize-space(.)='{{CASE_ID}}-样本室月报.docx'] or substring-before(concat(normalize-space(text()[1]),' '),' ')='{{CASE_ID}}-样本室月报.docx']"
+          }
+        }
+      ]
+    },
+    {
+      "id": "grant-single-file",
+      "type": "repeat",
+      "source": "agent",
+      "control": {
+        "kind": "sequence",
+        "name": "仅为当前云端文件开启链接查看"
+      },
+      "children": [
+        {
+          "id": "active-personal-cloud-word",
+          "type": "waitUntil",
+          "source": "agent",
+          "target": "{{CLOUD_FILE_TARGET_ID}}",
+          "params": {
+            "assertion": {
+              "kind": "expr",
+              "value": "(()=>{const visible=e=>!e.closest('[inert],[aria-hidden=true],[hidden]')&&e.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})&&e.getBoundingClientRect().width>0;const buttons=[...document.querySelectorAll('button')].filter(visible);return [...document.querySelectorAll('nav,header,div,span')].some(n=>!n.closest('[role=dialog],article,[role=document],[contenteditable=true]')&&n.textContent.includes('{{CASE_ID}}')&&visible(n)&&n.innerText.replace(/\\s+/g,'')==='我的资料/{{CASE_ID}}-样本室月报.docx')&&buttons.filter(b=>[b.getAttribute('aria-label'),b.innerText,b.title].includes('分享')&&!b.matches(':disabled,[aria-disabled=true]')).length===1&&buttons.some(b=>[b.getAttribute('aria-label'),b.title,b.innerText].includes('在线版本'))})()"
+            },
+            "timeoutMs": 6500
+          }
+        },
+        {
+          "id": "open-cloud-file-permissions",
+          "type": "click",
+          "source": "agent",
+          "target": "{{CLOUD_FILE_TARGET_ID}}",
+          "locator": {
+            "role": "button",
+            "name": "分享",
+            "textExact": true
+          }
+        },
+        {
+          "id": "confirm-private-scope",
+          "type": "waitUntil",
+          "source": "agent",
+          "target": "{{CLOUD_FILE_TARGET_ID}}",
+          "params": {
+            "assertion": {
+              "kind": "expr",
+              "value": "(()=>{const visible=e=>!e.closest('[hidden],[inert],[aria-hidden=true]')&&e.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})&&e.getBoundingClientRect().width>0;const shown=(sel,root=document)=>[...root.querySelectorAll(sel)].filter(visible);const panels=shown('[role=dialog]'),d=panels[0];const own=panels.length===1&&d.innerText.includes('邀请协作者')&&d.innerText.includes('访问权限')&&[...document.querySelectorAll('nav,header,div,span')].some(n=>!n.closest('[role=dialog],article,[role=document],[contenteditable=true]')&&n.textContent.includes('{{CASE_ID}}')&&visible(n)&&n.innerText.replace(/\\s+/g,'')==='我的资料/{{CASE_ID}}-样本室月报.docx');const scopes=d&&shown('button[aria-label=\"访问权限范围\"]',d);return own&&d.innerText.split('\\n').some(line=>line.trim()==='{{CASE_ID}}-样本室月报.docx')&&d.innerText.includes('资料库 / 我的资料')&&shown('[aria-label=\"查看 1 位协作成员\"]',d).length===1&&scopes.length===1&&scopes[0].innerText.trim()==='仅协作者'&&d.innerText.includes('其他人需申请权限')})()"
+            },
+            "timeoutMs": 5000
+          }
+        },
+        {
+          "id": "inspect-sharing-options",
+          "target": "{{CLOUD_FILE_TARGET_ID}}",
+          "type": "click",
+          "source": "agent",
+          "locator": {
+            "xpath": "//*[@role='dialog']//button[@aria-label='访问权限范围']"
+          }
+        },
+        {
+          "id": "allow-single-file-link-scope",
+          "type": "waitUntil",
+          "source": "agent",
+          "target": "{{CLOUD_FILE_TARGET_ID}}",
+          "params": {
+            "assertion": {
+              "kind": "expr",
+              "value": "(()=>{const visible=e=>!e.closest('[hidden],[inert],[aria-hidden=true]')&&e.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})&&e.getBoundingClientRect().width>0;const shown=(sel,root=document)=>[...root.querySelectorAll(sel)].filter(visible);const panels=shown('[role=dialog]'),d=panels[0];const own=panels.length===1&&d.innerText.includes('邀请协作者')&&d.innerText.includes('访问权限')&&[...document.querySelectorAll('nav,header,div,span')].some(n=>!n.closest('[role=dialog],article,[role=document],[contenteditable=true]')&&n.textContent.includes('{{CASE_ID}}')&&visible(n)&&n.innerText.replace(/\\s+/g,'')==='我的资料/{{CASE_ID}}-样本室月报.docx');const scopes=d&&shown('button[aria-label=\"访问权限范围\"]',d);const scope=scopes?.[0],m=shown('[role=menu]'),menu=m[0];const names=menu&&shown('[role=menuitem]',menu).map(e=>e.innerText.trim());return own&&d.innerText.split('\\n').some(line=>line.trim()==='{{CASE_ID}}-样本室月报.docx')&&d.innerText.includes('资料库 / 我的资料')&&shown('[aria-label=\"查看 1 位协作成员\"]',d).length===1&&scopes.length===1&&scope.innerText.trim()==='仅协作者'&&scope.getAttribute('aria-expanded')==='true'&&m.length===1&&!!menu.id&&scope.getAttribute('aria-controls')===menu.id&&!!scope.id&&menu.getAttribute('aria-labelledby')===scope.id&&names.length===2&&names.includes('仅协作者')&&names.includes('互联网获得链接的人')})()"
+            },
+            "timeoutMs": 3500
+          }
+        },
+        {
+          "id": "allow-single-file-link",
+          "target": "{{CLOUD_FILE_TARGET_ID}}",
+          "type": "click",
+          "source": "agent",
+          "locator": {
+            "xpath": "//*[@role='menu' and @id=//*[@role='dialog']//button[@aria-label='访问权限范围' and @aria-expanded='true']/@aria-controls and @aria-labelledby=//*[@role='dialog']//button[@aria-label='访问权限范围']/@id]//*[@role='menuitem' and normalize-space(.)='互联网获得链接的人' and not(@aria-disabled='true')]"
+          }
+        },
+        {
+          "id": "verify-view-only",
+          "type": "waitUntil",
+          "source": "agent",
+          "target": "{{CLOUD_FILE_TARGET_ID}}",
+          "params": {
+            "assertion": {
+              "kind": "expr",
+              "value": "(()=>{const visible=e=>!e.closest('[hidden],[inert],[aria-hidden=true]')&&e.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})&&e.getBoundingClientRect().width>0;const shown=(sel,root=document)=>[...root.querySelectorAll(sel)].filter(visible);const panels=shown('[role=dialog]'),d=panels[0];const own=panels.length===1&&d.innerText.includes('邀请协作者')&&d.innerText.includes('访问权限')&&[...document.querySelectorAll('nav,header,div,span')].some(n=>!n.closest('[role=dialog],article,[role=document],[contenteditable=true]')&&n.textContent.includes('{{CASE_ID}}')&&visible(n)&&n.innerText.replace(/\\s+/g,'')==='我的资料/{{CASE_ID}}-样本室月报.docx');const scopes=d&&shown('button[aria-label=\"访问权限范围\"]',d);const rights=d&&shown('button[aria-label=\"获得链接的人权限\"]',d);return own&&d.innerText.split('\\n').some(line=>line.trim()==='{{CASE_ID}}-样本室月报.docx')&&d.innerText.includes('资料库 / 我的资料')&&shown('[aria-label=\"查看 1 位协作成员\"]',d).length===1&&scopes.length===1&&scopes[0].innerText.trim()==='互联网获得链接的人'&&rights.length===1&&rights[0].innerText.trim()==='可查看'})()"
+            },
+            "timeoutMs": 5000
+          }
+        }
+      ]
+    },
+    {
+      "id": "copy-link",
+      "type": "repeat",
+      "source": "agent",
+      "control": {
+        "kind": "sequence",
+        "name": "复制只读链接并核实本次回执"
+      },
+      "children": [
+        {
+          "id": "check-receipt-before",
+          "type": "waitUntil",
+          "source": "agent",
+          "target": "{{CLOUD_FILE_TARGET_ID}}",
+          "params": {
+            "assertion": {
+              "kind": "expr",
+              "value": "(()=>{const visible=e=>!e.closest('[hidden],[inert],[aria-hidden=true]')&&e.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})&&e.getBoundingClientRect().width>0;const shown=(sel,root=document)=>[...root.querySelectorAll(sel)].filter(visible);const panels=shown('[role=dialog]'),d=panels[0];const own=panels.length===1&&d.innerText.includes('邀请协作者')&&d.innerText.includes('访问权限')&&[...document.querySelectorAll('nav,header,div,span')].some(n=>!n.closest('[role=dialog],article,[role=document],[contenteditable=true]')&&n.textContent.includes('{{CASE_ID}}')&&visible(n)&&n.innerText.replace(/\\s+/g,'')==='我的资料/{{CASE_ID}}-样本室月报.docx');const scopes=d&&shown('button[aria-label=\"访问权限范围\"]',d);const rights=d&&shown('button[aria-label=\"获得链接的人权限\"]',d);return own&&d.innerText.split('\\n').some(line=>line.trim()==='{{CASE_ID}}-样本室月报.docx')&&d.innerText.includes('资料库 / 我的资料')&&shown('[aria-label=\"查看 1 位协作成员\"]',d).length===1&&scopes.length===1&&scopes[0].innerText.trim()==='互联网获得链接的人'&&rights.length===1&&rights[0].innerText.trim()==='可查看'&&!shown('[role=status]').some(n=>n.innerText.trim()==='链接已复制')})()"
+            },
+            "timeoutMs": 5000
+          }
+        },
+        {
+          "id": "copy-file-link-only",
+          "target": "{{CLOUD_FILE_TARGET_ID}}",
+          "type": "click",
+          "source": "agent",
+          "locator": {
+            "css": "[role=\"dialog\"] button",
+            "name": "复制链接",
+            "role": "button",
+            "textExact": true
+          }
+        },
+        {
+          "id": "link-copy-receipt",
+          "type": "waitUntil",
+          "source": "agent",
+          "target": "{{CLOUD_FILE_TARGET_ID}}",
+          "params": {
+            "assertion": {
+              "kind": "expr",
+              "value": "(()=>{const visible=e=>!e.closest('[hidden],[inert],[aria-hidden=true]')&&e.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})&&e.getBoundingClientRect().width>0;const shown=(sel,root=document)=>[...root.querySelectorAll(sel)].filter(visible);const panels=shown('[role=dialog]'),d=panels[0];const own=panels.length===1&&d.innerText.includes('邀请协作者')&&d.innerText.includes('访问权限')&&[...document.querySelectorAll('nav,header,div,span')].some(n=>!n.closest('[role=dialog],article,[role=document],[contenteditable=true]')&&n.textContent.includes('{{CASE_ID}}')&&visible(n)&&n.innerText.replace(/\\s+/g,'')==='我的资料/{{CASE_ID}}-样本室月报.docx');const scopes=d&&shown('button[aria-label=\"访问权限范围\"]',d);const rights=d&&shown('button[aria-label=\"获得链接的人权限\"]',d);return own&&d.innerText.split('\\n').some(line=>line.trim()==='{{CASE_ID}}-样本室月报.docx')&&d.innerText.includes('资料库 / 我的资料')&&shown('[aria-label=\"查看 1 位协作成员\"]',d).length===1&&scopes.length===1&&scopes[0].innerText.trim()==='互联网获得链接的人'&&rights.length===1&&rights[0].innerText.trim()==='可查看'&&shown('[role=status]').some(n=>n.innerText.trim()==='链接已复制')})()"
+            },
+            "timeoutMs": 5000
+          }
+        }
+      ]
+    },
+    {
+      "id": "withdraw-link",
+      "type": "repeat",
+      "source": "agent",
+      "control": {
+        "kind": "sequence",
+        "name": "重新读取权限并收回外部查看权限"
+      },
+      "children": [
+        {
+          "id": "read-current-permission",
+          "type": "waitUntil",
+          "source": "agent",
+          "target": "{{CLOUD_FILE_TARGET_ID}}",
+          "params": {
+            "assertion": {
+              "kind": "expr",
+              "value": "(()=>{const visible=e=>!e.closest('[hidden],[inert],[aria-hidden=true]')&&e.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})&&e.getBoundingClientRect().width>0;const shown=(sel,root=document)=>[...root.querySelectorAll(sel)].filter(visible);const panels=shown('[role=dialog]'),d=panels[0];const own=panels.length===1&&d.innerText.includes('邀请协作者')&&d.innerText.includes('访问权限')&&[...document.querySelectorAll('nav,header,div,span')].some(n=>!n.closest('[role=dialog],article,[role=document],[contenteditable=true]')&&n.textContent.includes('{{CASE_ID}}')&&visible(n)&&n.innerText.replace(/\\s+/g,'')==='我的资料/{{CASE_ID}}-样本室月报.docx');const scopes=d&&shown('button[aria-label=\"访问权限范围\"]',d);return own&&d.innerText.split('\\n').some(line=>line.trim()==='{{CASE_ID}}-样本室月报.docx')&&d.innerText.includes('资料库 / 我的资料')&&shown('[aria-label=\"查看 1 位协作成员\"]',d).length===1&&scopes.length===1&&['仅协作者','互联网获得链接的人'].includes(scopes[0].innerText.trim())})()"
+            },
+            "timeoutMs": 5000
+          }
+        },
+        {
+          "id": "grant-visible",
+          "type": "wait",
+          "source": "agent",
+          "target": "{{CLOUD_FILE_TARGET_ID}}",
+          "control": {
+            "kind": "if",
+            "name": "仍允许链接访问时恢复仅协作者",
+            "condition": {
+              "kind": "expr",
+              "value": "(()=>{const visible=e=>!e.closest('[hidden],[inert],[aria-hidden=true]')&&e.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})&&e.getBoundingClientRect().width>0;const shown=(sel,root=document)=>[...root.querySelectorAll(sel)].filter(visible);const panels=shown('[role=dialog]'),d=panels[0];const own=panels.length===1&&d.innerText.includes('邀请协作者')&&d.innerText.includes('访问权限')&&[...document.querySelectorAll('nav,header,div,span')].some(n=>!n.closest('[role=dialog],article,[role=document],[contenteditable=true]')&&n.textContent.includes('{{CASE_ID}}')&&visible(n)&&n.innerText.replace(/\\s+/g,'')==='我的资料/{{CASE_ID}}-样本室月报.docx');const scopes=d&&shown('button[aria-label=\"访问权限范围\"]',d);return own&&d.innerText.split('\\n').some(line=>line.trim()==='{{CASE_ID}}-样本室月报.docx')&&d.innerText.includes('资料库 / 我的资料')&&shown('[aria-label=\"查看 1 位协作成员\"]',d).length===1&&scopes.length===1&&scopes[0].innerText.trim()==='互联网获得链接的人'})()"
+            }
+          },
+          "children": [
+            {
+              "id": "grant-visible-then",
+              "type": "repeat",
+              "source": "agent",
+              "target": "{{CLOUD_FILE_TARGET_ID}}",
+              "control": {
+                "kind": "sequence",
+                "name": "仍允许链接访问时恢复仅协作者"
+              },
+              "children": [
+                {
+                  "id": "open-revoke-menu",
+                  "target": "{{CLOUD_FILE_TARGET_ID}}",
+                  "type": "click",
+                  "source": "agent",
+                  "locator": {
+                    "xpath": "//*[@role='dialog']//button[@aria-label='访问权限范围']"
+                  }
+                },
+                {
+                  "id": "restrict-single-file-link-scope",
+                  "type": "waitUntil",
+                  "source": "agent",
+                  "target": "{{CLOUD_FILE_TARGET_ID}}",
+                  "params": {
+                    "assertion": {
+                      "kind": "expr",
+                      "value": "(()=>{const visible=e=>!e.closest('[hidden],[inert],[aria-hidden=true]')&&e.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})&&e.getBoundingClientRect().width>0;const shown=(sel,root=document)=>[...root.querySelectorAll(sel)].filter(visible);const panels=shown('[role=dialog]'),d=panels[0];const own=panels.length===1&&d.innerText.includes('邀请协作者')&&d.innerText.includes('访问权限')&&[...document.querySelectorAll('nav,header,div,span')].some(n=>!n.closest('[role=dialog],article,[role=document],[contenteditable=true]')&&n.textContent.includes('{{CASE_ID}}')&&visible(n)&&n.innerText.replace(/\\s+/g,'')==='我的资料/{{CASE_ID}}-样本室月报.docx');const scopes=d&&shown('button[aria-label=\"访问权限范围\"]',d);const scope=scopes?.[0],m=shown('[role=menu]'),menu=m[0];const names=menu&&shown('[role=menuitem]',menu).map(e=>e.innerText.trim());return own&&d.innerText.split('\\n').some(line=>line.trim()==='{{CASE_ID}}-样本室月报.docx')&&d.innerText.includes('资料库 / 我的资料')&&shown('[aria-label=\"查看 1 位协作成员\"]',d).length===1&&scopes.length===1&&scope.innerText.trim()==='互联网获得链接的人'&&scope.getAttribute('aria-expanded')==='true'&&m.length===1&&!!menu.id&&scope.getAttribute('aria-controls')===menu.id&&!!scope.id&&menu.getAttribute('aria-labelledby')===scope.id&&names.length===2&&names.includes('仅协作者')&&names.includes('互联网获得链接的人')})()"
+                    },
+                    "timeoutMs": 3500
+                  }
+                },
+                {
+                  "id": "restrict-single-file-link",
+                  "target": "{{CLOUD_FILE_TARGET_ID}}",
+                  "type": "click",
+                  "source": "agent",
+                  "locator": {
+                    "xpath": "//*[@role='menu' and @id=//*[@role='dialog']//button[@aria-label='访问权限范围' and @aria-expanded='true']/@aria-controls and @aria-labelledby=//*[@role='dialog']//button[@aria-label='访问权限范围']/@id]//*[@role='menuitem' and normalize-space(.)='仅协作者' and not(@aria-disabled='true')]"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "verify-restriction",
+          "type": "waitUntil",
+          "source": "agent",
+          "target": "{{CLOUD_FILE_TARGET_ID}}",
+          "params": {
+            "assertion": {
+              "kind": "expr",
+              "value": "(()=>{const visible=e=>!e.closest('[hidden],[inert],[aria-hidden=true]')&&e.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})&&e.getBoundingClientRect().width>0;const shown=(sel,root=document)=>[...root.querySelectorAll(sel)].filter(visible);const panels=shown('[role=dialog]'),d=panels[0];const own=panels.length===1&&d.innerText.includes('邀请协作者')&&d.innerText.includes('访问权限')&&[...document.querySelectorAll('nav,header,div,span')].some(n=>!n.closest('[role=dialog],article,[role=document],[contenteditable=true]')&&n.textContent.includes('{{CASE_ID}}')&&visible(n)&&n.innerText.replace(/\\s+/g,'')==='我的资料/{{CASE_ID}}-样本室月报.docx');const scopes=d&&shown('button[aria-label=\"访问权限范围\"]',d);return own&&d.innerText.split('\\n').some(line=>line.trim()==='{{CASE_ID}}-样本室月报.docx')&&d.innerText.includes('资料库 / 我的资料')&&shown('[aria-label=\"查看 1 位协作成员\"]',d).length===1&&scopes.length===1&&scopes[0].innerText.trim()==='仅协作者'&&d.innerText.includes('其他人需申请权限')})()"
+            },
+            "timeoutMs": 5000
+          }
+        }
+      ]
+    },
+    {
+      "id": "reopen-access",
+      "type": "repeat",
+      "source": "agent",
+      "control": {
+        "kind": "sequence",
+        "name": "重开权限面板，确认恢复后关闭"
+      },
+      "children": [
+        {
+          "id": "private-before-reopen",
+          "type": "waitUntil",
+          "source": "agent",
+          "target": "{{CLOUD_FILE_TARGET_ID}}",
+          "params": {
+            "assertion": {
+              "kind": "expr",
+              "value": "(()=>{const visible=e=>!e.closest('[hidden],[inert],[aria-hidden=true]')&&e.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})&&e.getBoundingClientRect().width>0;const shown=(sel,root=document)=>[...root.querySelectorAll(sel)].filter(visible);const panels=shown('[role=dialog]'),d=panels[0];const own=panels.length===1&&d.innerText.includes('邀请协作者')&&d.innerText.includes('访问权限')&&[...document.querySelectorAll('nav,header,div,span')].some(n=>!n.closest('[role=dialog],article,[role=document],[contenteditable=true]')&&n.textContent.includes('{{CASE_ID}}')&&visible(n)&&n.innerText.replace(/\\s+/g,'')==='我的资料/{{CASE_ID}}-样本室月报.docx');const scopes=d&&shown('button[aria-label=\"访问权限范围\"]',d);return own&&d.innerText.split('\\n').some(line=>line.trim()==='{{CASE_ID}}-样本室月报.docx')&&d.innerText.includes('资料库 / 我的资料')&&shown('[aria-label=\"查看 1 位协作成员\"]',d).length===1&&scopes.length===1&&scopes[0].innerText.trim()==='仅协作者'&&d.innerText.includes('其他人需申请权限')})()"
+            },
+            "timeoutMs": 5000
+          }
+        },
+        {
+          "id": "before-close-access-panel",
+          "target": "{{CLOUD_FILE_TARGET_ID}}",
+          "type": "click",
+          "source": "agent",
+          "locator": {
+            "xpath": "//*[@role='dialog']//button[@aria-label='关闭']"
+          }
+        },
+        {
+          "id": "before-access-panel-closed",
+          "type": "waitUntil",
+          "source": "agent",
+          "target": "{{CLOUD_FILE_TARGET_ID}}",
+          "params": {
+            "assertion": {
+              "kind": "expr",
+              "value": "!Array.from(document.querySelectorAll('[role=dialog]')).some(d=>d.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})&&d.innerText.includes(\"邀请协作者\"))"
+            },
+            "timeoutMs": 4000
+          }
+        },
+        {
+          "id": "again-active-personal-cloud-word",
+          "type": "waitUntil",
+          "source": "agent",
+          "target": "{{CLOUD_FILE_TARGET_ID}}",
+          "params": {
+            "assertion": {
+              "kind": "expr",
+              "value": "(()=>{const visible=e=>!e.closest('[inert],[aria-hidden=true],[hidden]')&&e.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})&&e.getBoundingClientRect().width>0;const buttons=[...document.querySelectorAll('button')].filter(visible);return [...document.querySelectorAll('nav,header,div,span')].some(n=>!n.closest('[role=dialog],article,[role=document],[contenteditable=true]')&&n.textContent.includes('{{CASE_ID}}')&&visible(n)&&n.innerText.replace(/\\s+/g,'')==='我的资料/{{CASE_ID}}-样本室月报.docx')&&buttons.filter(b=>[b.getAttribute('aria-label'),b.innerText,b.title].includes('分享')&&!b.matches(':disabled,[aria-disabled=true]')).length===1&&buttons.some(b=>[b.getAttribute('aria-label'),b.title,b.innerText].includes('在线版本'))})()"
+            },
+            "timeoutMs": 6500
+          }
+        },
+        {
+          "id": "again-open-cloud-file-permissions",
+          "type": "click",
+          "source": "agent",
+          "target": "{{CLOUD_FILE_TARGET_ID}}",
+          "locator": {
+            "role": "button",
+            "name": "分享",
+            "textExact": true
+          }
+        },
+        {
+          "id": "private-on-reopen",
+          "type": "waitUntil",
+          "source": "agent",
+          "target": "{{CLOUD_FILE_TARGET_ID}}",
+          "params": {
+            "assertion": {
+              "kind": "expr",
+              "value": "(()=>{const visible=e=>!e.closest('[hidden],[inert],[aria-hidden=true]')&&e.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})&&e.getBoundingClientRect().width>0;const shown=(sel,root=document)=>[...root.querySelectorAll(sel)].filter(visible);const panels=shown('[role=dialog]'),d=panels[0];const own=panels.length===1&&d.innerText.includes('邀请协作者')&&d.innerText.includes('访问权限')&&[...document.querySelectorAll('nav,header,div,span')].some(n=>!n.closest('[role=dialog],article,[role=document],[contenteditable=true]')&&n.textContent.includes('{{CASE_ID}}')&&visible(n)&&n.innerText.replace(/\\s+/g,'')==='我的资料/{{CASE_ID}}-样本室月报.docx');const scopes=d&&shown('button[aria-label=\"访问权限范围\"]',d);return own&&d.innerText.split('\\n').some(line=>line.trim()==='{{CASE_ID}}-样本室月报.docx')&&d.innerText.includes('资料库 / 我的资料')&&shown('[aria-label=\"查看 1 位协作成员\"]',d).length===1&&scopes.length===1&&scopes[0].innerText.trim()==='仅协作者'&&d.innerText.includes('其他人需申请权限')})()"
+            },
+            "timeoutMs": 5000
+          }
+        },
+        {
+          "id": "after-close-access-panel",
+          "target": "{{CLOUD_FILE_TARGET_ID}}",
+          "type": "click",
+          "source": "agent",
+          "locator": {
+            "xpath": "//*[@role='dialog']//button[@aria-label='关闭']"
+          }
+        },
+        {
+          "id": "after-access-panel-closed",
+          "type": "waitUntil",
+          "source": "agent",
+          "target": "{{CLOUD_FILE_TARGET_ID}}",
+          "params": {
+            "assertion": {
+              "kind": "expr",
+              "value": "!Array.from(document.querySelectorAll('[role=dialog]')).some(d=>d.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})&&d.innerText.includes(\"邀请协作者\"))"
+            },
+            "timeoutMs": 4000
+          }
+        }
+      ]
+    }
+  ]
+}
