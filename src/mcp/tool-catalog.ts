@@ -60,6 +60,14 @@ const SCRIPT_JSON_RULES =
 
 export const TOOL_DEFS: ToolDef[] = [
   {
+    name: 'app.discover',
+    description: 'Windows 上按具体软件名只读查找安装和运行实例，未登记也可查。返回 matches（name、appPath、running、已核实归属的 ports）和 truncated。不会启动软件。只连接已授权的唯一实例，运行中无端口不要擅自重启，未运行且获准时用 app.connect({appPath})。接入后核实界面。',
+    inputSchema: {
+      type: 'object', additionalProperties: false, required: ['name'],
+      properties: { name: { type: 'string', description: '具体应用名称，1 至 120 个字符。不接受路径或通配符' } },
+    },
+  },
+  {
     name: 'launch-target',
     description:
       '按当前平台启动已登记的 Electron 桌面应用并返回本次实例的实际调试端口。目录外应用可使用 app.connect 的 appPath，或直接连接已授权调试端口。',
@@ -93,7 +101,7 @@ export const TOOL_DEFS: ToolDef[] = [
     description:
       '通过 CDP 连接已授权调试端口的 Chromium 内核进程（Electron 软件或 Chrome）。'
       + 'port 用 launch-target 的返回值；省略则走内核探测，不要口播 9222。'
-      + 'appPath 给可执行文件完整路径时由本平台拉起它并自动加 --remote-debugging-port（跨平台首选）。',
+      + '只在应用未运行且获准启动时传 appPath，取 app.discover 核实的路径。此时省略 port 会自动选择空闲端口。断开会请求停止经 appPath 启动的子进程。',
     inputSchema: obj({
       port: { type: 'number' },
       appPath: { type: 'string', description: '被测软件可执行文件完整路径（非目录）；macOS 下是 .app/Contents/MacOS 里的二进制' },

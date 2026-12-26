@@ -1,4 +1,6 @@
 import type { CdpAdapter, ConnectOptions, TargetInfo, ScreenshotOptions, SelectOptions, CdpConnectionState, VisualCapable, VisualRect } from '../cdp/adapter';
+import { DEFAULT_CDP_PORT } from '../cdp/adapter';
+import { chooseFreePort } from '../cdp/launch-process';
 import type { OptionsRequest, OptionsPage } from '../cdp/option-observation';
 import type { TextRequest, TextObservation } from '../cdp/text-observation';
 import type { Script, Locator } from '../types/step';
@@ -49,7 +51,9 @@ export class WorkbenchAdapter implements CdpAdapter, VisualCapable {
     const opts = options ?? {};
     this.applyState(await this.call('session.state'));
     // A launch hint chooses a first connection; it cannot replace a live connection implicitly.
-    const port = opts.port ?? (this.connection.connected && !opts.appPath ? undefined : this.defaultPort());
+    const port = opts.appPath
+      ? await chooseFreePort(opts.port ?? DEFAULT_CDP_PORT, opts.port !== undefined)
+      : opts.port ?? (this.connection.connected ? undefined : this.defaultPort());
     await this.call('connect', { ...opts, ...(port !== undefined ? { port } : {}) });
     this.applyState(await this.call('session.state'));
     await this.refreshTargets();

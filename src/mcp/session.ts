@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path';
 import type { InteractionEvent } from '../recorder/recorder';
 import type { Script } from '../types/step';
 import { launchOwnedTarget, runLaunchTarget, type OwnedTarget } from './launch-target';
+import { discoverWindowsApps } from './windows-discovery';
 import { startWorkbench, stopWorkbench, type WorkbenchHandle } from './workbench';
 import WebSocket from 'ws';
 import { RpcClient, type RpcSocket } from '../transport/rpc-client';
@@ -145,6 +146,7 @@ export function createLiveSession(root = PROJECT_ROOT, options: { workbenchUrl?:
 
   const deps: McpDeps & { dispose: () => Promise<void> } = {
     adapter: inner,
+    discoverApp: name => discoverWindowsApps(root, name),
     executeWithTrace: (script, fromStepId) => inner.executeWithTrace(script, fromStepId),
     executeScript: (script, fromStepId, kind, includeProgress) => inner.execute(script, fromStepId, kind, includeProgress),
     recorded,

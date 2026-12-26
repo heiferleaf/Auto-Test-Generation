@@ -4,6 +4,7 @@
 import { readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import type { CdpAdapter, ScreenshotOptions, TargetInfo } from '../cdp/adapter';
+import { appName, type AppMatches } from './app-discovery';
 import { readTargetOptions } from '../cdp/option-observation';
 import { readTargetText } from '../cdp/text-observation';
 import { readTargetSnapshot } from '../cdp/adapter';
@@ -39,6 +40,7 @@ export type McpDeps = {
   adapter: McpAdapter;
   loadScript: (raw: unknown) => Promise<Script> | Script;
   launchTarget: LaunchTargetFn;
+  discoverApp?: (name: string) => Promise<AppMatches>;
   stopTarget: (opts?: { port?: number }) => Promise<{ stopped: boolean; port?: number }>;
   startWorkbench: (opts?: { port?: number; cdpPort?: number }) => Promise<{ url: string; reused?: boolean }>;
   stopWorkbench: () => Promise<{ stopped: boolean; url?: string; reused?: boolean }>;
@@ -174,6 +176,11 @@ export async function dispatchTool(name: string, rawArgs: unknown, deps: McpDeps
   const args = asArgs(rawArgs);
   try {
     switch (name) {
+      case 'app.discover': {
+        const name = appName(args.name);
+        if (!deps.discoverApp) throw new Error('当前运行环境不支持按应用名查询');
+        return ok(await deps.discoverApp(name));
+      }
       case 'launch-target': {
         const data = await deps.launchTarget({
           name: asOptionalString(args.name),

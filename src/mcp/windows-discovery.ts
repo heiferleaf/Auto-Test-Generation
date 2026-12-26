@@ -1,0 +1,153 @@
+import { existsSync, realpathSync, statSync } from 'node:fs';
+import { basename, join } from 'node:path';
+import { tcpListeners } from '../cdp/launch-process';
+import { matchLocalApps, nameKey, type AppMatches, type DiscoveryInventory } from './app-discovery';
+import { loadTargetCatalog } from './launch-target';
+import { REGISTRATION_READER } from './windows-registration';
+import { WINDOWS_ARGV } from './windows-argv';
+import { inspectWindows, installedExecutables } from './target-process';
+
+// Input crosses the process boundary as data. Never interpolate a user-supplied name into PowerShell.
+// Only return paths for this query. Command lines and window titles stay inside the helper.
+const INVENTORY = String.raw`
+$ErrorActionPreference = 'Stop'
+$query = $env:ATG_QUERY | ConvertFrom-Json
+function Name-Key([string] $value) {
+  return (($value.Trim() -replace '\.exe$','') -replace '\s+','').ToLowerInvariant()
+}
+function Local-Path([string] $path) { return $path -match '^[a-z]:[\\/]' }
+$files = @{}
+$rows = [Collections.Generic.List[object]]::new()
+function Add-File([string] $file, [string] $label) {
+  if (!(Local-Path $file) -or $file -notmatch '\.exe$' -or $files.ContainsKey($file)) { return }
+  $item = Get-Item -LiteralPath $file -ErrorAction SilentlyContinue
+  if (!$item -or $item.PSIsContainer) { return }
+  $row = @{ appPath=$item.FullName; displayName=$label }
+  if ($label) {
+    $row.productName = $item.VersionInfo.ProductName
+    $row.fileDescription = $item.VersionInfo.FileDescription
+  }
+  $files[$item.FullName] = $true
+  $rows.Add($row)
+}
+foreach ($file in $query.presets) { Add-File $file '' }
+${REGISTRATION_READER}
+foreach ($app in (Read-Installations)) {
+  if ((Name-Key $app.DisplayName) -ne $query.key) { continue }
+  $dir = ([string] $app.InstallLocation).Trim().Trim('"')
+  if ($dir) {
+    if (Local-Path $dir) {
+      foreach ($file in (Get-ChildItem -LiteralPath $dir -File -Filter '*.exe' -ErrorAction SilentlyContinue)) {
+        Add-File $file.FullName $app.DisplayName
+      }
+    }
+  } elseif ($app.DisplayIcon -match '^"?(.+?\.exe)(?:"|,|$)') {
+    Add-File $Matches[1] $app.DisplayName
+  }
+}
+$keys = 'HKCU:\Software\Microsoft\Windows\CurrentVersion','HKLM:\Software\Microsoft\Windows\CurrentVersion','HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion'
+foreach ($key in $keys) {
+  $root = Get-Item -LiteralPath "$key\App Paths" -ErrorAction SilentlyContinue
+  if (!$root) { continue }
+  try {
+    foreach ($filename in $root.GetSubKeyNames()) {
+      if ((Name-Key $filename) -ne $query.key) { continue }
+      $entry = $root.OpenSubKey($filename)
+      if (!$entry) { continue }
+      try { Add-File ([string]$entry.GetValue('')).Trim('"') $filename }
+      finally { $entry.Dispose() }
+    }
+  } finally { $root.Dispose() }
+}
+foreach ($dir in $env:PATH.Split(';')) {
+  if (!(Local-Path $dir)) { continue }
+  foreach ($stem in $query.stems) { Add-File ([IO.Path]::Combine($dir, "$stem.exe")) '' }
+}
+$expected = @{}
+$expected[$query.key] = $true
+# Include files from matching installation records. Verify their product identity in the matcher.
+foreach ($file in $files.Keys) { $expected[(Name-Key ([IO.Path]::GetFileName($file)))] = $true }
+$parserLoaded = $false
+foreach ($app in (Get-CimInstance Win32_Process -Property Name,ExecutablePath,ProcessId,CommandLine)) {
+  $path = $app.ExecutablePath
+  if (!(Local-Path $path)) {
+    if ($expected.ContainsKey((Name-Key $app.Name))) {
+      $rows.Add(@{ appPath=''; realPath=''; running=$true; processName=$app.Name })
+    }
+    continue
+  }
+  if (!$files.ContainsKey($path) -and (Name-Key $app.Name) -ne $query.key) { continue }
+  $row = @{ appPath=$path; running=$true; processName=$app.Name }
+  $rows.Add($row)
+  if (!$app.CommandLine -or $app.CommandLine -notlike '*remote-debugging-port*') { continue }
+  if (!$parserLoaded) {
+    ${WINDOWS_ARGV}
+    $parserLoaded = $true
+  }
+  $argv = [LaunchArgs]::Read($app.CommandLine)
+  $declared = @()
+  for ($i = 1; $i -lt $argv.Length; $i++) {
+    $arg = $argv[$i]
+    if ($arg -eq '--') { break }
+    if ($arg -match '^(?:--?|/)remote-debugging-port(?:=|$)') { $declared += $arg }
+  }
+  if ($declared.Count -eq 1 -and $declared[0] -cmatch '^--remote-debugging-port=(\d{1,5})$') {
+    $port = [int]$Matches[1]
+    if ($port -gt 0 -and $port -le 65535) { $row.pid = [int]$app.ProcessId; $row.port = $port }
+  }
+}
+ConvertTo-Json -InputObject $rows.ToArray() -Depth 4 -Compress
+`;
+
+async function presetPaths(root: string, key: string): Promise<string[]> {
+  if (!existsSync(join(root, 'scripts', 'targets.json'))) return [];
+  const paths = new Set<string>();
+  for (const target of loadTargetCatalog(root)) {
+    const platform = target.platforms?.win32;
+    const names = platform?.discovery?.displayNames ?? [];
+    if (![target.name, target.label, ...names].some(name => nameKey(name) === key)) continue;
+    if (platform?.exe && platform.exe !== 'auto-detect' && existsSync(platform.exe)) paths.add(platform.exe);
+    for await (const candidate of installedExecutables(target)) paths.add(candidate);
+  }
+  return [...paths];
+}
+
+export async function discoverWindowsApps(root: string, name: string): Promise<AppMatches> {
+  if (process.platform !== 'win32') throw new Error('系统应用查询目前只支持 Windows，可直接连接已授权端口');
+  const key = nameKey(name);
+  try {
+    const presets = await presetPaths(root, key);
+    const knownPaths = new Set(presets.map(path => path.toLowerCase()));
+    const knownNames = new Set(presets.map(path => nameKey(basename(path))));
+    const stems = [...new Set([name.replace(/\.exe$/i, ''), key])];
+    const json = await inspectWindows(INVENTORY, { ATG_QUERY: JSON.stringify({ key, stems, presets }) });
+    const candidates = JSON.parse(json) as (DiscoveryInventory[number] & { pid?: number; port?: number })[];
+    // Read the OS listener table once. Never connect to a candidate or trust another process's port.
+    const listening = new Set<string>();
+    if (candidates.some(candidate => candidate.port)) {
+      for (const line of (await tcpListeners()).split(/\r?\n/)) {
+        const match = line.match(/^\s*TCP\s+127\.0\.0\.1:(\d+)\s+\S+\s+LISTENING\s+(\d+)\s*$/i);
+        if (match) listening.add(match[2] + ':' + match[1]);
+      }
+    }
+    const inventory: DiscoveryInventory = [];
+    for (const item of candidates) {
+      if (!item.appPath) {
+        const aliases = knownNames.has(nameKey(item.processName ?? '')) ? [name] : [];
+        inventory.push({ ...item, aliases });
+        continue;
+      }
+      try {
+        const realPath = realpathSync(item.appPath);
+        if (!statSync(realPath).isFile()) continue;
+        const aliases = knownPaths.has(realPath.toLowerCase()) ? [name] : [];
+        const ports = item.port && listening.has(item.pid + ':' + item.port) ? [item.port] : [];
+        inventory.push({ ...item, realPath, aliases, ports });
+      } catch { /* A recently closed app or stale installation need not prevent other matches. */ }
+    }
+    return matchLocalApps(name, inventory);
+  } catch {
+    // Process launch errors can include command text. Never forward them to an MCP client.
+    throw new Error('Windows 应用查询失败，无法核实本机软件与监听状态。请检查系统查询权限');
+  }
+}
