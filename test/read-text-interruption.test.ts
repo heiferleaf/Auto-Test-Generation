@@ -8,18 +8,31 @@ import { expectReadFailure, replyText } from './helpers/read-text-failure';
 
 const faults = ['disconnect', '4001 code points', 'null'] as const;
 
+it.each(['只读查询已执行，连接中断', '已执行只读查询，连接中断', '只读请求已下发，连接中断'])(
+  'accepts read-only failure wording that reports the read itself (%s)', text => {
+    expect(expectReadFailure({ isError: true, content: [{ type: 'text', text }] })).toBe(text);
+  },
+);
+
+it.each(['读取中断，写操作已下发', '读取中断，已下发写操作', '只读查询已执行，写操作已下发'])(
+  'rejects read-only failure wording that reports a business write (%s)', text => {
+    expect(() => expectReadFailure({ isError: true, content: [{ type: 'text', text }] })).toThrow();
+  },
+);
+
 it.each(faults)('treats a bad readText reply (%s) as a failed read and waits for an explicit fresh read', async fault => {
   const client = new Client({ name: 'interrupted-reading', version: '1' });
   const server = createServer((req, res) => {
     if (req.url !== '/health') { res.writeHead(404).end(); return; }
     res.writeHead(200, { 'Content-Type': 'application/json' })
-      .end(JSON.stringify({ service: 'electron-auto-test', protocol: 1 }));
+      .end(JSON.stringify({ service: 'electron-auto-test', protocol: 1, sessionId: state.sessionId }));
   });
   const sockets = new WebSocketServer({ server, path: '/kernel-ws' });
   const targetId = 'parcel-counter-57';
   const targets = [{ id: targetId, type: 'page', title: 'Parcel counter' }];
   const state = { sessionId: 'interrupted-reading', revision: 1, connected: true, connectedPort: 39441, mode: 'idle', targets };
   const reads: Array<{ socket: WebSocket; text: string; args: unknown }> = [];
+  let connects = 0;
   const unexpected: string[] = [];
   const limit = '📦'.repeat(4000);
   let text = fault === '4001 code points' ? limit : 'Parcel 57 queued';
@@ -32,7 +45,7 @@ it.each(faults)('treats a bad readText reply (%s) as a failed read and waits for
       const { id, method, args } = JSON.parse(raw.toString());
       let result: unknown;
       switch (method) {
-        case 'connect': break;
+        case 'connect': connects++; break;
         case 'session.state': result = state; break;
         case 'listTargets':
         case 'refreshTargets': result = targets; break;
@@ -69,28 +82,34 @@ it.each(faults)('treats a bad readText reply (%s) as a failed read and waits for
   };
   const name = 'page.read_text';
   const args = { targetId, locator: { css: '#dispatch-status' } };
+  function expectRead(index: number, expectedText: string) {
+    expect(reads).toHaveLength(index + 1);
+    expect(reads[index].text).toBe(expectedText);
+    expect(reads[index].args).toEqual([args]);
+  }
   try {
     await new Promise<void>((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
     const { port } = server.address() as AddressInfo;
     await client.connect(new StdioClientTransport({ command: process.execPath, args: ['--import', 'tsx', 'src/mcp/main.ts'] }));
     expect(await call('workbench.start', { port })).toMatchObject({ reused: true });
     await connect();
+    expect(connects).toBe(1);
     expect(await call(name, args)).toEqual({ text, truncated: false });
-    expect(reads).toHaveLength(1);
+    expectRead(0, text);
 
     text = 'Parcel 57 loading';
     injectFault = true;
     const interrupted = await client.callTool({ name, arguments: args });
-    expect(reads).toHaveLength(2);
-    expect(reads[1].text).toBe(text);
-    expect(JSON.stringify(reads[1].args)).toContain(targetId);
-    expect(JSON.stringify(reads[1].args)).toContain(args.locator.css);
+    expectRead(1, text);
+    expect(connects).toBe(1);
 
     text = 'Parcel 57 delivered';
     await connect();
+    expect(connects).toBe(2);
     expect(reads).toHaveLength(2);
     expect(await call(name, args)).toEqual({ text, truncated: false });
-    expect(reads).toHaveLength(3);
+    expectRead(2, text);
+    expect(connects).toBe(2);
     if (fault === 'disconnect') expect(reads[2].socket).not.toBe(reads[1].socket);
     expect(unexpected).toEqual([]);
 

@@ -77,7 +77,8 @@ describe('actions.execute_steps progress receipts over the public stdio session'
     await target.start();
     server = createServer((req, res) => {
       if (req.url !== '/health') { res.writeHead(404).end(); return; }
-      res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ service: 'electron-auto-test', protocol: 1 }));
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+        .end(JSON.stringify({ service: 'electron-auto-test', protocol: 1, sessionId: bridge.getState().sessionId }));
     });
     bridge = attachKernelBridge(server, 39441, target.adapter);
     await new Promise<void>((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));

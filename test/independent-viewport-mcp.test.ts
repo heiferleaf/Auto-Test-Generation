@@ -79,7 +79,8 @@ describe('公开 stdio MCP 通过工作台本机 WebSocket 检查视口', () => 
     document.body.insertAdjacentHTML('beforeend', controls);
     server = createServer((req, res) => {
       if (req.url !== '/health') { res.writeHead(404).end(); return; }
-      res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ service: 'electron-auto-test', protocol: 1 }));
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+        .end(JSON.stringify({ service: 'electron-auto-test', protocol: 1, sessionId: bridge.getState().sessionId }));
     });
     bridge = attachKernelBridge(server, 39441, target.adapter);
     await new Promise<void>((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));

@@ -18,7 +18,7 @@ const capture = [
 ] as const;
 const click = (testId: string) => ({ type: 'click', target: 'main', locator: { testId } });
 
-async function target() {
+async function target(getSessionId?: () => string | undefined) {
   const adapter = new PlaywrightCdpAdapter();
   const { window } = new JSDOM(
     '<button data-testid="archive">Archive</button><button data-testid="publish">Publish</button>',
@@ -32,7 +32,8 @@ async function target() {
   }
   const server = createServer((req, res) => {
     if (req.url !== '/health') { res.writeHead(404).end(); return; }
-    res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ service: 'electron-auto-test', protocol: 1 }));
+    res.writeHead(200, { 'Content-Type': 'application/json' })
+      .end(JSON.stringify({ service: 'electron-auto-test', protocol: 1, sessionId: getSessionId?.() }));
   });
   const listeners = vi.spyOn(window.document, 'addEventListener');
   let port: number;
@@ -70,7 +71,8 @@ async function target() {
 }
 
 async function workbench(legacy = false) {
-  const page = await target();
+  let bridge: ReturnType<typeof attachKernelBridge>;
+  const page = await target(() => bridge?.getState().sessionId);
   // A legacy client can connect and list targets without reporting connection identity or changes.
   const adapter: BridgeAdapter = legacy ? new Proxy(page.adapter, {
     get(target, key) {
@@ -79,7 +81,6 @@ async function workbench(legacy = false) {
       return typeof value === 'function' ? value.bind(target) : value;
     },
   }) : page.adapter;
-  let bridge: ReturnType<typeof attachKernelBridge>;
   try { bridge = attachKernelBridge(page.server, page.port, adapter); }
   catch (error) { await page.close(); throw error; }
   const clients: RpcClient[] = [];

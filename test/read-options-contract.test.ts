@@ -40,10 +40,11 @@ const malformed: unknown[] = [
   { ...page, options: [oversized, { ...oversized, label: '🚋'.repeat(1998) }] },
 ];
 
-function workbench() {
+function workbench(getSessionId: () => string) {
   return createServer((req, res) => {
     if (req.url !== '/health') { res.writeHead(404).end(); return; }
-    res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ service: 'electron-auto-test', protocol: 1 }));
+    res.writeHead(200, { 'Content-Type': 'application/json' })
+      .end(JSON.stringify({ service: 'electron-auto-test', protocol: 1, sessionId: getSessionId() }));
   });
 }
 
@@ -82,7 +83,7 @@ async function close(server: Server) {
 describe('page.read_options through stdio and the workbench WS bridge', () => {
   const fixture = new ContextFixture();
   const client = new Client({ name: 'select-discovery', version: '1' });
-  const server = workbench();
+  const server = workbench(() => bridge.getState().sessionId);
   const events: string[] = [];
   let bridge: ReturnType<typeof attachKernelBridge>;
   let rpc: RpcClient;
@@ -202,7 +203,7 @@ describe('page.read_options through stdio and the workbench WS bridge', () => {
 });
 
 it('validates MCP separately from the workbench and never substitutes a cursor read or empty page on errors', async () => {
-  const server = workbench();
+  const server = workbench(() => state.sessionId);
   const client = new Client({ name: 'select-boundary', version: '1' });
   const sockets = new WebSocketServer({ server, path: '/kernel-ws' });
   const targets = ['A', 'B'].map(id => ({ id, title: id, type: 'page' }));

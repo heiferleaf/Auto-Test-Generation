@@ -97,12 +97,13 @@ function collectText(child: ChildProcess): { get: () => string } {
 export async function startWorkbench(opts: StartWorkbenchOpts): Promise<WorkbenchHandle> {
   const requested = asOptionalNumber(opts.port);
   // Keep the chosen identity across reconnects. An explicit new start performs a fresh discovery.
-  const known = new Map<number, string>();
+  const known = new Map<number, string | undefined>();
   const inspect = async (port: number): Promise<WorkbenchIdentity | undefined> => {
     if (opts.probe) return await opts.probe(port) ? {} : undefined;
     const identity = await readHealth(port);
     if (known.has(port) && known.get(port) !== identity?.sessionId) return;
-    if (identity?.sessionId) known.set(port, identity.sessionId);
+    // An explicitly selected legacy endpoint without an ID is distinct from an unprobed port.
+    if (identity) known.set(port, identity.sessionId);
     return identity;
   };
   const availability = (url: string) => {

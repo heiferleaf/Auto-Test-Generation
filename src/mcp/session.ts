@@ -35,6 +35,13 @@ export function createLiveSession(root = PROJECT_ROOT, options: { workbenchUrl?:
   };
   let starting: Promise<WorkbenchHandle> | undefined;
   let disposed = false;
+  // After an unexpected loss, an implicit RPC must not deliver a script to a different session.
+  let needsSelection = false;
+  const loseWorkbench = () => {
+    closeRpc();
+    workbench = undefined;
+    needsSelection = true;
+  };
   const requireLive = () => {
     if (disposed) throw new Error('MCP 会话已关闭');
   };
@@ -50,6 +57,7 @@ export function createLiveSession(root = PROJECT_ROOT, options: { workbenchUrl?:
     if (workbench?.reused && selected.reused && selected.url === workbench.url &&
         selected.sessionId && selected.sessionId === workbench.sessionId) return workbench;
     closeRpc();
+    needsSelection = false;
     return workbench = selected;
   };
   const ensureWorkbench = async (opts?: { port?: number; cdpPort?: number }): Promise<WorkbenchHandle> => {
@@ -65,10 +73,8 @@ export function createLiveSession(root = PROJECT_ROOT, options: { workbenchUrl?:
         try { process.kill(child.pid, 0); } // Existence only. Never signal a PID to stop a workbench.
         catch (error) { gone = (error as NodeJS.ErrnoException).code === 'ESRCH'; }
       }
-      if (gone) {
-        closeRpc();
-        workbench = undefined;
-      }
+      if (gone) loseWorkbench();
+      if (needsSelection && !opts) throw new Error('工作台会话已失联，请显式调用 workbench.start 后再继续');
       if (!workbench && !requested && !opts?.cdpPort && options.workbenchUrl) {
         workbench = { url: options.workbenchUrl, reused: true };
       }
@@ -81,7 +87,7 @@ export function createLiveSession(root = PROJECT_ROOT, options: { workbenchUrl?:
       // Explicit starts and the first RPC must not race to replace the same owned handle.
       starting = openWorkbench({ root, port, cdpPort: opts?.cdpPort ?? lastPort })
         .catch(error => {
-          if (sameBorrowedPort) { closeRpc(); workbench = undefined; }
+          if (sameBorrowedPort) loseWorkbench();
           throw error;
         })
         .finally(() => { starting = undefined; });
@@ -97,6 +103,9 @@ export function createLiveSession(root = PROJECT_ROOT, options: { workbenchUrl?:
   const connectWorkbench = async (handle: WorkbenchHandle) => {
     const identity = await handle.check?.();
     if (handle.check && !identity) throw new Error('工作台端口不可用或服务身份已更换，未发送请求');
+    if (handle.reused && handle.check && rpc?.isClosed && !identity?.sessionId) {
+      throw new Error('旧工作台连接已断开，无法核实原会话，请通过 workbench.start 重新选择');
+    }
     const assertCurrent = () => {
       requireLive();
       if (workbench !== handle) throw new Error('工作台已停止或已切换，请重新连接');
@@ -106,7 +115,7 @@ export function createLiveSession(root = PROJECT_ROOT, options: { workbenchUrl?:
     openingSocket = candidate;
     try {
       // A server may hand its port to another process between /health and the WS upgrade.
-      if (identity?.sessionId) {
+      if (identity) {
         const state = await candidate.call<{ sessionId?: string }>('session.state', [], 3000);
         if (state?.sessionId !== identity.sessionId) throw new Error('工作台会话身份已更换，请重新连接');
       }

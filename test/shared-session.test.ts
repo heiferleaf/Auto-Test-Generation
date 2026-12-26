@@ -34,11 +34,15 @@ async function harness(assets?: { html: string; js: string }) {
   vi.spyOn(adapter, 'captureRunScene').mockResolvedValue(Buffer.from('current failure scene'));
   vi.spyOn(adapter, 'locateVisual').mockResolvedValue({ x: 1, y: 2, width: 3, height: 4, visible: true, inViewport: true });
   const server = createServer((req, res) => {
-    if (req.url === '/health') { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify({ service: 'electron-auto-test', protocol: 1 })); }
+    if (req.url === '/health') {
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({ service: 'electron-auto-test', protocol: 1, sessionId: bridge.getState().sessionId }));
+    }
     else if (assets && req.url === '/') { res.setHeader('content-type', 'text/html; charset=utf-8'); res.end(assets.html); }
     else if (assets && req.url === '/app.js') { res.setHeader('content-type', 'text/javascript'); res.end(assets.js); }
     else { res.statusCode = 404; res.end(); }
-  }); const bridge = attachKernelBridge(server, 9222, adapter);
+  });
+  const bridge = attachKernelBridge(server, 9222, adapter);
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   cleanup.push(async () => { await bridge.close(); await new Promise<void>(resolve => server.close(() => resolve())); });
   const address = server.address() as { port: number };
