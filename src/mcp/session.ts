@@ -6,7 +6,7 @@ import type { InteractionEvent } from '../recorder/recorder';
 import type { Script } from '../types/step';
 import { launchOwnedTarget, runLaunchTarget, type OwnedTarget } from './launch-target';
 import { discoverWindowsApps } from './windows-discovery';
-import { startWorkbench, stopWorkbench, type WorkbenchHandle } from './workbench';
+import { PendingWorkbenchCleanup, startWorkbench, stopWorkbench, type WorkbenchHandle } from './workbench';
 import WebSocket from 'ws';
 import { RpcClient, type RpcSocket } from '../transport/rpc-client';
 import { WorkbenchAdapter } from './workbench-adapter';
@@ -36,23 +36,41 @@ export function createLiveSession(root = PROJECT_ROOT, options: { workbenchUrl?:
     openingSocket = undefined;
   };
   let starting: Promise<WorkbenchHandle> | undefined;
+  let disposal: Promise<void> | undefined;
+  let stoppingWorkbench: ReturnType<typeof stopWorkbench> | undefined;
+  let cleanupOnly = false;
   let disposed = false;
   // After an unexpected loss, an implicit RPC must not deliver a script to a different session.
   let needsSelection = false;
   const loseWorkbench = () => {
     closeRpc();
     workbench = undefined;
+    cleanupOnly = false;
     needsSelection = true;
   };
   const requireLive = () => {
     if (disposed) throw new Error('MCP 会话已关闭');
+    if (stoppingWorkbench) throw new Error('工作台正在停止，未发送请求。请等待停止结果后再连接');
+  };
+  const stopCurrent = (signal: 'SIGTERM' | 'SIGKILL' = 'SIGTERM') => {
+    if (stoppingWorkbench) return stoppingWorkbench;
+    const selected = workbench;
+    if (!selected || selected.reused) return stopWorkbench(selected);
+    closeRpc();
+    stoppingWorkbench = stopWorkbench(selected, signal)
+      .then(result => {
+        if (result.stopped && workbench === selected) loseWorkbench();
+        return result;
+      })
+      .finally(() => { stoppingWorkbench = undefined; });
+    return stoppingWorkbench;
   };
   const openWorkbench = async (opts: Parameters<typeof startWorkbench>[0]): Promise<WorkbenchHandle> => {
     requireLive();
     const selected = await startWorkbench(opts);
-    // EOF can arrive while the new process is still announcing its port.
+    // Disposal waits for this acquisition and reclaims any late child itself.
     if (disposed) {
-      if (!selected.reused) stopWorkbench(selected);
+      if (!selected.reused) workbench = selected;
       requireLive();
     }
     // An upgraded socket to A can outlive the HTTP listener when B takes its address.
@@ -76,6 +94,7 @@ export function createLiveSession(root = PROJECT_ROOT, options: { workbenchUrl?:
         catch (error) { gone = (error as NodeJS.ErrnoException).code === 'ESRCH'; }
       }
       if (gone) loseWorkbench();
+      if (cleanupOnly) throw new Error('上一次启动的工作台退出未确认，请先调用 workbench.stop');
       if (needsSelection && !opts) throw new Error('工作台会话已失联，请显式调用 workbench.start 后再继续');
       if (!workbench && !requested && !opts?.cdpPort && options.workbenchUrl) {
         workbench = { url: options.workbenchUrl, reused: true };
@@ -89,7 +108,11 @@ export function createLiveSession(root = PROJECT_ROOT, options: { workbenchUrl?:
       // Explicit starts and the first RPC must not race to replace the same owned handle.
       starting = openWorkbench({ root, port, cdpPort: opts?.cdpPort ?? lastPort })
         .catch(error => {
-          if (sameBorrowedPort) loseWorkbench();
+          if (error instanceof PendingWorkbenchCleanup) {
+            closeRpc();
+            workbench = error.handle;
+            cleanupOnly = true;
+          } else if (sameBorrowedPort && workbench?.reused) loseWorkbench();
           throw error;
         })
         .finally(() => { starting = undefined; });
@@ -194,22 +217,38 @@ export function createLiveSession(root = PROJECT_ROOT, options: { workbenchUrl?:
     },
     async stopWorkbench() {
       if (starting) throw new Error('工作台正在启动，请等待启动完成后再停止');
-      closeRpc();
-      const result = stopWorkbench(workbench);
-      if (result.stopped) workbench = undefined;
-      return result;
+      return stopCurrent();
     },
     async loadScript(raw: unknown): Promise<Script> {
       const script = parseLoadScriptArg(raw);
       await (await getRpc()).call('loadScript', [script]);
       return script;
     },
-    async dispose() {
-      if (disposed) return;
+    dispose() {
+      if (disposal) return disposal;
       disposed = true;
       closeRpc();
-      if (workbench && !workbench.reused) stopWorkbench(workbench);
-      workbench = undefined;
+      disposal = (async () => {
+        if (starting) await starting.catch(() => undefined);
+        if (!workbench || workbench.reused) {
+          workbench = undefined;
+          return;
+        }
+        // Only EOF permits escalation, and only on the original owned child.
+        const owned = workbench;
+        // A stop retried by the owner can already be in flight after a failed launch.
+        // Await that precise signal before deciding whether to escalate.
+        const result = await (stoppingWorkbench ?? (cleanupOnly ? undefined : stopCurrent()));
+        if (!result?.stopped && workbench === owned && !(await stopCurrent('SIGKILL')).stopped) {
+          process.stderr.write('工作台进程退出仍未确认，保留原句柄以便重新清理。\n');
+          // A failing OS stop must not keep the stdio server alive indefinitely.
+          owned.child?.unref();
+          for (const pipe of [owned.child?.stdout, owned.child?.stderr]) {
+            if (pipe && 'unref' in pipe && typeof pipe.unref === 'function') pipe.unref();
+          }
+        }
+      })().finally(() => { if (workbench && !workbench.reused) disposal = undefined; });
+      return disposal;
     },
   };
   return deps;

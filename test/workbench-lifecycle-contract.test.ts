@@ -1,4 +1,4 @@
-import { once } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import { createServer, get } from 'node:http';
 import { createServer as createTcpServer, type AddressInfo, type Socket } from 'node:net';
 import { describe, expect, it, vi } from 'vitest';
@@ -143,8 +143,12 @@ describe('workbench identity and termination', () => {
       expect(await findExistingWorkbench(undefined, port, port)).toContain(String(port));
     } finally { await new Promise<void>(resolve => server.close(() => resolve())); }
   });
-  it('does not report a successful stop when the owned process refuses termination', () => {
-    const child = { kill: vi.fn(() => false), exitCode: null } as unknown as ChildProcess;
-    expect(stopWorkbench({ url: 'http://controlled/', child })).toMatchObject({ stopped: false });
+  it('does not report a successful stop when the owned process refuses termination', async () => {
+    const child = Object.assign(new EventEmitter(), {
+      kill: vi.fn(() => false), exitCode: null, signalCode: null, pid: 2_000_000_000,
+    });
+    expect(await stopWorkbench({ url: 'http://controlled/', child: child as unknown as ChildProcess }))
+      .toMatchObject({ stopped: false });
+    expect(child.kill).toHaveBeenCalledTimes(1);
   });
 });

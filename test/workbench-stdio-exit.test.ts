@@ -88,11 +88,12 @@ function delayedWorkbench(port: number, reused: boolean) {
     // the same endpoint and no release may report that it stopped the server.
     const health = await fetch(url(port) + 'health', { signal: AbortSignal.timeout(1500) });
     expect(await health.json()).toMatchObject({ service: 'electron-auto-test', protocol: 1, port });
-    vi.mocked(stopWorkbench).mock.calls.forEach(([handle], i) => {
+    const stops = vi.mocked(stopWorkbench).mock;
+    for (const [i, [handle]] of stops.calls.entries()) {
       if (handle?.url === url(port)) {
-        expect(vi.mocked(stopWorkbench).mock.results[i].value).toMatchObject({ stopped: false });
+        expect(await stops.results[i].value).toMatchObject({ stopped: false });
       }
-    });
+    }
   }
   async function checkClosed() {
     const starts = instances.length;
@@ -137,6 +138,18 @@ function expectStarted(reply: Reply, port: number) {
   if (reply.ok) expect(Number(new URL((reply.data as { url: string }).url).port)).toBe(port);
 }
 
+function observeStop(request: Promise<Reply>) {
+  let received: Reply | undefined;
+  const reply = request.then(result => { received = result; return result; });
+  function expectPendingOrRefused() {
+    // No process handle has reached this session yet. A later cleanup on
+    // release must not make an early success receipt look legitimate.
+    if (received?.ok) expect.soft(received.data).toMatchObject({ stopped: false });
+    else if (received) expect.soft(received.error.trim()).not.toBe('');
+  }
+  return { reply, expectPendingOrRefused };
+}
+
 describe('late workbench startup during MCP session disposal', () => {
   it.each([
     { path: 'workbench.start', reused: false },
@@ -173,28 +186,35 @@ describe('late workbench startup during MCP session disposal', () => {
 });
 
 describe('one current workbench per MCP session', () => {
-  it('matches HTTP port 80 to the owned workbench with either spelling of the default port', async () => {
+  it.each(['http://127.0.0.1/', 'http://127.0.0.1:80/'])('rejects port 81 and keeps the owned default port at %s', async url => {
     const network = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Unexpected real HTTP probe'));
+    const child = ownedChild(0);
+    const launch = vi.mocked(startWorkbench).mockClear().mockResolvedValue({
+      url, reused: false, child: child as unknown as ChildProcess,
+    });
+    const session = createLiveSession();
+    const start = (port: number) => dispatchTool('workbench.start', { port }, session);
+    async function expectDefaultPort() {
+      const reply = await start(80);
+      expect(reply).toMatchObject({ ok: true, data: { url: expect.any(String) } });
+      if (reply.ok) expect(new URL((reply.data as { url: string }).url).href).toBe('http://127.0.0.1/');
+    }
     try {
-      for (const url of ['http://127.0.0.1/', 'http://127.0.0.1:80/']) {
-        const child = ownedChild(0);
-        const launch = vi.mocked(startWorkbench).mockClear().mockResolvedValue({
-          url, reused: false, child: child as unknown as ChildProcess,
-        });
-        const session = createLiveSession();
-        try {
-          for (let attempt = 0; attempt < 2; attempt++) {
-            const reply = await dispatchTool('workbench.start', { port: 80 }, session);
-            expect(reply).toMatchObject({ ok: true, data: { url: expect.any(String) } });
-            if (reply.ok) expect(new URL((reply.data as { url: string }).url).href).toBe('http://127.0.0.1/');
-          }
-          expect(launch).toHaveBeenCalledTimes(1);
-          expect(launch).toHaveBeenCalledWith(expect.objectContaining({ port: 80 }));
-          expect(child.kill).not.toHaveBeenCalled();
-        } finally { await session.dispose(); }
-        expect(child.kill).toHaveBeenCalledTimes(1);
-      }
-    } finally { network.mockRestore(); }
+      await expectDefaultPort();
+      const rejected = await start(81);
+      expect(rejected.ok).toBe(false);
+      if (!rejected.ok) expect(rejected.error).toMatch(/端口|工作台|冲突|port|workbench|conflict/i);
+      await expectDefaultPort();
+      expect(launch).toHaveBeenCalledTimes(1);
+      expect(launch).toHaveBeenCalledWith(expect.objectContaining({ port: 80 }));
+      expect(child.kill).not.toHaveBeenCalled();
+      expect(child.exitCode).toBeNull();
+    } finally {
+      try { await session.dispose(); }
+      finally { network.mockRestore(); }
+    }
+    expect(child.kill).toHaveBeenCalledTimes(1);
+    expect(child.exitCode).toBe(0);
   });
 
   it.each([false, true])('shares concurrent explicit starts on the same port (reused=%s)', async reused => {
@@ -270,10 +290,11 @@ describe('one current workbench per MCP session', () => {
     await exercise(false, async f => {
       const starting = f.start();
       await f.started();
-      const stopping = f.stop();
+      const stopping = observeStop(f.stop());
       await setImmediate();
+      stopping.expectPendingOrRefused();
       f.release();
-      const [start, stop] = await Promise.all([starting, stopping]);
+      const [start, stop] = await Promise.all([starting, stopping.reply]);
       expect(f.instances).toHaveLength(1);
       if (stop.ok && (stop.data as { stopped: boolean }).stopped) {
         await f.checkOwnership();
@@ -298,12 +319,14 @@ describe('one current workbench per MCP session', () => {
       await f.started();
       const implicit = f.connect();
       const samePort = f.start();
-      const stop = f.stop();
+      const stop = observeStop(f.stop());
       await setImmediate();
+      stop.expectPendingOrRefused();
       const disposal = f.session.dispose();
       await setImmediate();
+      stop.expectPendingOrRefused();
       f.release();
-      const [, , , stopReply] = await Promise.all([explicit, implicit, samePort, stop, disposal]);
+      const [, , , stopReply] = await Promise.all([explicit, implicit, samePort, stop.reply, disposal]);
       expect(probe.rpc).not.toHaveBeenCalled();
       expect(f.instances).toHaveLength(1);
       if (reused && stopReply.ok) expect(stopReply.data).toMatchObject({ stopped: false });

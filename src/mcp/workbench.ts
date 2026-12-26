@@ -17,6 +17,13 @@ export type WorkbenchHandle = {
   sessionId?: string;
 };
 
+/** Failed launches have no usable address, but the session still owns the child. */
+export class PendingWorkbenchCleanup extends Error {
+  constructor(message: string, readonly handle: WorkbenchHandle) {
+    super(message);
+  }
+}
+
 export type StartWorkbenchOpts = {
   root: string;
   port?: unknown;
@@ -147,20 +154,45 @@ export async function startWorkbench(opts: StartWorkbenchOpts): Promise<Workbenc
     }
     await new Promise((r) => setTimeout(r, 150));
   }
-  stopWorkbench({ child, url: '' });
+  const pending = { child, url: '' };
+  const result = await stopWorkbench(pending);
+  if (!result.stopped) {
+    throw new PendingWorkbenchCleanup('工作台启动超时且退出未确认，请先调用 workbench.stop 再重新启动', pending);
+  }
   throw new Error(`工作台未在超时内打印 URL。输出: ${buf.get().slice(-800)}`);
 }
 
-export function stopWorkbench(handle: WorkbenchHandle | undefined): { stopped: boolean; url?: string; reused?: boolean } {
+type StopReceipt = { stopped: boolean; url?: string; reused?: boolean };
+
+export async function stopWorkbench(
+  handle: WorkbenchHandle | undefined, signal: 'SIGTERM' | 'SIGKILL' = 'SIGTERM',
+): Promise<StopReceipt> {
   if (!handle) return { stopped: false };
   if (handle.reused || !handle.child) {
     return { stopped: false, url: handle.url, reused: true };
   }
-  try {
-    if (handle.child.exitCode !== null) return { stopped: true, url: handle.url };
-    // Windows uses spawn's retained handle. Node's job closes its non-detached children on exit.
-    return { stopped: handle.child.kill(), url: handle.url };
-  } catch {
-    return { stopped: false, url: handle.url };
-  }
+  const { child, url } = handle;
+  const exited = () => child.exitCode != null || child.signalCode != null;
+  if (exited()) return { stopped: true, url };
+
+  // A successfully sent signal is not an exit receipt. Listen before signalling,
+  // and use only the retained child handle, even when the port has a new owner.
+  return new Promise(resolve => {
+    const finish = (stopped: boolean) => {
+      clearTimeout(deadline);
+      child.off('exit', onExit);
+      child.off('error', onError);
+      resolve({ stopped, url });
+    };
+    const onExit = () => finish(true);
+    const onError = () => finish(exited());
+    const deadline = setTimeout(onError, 2000);
+    child.once('exit', onExit);
+    child.once('error', onError);
+    try {
+      if (!child.kill(signal)) onError();
+    } catch {
+      onError();
+    }
+  });
 }
