@@ -1,23 +1,38 @@
 import type { Locator } from '../types/step';
+import { REQUIRE_VISIBLE_FRAME_HOSTS } from './frame-hit-point';
 import { elementOperationSource } from './dom-query';
 
 /** Keep the edit inside the selected renderer even when another WebContents owns keyboard input. */
 export function nativeFillSource(locator: Locator, value: string): string {
-  return elementOperationSource(locator, `
+  const lookup = elementOperationSource(locator, 'return { el, visibleOf, nameOf };', {
+    modalScope: true, requireUnique: true, visibleOnly: true, strictIdentity: true, intersectXPath: true,
+  });
+  return `(() => {
+    const resolve = () => ${lookup};
+    const { el, visibleOf, nameOf } = resolve();
     if (!el || !visibleOf(el)) throw new Error('FILL: 未找到可见的编辑控件');
     const value = ${JSON.stringify(value)};
     const doc = el.ownerDocument;
-    const field = el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement;
+    // A form moved into another document retains the prototypes of its original window.
+    const input = el.localName === 'input';
+    const field = input || el.localName === 'textarea';
+    const form = field ? el.form : null;
+    const identity = () => JSON.stringify([el.type, el.getAttribute('name'), el.getAttribute('data-testid'), nameOf(el) || el.placeholder]);
+    const original = identity();
     const editable = () => {
+      ${REQUIRE_VISIBLE_FRAME_HOSTS}
       if (!el.isConnected || !visibleOf(el) || el.editContext || el.matches(':disabled') || el.readOnly) return false;
       for (let parent = el; parent; parent = parent.parentElement || parent.getRootNode().host) {
         if (parent.matches('[aria-disabled="true" i],[aria-readonly="true" i]')) return false;
       }
-      if (el instanceof HTMLInputElement && /^(hidden|file|checkbox|radio|button|submit|reset|image)$/.test(el.type)) return false;
+      if (field && el.form !== form) return false;
+      if (input && /^(hidden|file|checkbox|radio|button|submit|reset|image)$/.test(el.type)) return false;
       return field || el.isContentEditable;
     };
     if (!editable()) throw new Error('FILL: 目标不可编辑或为只读');
-    const focused = () => el.getRootNode().activeElement === el && editable();
+    // Both focus and beforeinput run application callbacks. Even an attached,
+    // focused element can have been rebound to another row in the meantime.
+    const focused = () => el.getRootNode().activeElement === el && editable() && original === identity() && resolve().el === el;
     el.focus();
     if (!focused()) throw new Error('FILL: 焦点或编辑对象已变化');
     const selectContents = () => {
@@ -33,9 +48,9 @@ export function nativeFillSource(locator: Locator, value: string): string {
       bubbles: true, composed: true, cancelable: true, inputType, data: value === '' ? null : value,
     });
     if (!el.dispatchEvent(event)) throw new Error('FILL: 应用取消输入');
-    if (!focused()) throw new Error('FILL: 应用已切换编辑对象');
+    if (!focused()) throw new Error('FILL: 输入前编辑对象的身份或焦点已变化');
     if (field) {
-      const prototype = el instanceof HTMLInputElement ? HTMLInputElement.prototype : HTMLTextAreaElement.prototype;
+      const prototype = input ? HTMLInputElement.prototype : HTMLTextAreaElement.prototype;
       Object.getOwnPropertyDescriptor(prototype, 'value').set.call(el, value);
       el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType, data: event.data }));
       el.dispatchEvent(new Event('change', { bubbles: true }));
@@ -76,5 +91,5 @@ export function nativeFillSource(locator: Locator, value: string): string {
       }
       if (!el.isConnected || actual !== value) throw new Error('FILL: 输入已派发，目标最终内容与期望不符，未重试');
     });
-  `, { modalScope: true, requireUnique: true, visibleSemanticOnly: true });
+  })()`;
 }

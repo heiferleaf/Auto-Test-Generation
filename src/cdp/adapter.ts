@@ -30,6 +30,7 @@ import {
   resolveImageLocator,
   locatorToSelector,
   clickOnPage,
+  hoverOnPage,
   withClickOnPage,
   type ClickAttempt,
   fillOnPage,
@@ -41,11 +42,13 @@ import { hasLongExactCaption } from './long-caption';
 import { frameResolver } from './frame-target';
 import { assertEmbeddedAccess } from './embedded-frames';
 import { RecordingFrames } from './recording-frames';
-import { elementOperationSource, hasExactClickSubject, hasRecordedButtonPosition, readElementSource, textConditionSource, textObservationSource } from './dom-query';
+import { hasExactClickSubject, hasRecordedButtonPosition, readElementSource, SNAPSHOT_COLLECT, textConditionSource, textObservationSource } from './dom-query';
 import { textConditionResult, type TextRequest, type TextObservation } from './text-observation';
 import { nativeClickPointReader, nativeClickSubjectSource } from './native-click';
+import { REQUIRE_VISIBLE_FRAME_HOSTS } from './frame-hit-point';
 import { captureFrameViewport } from './frame-screenshot';
-import { bindGuestOperation } from './guest-owner';
+import { bindGuestOperation, guestScope } from './guest-owner';
+import { nativeFillSource } from './native-fill';
 import { nativeSelectSource, nativeOptionsSource } from './native-select';
 import type { RestoreWindowRequest, WindowState } from './window-restore';
 import { restoreNativeWindow } from './native-window';
@@ -598,7 +601,9 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
       return;
     }
     if (entry.target instanceof WebviewCdpTarget) {
-      await entry.target.clickWithPointReader(nativeClickPointReader(loc), hasRecordedButtonPosition(loc));
+      const scope = await guestScope(entry);
+      const source = nativeClickPointReader(loc);
+      await entry.target.clickWithPointReader(scope?.bind(source) ?? source, hasRecordedButtonPosition(loc), scope?.verify);
       return;
     }
     const sel = locatorToSelector(loc);
@@ -615,7 +620,7 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
       return;
     }
     if (entry.target instanceof WebviewCdpTarget) {
-      await entry.target.fill(loc, value);
+      await this.evaluateAction(await bindGuestOperation(entry, nativeFillSource(loc, value)), entry);
       return;
     }
     const sel = locatorToSelector(loc);
@@ -638,31 +643,30 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
     const entry = this.operationEntry();
     if (entry.frame) await assertEmbeddedAccess(entry.frame);
     if (entry.page) return selectFileOnPage(entry.frame ?? entry.page, locator, files, stepTargetVerifier(this));
-    if (entry.target instanceof WebviewCdpTarget) return entry.target.selectFile(locator, files);
+    if (entry.target instanceof WebviewCdpTarget) return entry.target.selectFile(locator, files, await guestScope(entry));
     throw new CdpError('SELECT_FILE', '该界面不支持直接选择文件');
   }
 
   async hover(loc: Locator): Promise<void> {
-    await this.evaluateAction(elementOperationSource(loc, `
-      if (!el) throw new Error('HOVER: 未找到元素');
-      el.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
-      // A tooltip or a confirmation dialog may appear synchronously during mouseover.
-      (${MODAL_SCOPE_SOURCE})(document).require(el);
-      if (!el.isConnected) throw new Error('HOVER: 悬停对象已变化');
-      el.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
-    `, { modalScope: true, requireUnique: true, visibleSemanticOnly: true, intersectXPath: true }));
+    const entry = this.operationEntry();
+    if (entry.page) {
+      if (entry.frame) await assertEmbeddedAccess(entry.frame);
+      return hoverOnPage(entry.frame ?? entry.page, loc, stepTargetVerifier(this));
+    }
+    if (entry.target instanceof WebviewCdpTarget) return entry.target.hover(loc, await guestScope(entry));
+    throw new CdpError('HOVER', '该界面不支持真实鼠标悬停');
   }
 
   async wait(opts: { text?: string; durationMs?: number }): Promise<void> {
     if (opts.text !== undefined) {
-      const target = this.currentTarget();
+      const entry = this.operationEntry();
       const timeout = opts.durationMs ?? DEFAULT_WAIT_UNTIL_TIMEOUT_MS;
       const deadline = Date.now() + timeout;
       // Observe rendered page text once per poll. Hidden elements can expose their raw text through innerText.
       const check = textConditionSource(opts.text);
       const interval = Math.min(200, Math.max(1, Math.floor(timeout / 2)));
       do {
-        const result = textConditionResult(await target.evaluate(check));
+        const result = textConditionResult(await entry.target.evaluate(await bindGuestOperation(entry, check)));
         const verifyTarget = stepTargetVerifier(this);
         if (verifyTarget) await verifyTarget();
         const remaining = deadline - Date.now();
@@ -684,11 +688,21 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
 
   async eval(code: string): Promise<unknown> {
     // 以表达式求值语义执行，贴合 assertion 的 expr 用法。
-    return this.currentTarget().evaluate(`(() => (${code}))()`);
+    const entry = this.operationEntry();
+    return entry.target.evaluate(await bindGuestOperation(entry, `(() => (${code}))()`));
   }
 
   async snapshot(): Promise<SerializedNode[]> {
-    return this.currentTarget().snapshot();
+    const entry = this.operationEntry();
+    const scope = await guestScope(entry);
+    if (entry.frame) {
+      // A modal affects actionability, but only a hidden host makes its frame unreadable.
+      return entry.target.evaluate<SerializedNode[]>(`(() => { ${REQUIRE_VISIBLE_FRAME_HOSTS} return (${SNAPSHOT_COLLECT}); })()`);
+    }
+    if (!scope) return entry.target.snapshot();
+    const nodes = await entry.target.evaluate<SerializedNode[]>(scope.bind(SNAPSHOT_COLLECT));
+    await scope.verify();
+    return nodes;
   }
 
   async restoreWindow({ targetId, maximize = false }: RestoreWindowRequest): Promise<WindowState> {
@@ -718,30 +732,35 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
   }
 
   async readText({ targetId, locator }: TextRequest): Promise<TextObservation> {
-    const { target } = this.operationEntry(targetId);
-    const result = await target.evaluate<TextObservation | { readError: string }>(textObservationSource(locator));
+    const entry = this.operationEntry(targetId);
+    const source = await bindGuestOperation(entry, textObservationSource(locator));
+    const result = await entry.target.evaluate<TextObservation | { readError: string }>(source);
     if (result && 'readError' in result) throw new CdpError('CDP_READ_TEXT', result.readError);
     return result;
   }
 
   /** 整页/子树可读文本。转发给当前 CdpTarget，取不到返回 null（不抛）。 */
   async pageText(selector?: string): Promise<string | null> {
-    const target = this.currentTarget();
-    if (typeof target.pageText !== 'function') return null;
-    return target.pageText(selector);
+    const entry = this.operationEntry();
+    if (typeof entry.target.pageText !== 'function') return null;
+    const scope = await guestScope(entry);
+    const text = await entry.target.pageText(selector);
+    if (scope) await scope.verify();
+    return text;
   }
 
   snapshotTarget(id: string): Promise<SerializedNode[]> {
     this.selectTarget(id);
     // Capture the renderer synchronously, before another client can move the observation cursor.
-    return this.currentTarget().snapshot();
+    return this.snapshot();
   }
 
   readonly completeElementQuery = true;
 
   /** Return serializable current element state; both page and webview use the same DOM query. */
   async query(loc: Locator): Promise<unknown> {
-    return this.currentTarget().evaluate(readElementSource(loc));
+    const entry = this.operationEntry();
+    return entry.target.evaluate(await bindGuestOperation(entry, readElementSource(loc)));
   }
 
   /**
@@ -1192,6 +1211,7 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
     }
     // A host capture contains its embedded surfaces, including temporary paint inside native guests.
     return this.withScreenshotTransaction(async () => {
+      const scope = guest && await guestScope(entry);
       try {
         if (o.highlight) {
           const loc = o.highlight;
@@ -1209,6 +1229,7 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
           }
         }
         const png = page ? await this.pagePixels(page, entry.frame, o, purpose !== 'requested') : await guest!.captureViewport(o);
+        if (scope) await scope.verify();
         // The application can switch records while a capture is queued or painted.
         const verifyTarget = stepTargetVerifier(this);
         if (verifyTarget) await verifyTarget();
@@ -1300,10 +1321,14 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
 
   /** 视觉定位：从当前 renderer 读取实际 rect/可见性与视口，和条件查询共用定位语义。 */
   async locateVisual(loc: Locator): Promise<VisualRect> {
-    // Use the same read-only locator semantics as assertions, including the recorder's CSS fallback.
-    const state = await this.currentTarget().evaluate<{
+    // Older recordings used the test id as a display name. Keep both structural clues for the
+    // preview without treating that duplicate as an accessible name or relaxing action matching.
+    const visual = loc.css && loc.testId && loc.testId === loc.name && !loc.textExact && !loc.text && !loc.xpath
+      ? { ...loc, name: undefined } : loc;
+    const entry = this.operationEntry();
+    const state = await entry.target.evaluate<{
       node: SerializedNode | null; w: number; h: number; dpr: number;
-    }>(`(() => ({ node: (${readElementSource(loc)}), w: window.innerWidth, h: window.innerHeight, dpr: window.devicePixelRatio || 1 }))()`);
+    }>(await bindGuestOperation(entry, `(() => { ${REQUIRE_VISIBLE_FRAME_HOSTS} return { node: (${readElementSource(visual)}), w: window.innerWidth, h: window.innerHeight, dpr: window.devicePixelRatio || 1 }; })()`));
     const box = state.node?.rect;
     if (!box) {
       return { x: 0, y: 0, width: 0, height: 0, visible: false, inViewport: false };

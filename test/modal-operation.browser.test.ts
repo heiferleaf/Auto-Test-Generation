@@ -54,7 +54,9 @@ describe.runIf(process.env.GENERIC_OBSERVATION_LIVE === '1')('原生模态框打
       document.getElementById('close')!.onclick = () => panel.close();
       for (const type of ['input', 'change', 'pointerdown', 'click']) {
         document.addEventListener(type, event => {
-          document.querySelector('output')!.append((event.target as Element).id + ':' + type + '\n');
+          const target = event.target as Element;
+          const value = target instanceof HTMLSelectElement && (type === 'input' || type === 'change') ? '=' + target.value : '';
+          document.querySelector('output')!.append(target.id + ':' + type + value + '\n');
         }, true);
       }
       const save = document.getElementById('cart-send')!;
@@ -134,14 +136,22 @@ describe.runIf(process.env.GENERIC_OBSERVATION_LIVE === '1')('原生模态框打
 
   it('仅提交弹窗内的同名按钮，返回后才允许修改购物车', async () => {
     await mount();
+    const shippingAndClicks = (events: string[]) => events.filter(event =>
+      /-ship:(input|change)/.test(event) || /^(quick-send|cart-send|close):click$/.test(event));
+    const quickEvents = ['quick-ship:input=air', 'quick-ship:change=air', 'quick-send:click'];
     const [note, ship] = actions('quick');
     const result = await execute([note, { ...ship, locator: { role: 'combobox', name: '配送' } }, confirm]);
     expect.soft(result, JSON.stringify(result)).toMatchObject({ ok: true });
     const quick = await state();
     expect(quick).toMatchObject({ open: true, modal: true, openChanges: 1, fields: ['old', 'road', 'gift', 'air'], orders: ['quick-send/gift/air'] });
     expect(quick.events.some(event => event.startsWith('cart'))).toBe(false);
+    expect(shippingAndClicks(quick.events)).toEqual(quickEvents);
     expect(await execute([close, ...background])).toMatchObject({ ok: true });
-    expect(await state()).toMatchObject({
+    const cart = await state();
+    expect(shippingAndClicks(cart.events)).toEqual([
+      ...quickEvents, 'close:click', 'cart-ship:input=air', 'cart-ship:change=air', 'cart-send:click',
+    ]);
+    expect(cart).toMatchObject({
       open: false, modal: false, openChanges: 2, fields: ['gift', 'air', 'gift', 'air'], orders: ['quick-send/gift/air', 'cart-send/gift/air'],
     });
   }, 30_000);
@@ -308,14 +318,41 @@ describe.runIf(process.env.GENERIC_OBSERVATION_LIVE === '1')('原生模态框打
   }, 30_000);
 
   it('mouseover 打开模态框后不再向背景补发 mouseenter', async () => {
-    await mount('deferred');
-    await session.page.evaluate(() => {
-      const button = document.getElementById('cart-send')!;
-      button.onmouseover = () => document.querySelector('dialog')!.showModal();
-      button.onmouseenter = () => document.querySelector('output')!.append('cart:mouseenter\n');
-    });
+    const { page } = session;
+    async function prepare() {
+      await mount('deferred');
+      return page.evaluate(() => {
+        const button = document.getElementById('cart-send')!;
+        const output = document.querySelector('output')!;
+        const record = (event: Event) => {
+          const source = event.isTrusted ? 'trusted' : 'synthetic';
+          output.append(`${(event.target as Element).id}:${event.type}:${source}\n`);
+        };
+        document.addEventListener('mousedown', record, true);
+        for (const target of document.querySelectorAll('button')) {
+          for (const type of ['pointerover', 'pointerenter', 'mouseover', 'mouseenter', 'pointermove', 'mousemove']) {
+            target.addEventListener(type, record);
+          }
+        }
+        button.onmouseover = () => document.querySelector('dialog')!.showModal();
+        const rect = button.getBoundingClientRect();
+        return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
+      });
+    }
+
+    // A single native move can finish dispatching mouseenter even after mouseover opens the dialog.
+    const { x, y } = await prepare();
+    await page.mouse.move(x, y);
+    const native = await state();
+    expect(native).toEqual({ ...untouched, events: expect.arrayContaining(['cart:hover', 'cart-send:mouseover:trusted']) });
+    expect(native.events).toEqual([...new Set(native.events)]);
+    for (const event of native.events) {
+      expect(event).toMatch(/^(cart:hover|cart-send:(pointerover|pointerenter|mouseover|mouseenter|pointermove|mousemove):trusted)$/);
+    }
+
+    await prepare();
     const result = await execute([hover, close]);
-    expect.soft(await state()).toEqual({ ...untouched, events: ['cart:hover'] });
+    expect.soft(await state()).toEqual(native);
     await checkRejection(result, blocked, hover);
     expect(result).not.toHaveProperty('progress.close');
   }, 30_000);

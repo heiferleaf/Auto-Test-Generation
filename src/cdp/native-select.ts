@@ -42,13 +42,18 @@ function withNativeSelect(locator: Locator, operation: string): string {
     if (el.tagName !== 'SELECT') throw new Error('SELECT: 仅支持原生 select，自定义下拉请使用其实际操作步骤');
     if (el.hasAttribute('multiple')) throw new Error('SELECT: 当前步骤不支持原生多选 multiple');
     if (!visibleWithStyles(el, null, true)) throw new Error('SELECT: 控件不可见 visible=false');
-    for (let view = window; view !== view.top; view = view.parent) {
+    // Hosts can replace window.parent with a message proxy. Follow the owning DOM instead.
+    let view = window;
+    for (let depth = 0; view !== view.top; depth++) {
       const owner = view.frameElement;
       if (!owner) throw new Error('SELECT: 无法核实跨域子页面的宿主，未执行操作');
       if (!view.innerWidth || !view.innerHeight || !visibleWithStyles(owner, null, true) ||
           owner.checkVisibility?.({ checkOpacity: true, checkVisibilityCSS: true }) === false) {
         throw new Error('SELECT: 所在子页面不可见');
       }
+      const next = owner.ownerDocument.defaultView;
+      if (!next || next === view || depth >= 32) throw new Error('SELECT: 无法确认子页面归属');
+      view = next;
     }
     let disabled = el.matches(':disabled');
     for (let node = el; node && !disabled; node = node.assignedSlot || node.parentElement || node.getRootNode().host) {

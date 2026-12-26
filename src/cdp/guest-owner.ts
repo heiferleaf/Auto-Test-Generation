@@ -1,13 +1,15 @@
 import type { Page } from 'playwright';
 import { MODAL_SCOPE_SOURCE } from './modal-scope';
+import { GUEST_NAVIGATION } from './guest-document';
+import { REQUIRE_VISIBLE_FRAME_HOSTS } from './frame-hit-point';
 import type { TargetEntry } from './targets';
 
 // Electron gives the guest a separate renderer. Its own layout boxes can remain
 // visible after the embedding element was hidden or blocked by a host dialog.
-const navigationId = 'window.navigation?.currentEntry?.id';
+const navigationId = GUEST_NAVIGATION;
 type Probe = { done: Promise<void>; expired: boolean };
 const pending = new WeakMap<Page, Probe>();
-const unavailable = '无法确认内嵌页面的可见宿主，未执行操作';
+const unavailable = '内嵌页面的宿主不可见或无法确认，未执行操作';
 
 function inspectHost(id: string): string {
   return `(async () => {
@@ -60,16 +62,32 @@ async function verifyOwner(host: Page, id: string): Promise<void> {
   } finally { clearTimeout(timer); }
 }
 
+export type GuestScope = { bind(source: string): string; verify(): Promise<void> };
+
 /** Confirm this exact guest and recheck navigation in the same turn as the operation. */
-export async function bindGuestOperation(entry: TargetEntry, source: string): Promise<string> {
+export async function guestScope(entry: TargetEntry): Promise<GuestScope | undefined> {
   const host = entry.guestHost;
-  if (host === undefined) return source;
+  if (host === undefined) return;
   if (!host || host.isClosed()) throw new Error(unavailable);
   const id = await entry.target.evaluate<unknown>(navigationId);
   if (typeof id !== 'string' || !id) throw new Error(unavailable);
   await verifyOwner(host, id);
-  return `(() => {
+  const bind = (source: string) => `(() => {
     if (${navigationId} !== ${JSON.stringify(id)}) throw new Error('内嵌页面已变化，未执行操作');
     return ${source};
   })()`;
+  return { bind, verify: () => verifyOwner(host, id) };
+}
+
+export async function bindGuestOperation(entry: TargetEntry, source: string): Promise<string> {
+  // Direct access to a same-origin frame still works when the parent hides or blocks it.
+  // Read the receipt in the same renderer turn as the host check.
+  if (entry.frame) return `(() => {
+    const owner = window.frameElement;
+    if (!owner) throw new Error('内嵌页面的宿主不可见，未执行操作');
+    ${REQUIRE_VISIBLE_FRAME_HOSTS}
+    (${MODAL_SCOPE_SOURCE})(owner.ownerDocument).require(owner);
+    return ${source};
+  })()`;
+  return (await guestScope(entry))?.bind(source) ?? source;
 }

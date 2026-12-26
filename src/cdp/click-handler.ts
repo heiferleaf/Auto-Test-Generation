@@ -116,7 +116,7 @@ export async function acquireClickSubject<T>(read: () => Promise<T | null>, wait
     const subject = await read();
     if (subject !== null) return subject;
     const remaining = deadline - performance.now();
-    if (remaining <= 0) throw new Error('CLICK: 无法在指定范围内确认可见的点击对象');
+    if (remaining <= 0) throw new Error('CLICK: 未找到在指定范围内同时符合条件的可见点击对象');
     await new Promise(resolve => setTimeout(resolve, Math.min(100, remaining)));
   }
 }
@@ -129,15 +129,35 @@ export class UnconfirmedClickError extends UnconfirmedActionError {
   }
 }
 
-/** Moving can expose a different action under the pointer. Only a stable, still-owned point may be pressed. */
+function samePoint(a: ClickPoint, b: ClickPoint): boolean {
+  return a.x === b.x && a.y === b.y && a.offsetX === b.offsetX && a.offsetY === b.offsetY;
+}
+
+/** A toolbar can move its own button or expose a different child under the cursor.
+ * Recheck the original subject without sending input until its position settles.
+ */
 export async function hoverOwnedPoint(read: () => Promise<ClickPoint>, move: (p: ClickPoint) => Promise<void>): Promise<ClickPoint> {
-  let before = await read();
-  // A hover toolbar can reveal a child at the center while leaving an exposed corner on the parent.
-  for (let moveCount = 0; moveCount < 2; moveCount++) {
-    await move(before);
-    const after = await read();
-    if (before.x === after.x && before.y === after.y && before.offsetX === after.offsetX && before.offsetY === after.offsetY) return after;
-    before = after;
+  const initial = await read();
+  await move(initial);
+  let point = await read();
+  if (samePoint(initial, point)) return point;
+
+  let stableSince = performance.now();
+  const deadline = stableSince + 800;
+  while (performance.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 30));
+    const sample = await read();
+    const now = performance.now();
+    if (now >= deadline) break;
+    if (!samePoint(point, sample)) {
+      point = sample;
+      stableSince = now;
+    } else if (now - stableSince >= 90) {
+      await move(sample);
+      const final = await read();
+      if (samePoint(sample, final)) return final;
+      break;
+    }
   }
   throw new Error('CLICK: 鼠标移入后无法确认目标上的点击位置');
 }

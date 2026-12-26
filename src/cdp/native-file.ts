@@ -1,6 +1,7 @@
 import { isAbsolute } from 'node:path';
 import type { Frame, Page } from 'playwright';
 import type { Locator } from '../types/step';
+import { REQUIRE_VISIBLE_FRAME_HOSTS } from './frame-hit-point';
 import { elementOperationSource } from './dom-query';
 import { UnconfirmedActionError } from './action-outcome';
 
@@ -12,6 +13,7 @@ export function prepareFileSelection(locator: Locator, files: readonly string[])
     throw new Error('SELECT_FILE: 需要已预检的测试文件');
   }
   const expression = elementOperationSource(locator, `
+    ${REQUIRE_VISIBLE_FRAME_HOSTS}
     if (!(el instanceof HTMLInputElement) || el.type !== 'file' || !el.isConnected) {
       throw new Error('SELECT_FILE: 未找到匹配的 input[type=file] 文件输入控件');
     }
@@ -22,7 +24,7 @@ export function prepareFileSelection(locator: Locator, files: readonly string[])
     }
     if (${paths.length > 1} && !el.multiple) throw new Error('SELECT_FILE: 文件输入控件不支持多选 multiple');
     return el;
-  `, { modalScope: true, requireUnique: true, strictIdentity: true });
+  `, { modalScope: true, requireUnique: true, strictIdentity: true, intersectXPath: true });
   return { expression, paths };
 }
 

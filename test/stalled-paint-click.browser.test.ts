@@ -204,7 +204,11 @@ describe.runIf(live).each([
         expect(result, JSON.stringify(result)).toMatchObject({
           ok: false, failedStepId: 'pay', progress: { pay: 'fail' }, error: expect.stringMatching(reason),
         });
-        expect((result as { error: string }).error).not.toMatch(/结果未确认|回执未知|已派发|already dispatched|unknown outcome/i);
+        // A move can be dispatched even when no press was attempted. Keep any separate click diagnostic.
+        const diagnostic = (result as { error: string }).error
+          .replace(/(?:鼠标|指针|光标)?(?:移动|移入)(?:事件|请求)?\s*(?:已派发|结果未确认|回执未知)|已派发(?:鼠标|指针|光标)(?:移动|移入)/g, '')
+          .replace(/(?:mouse|pointer)\s*move(?: event)? (?:was |has been )?already dispatched|(?:already dispatched|unknown outcome for) (?:the )?(?:mouse|pointer)\s*move/gi, '');
+        expect(diagnostic).not.toMatch(/结果未确认|回执未知|已派发|已按下|已点击|already dispatched|unknown outcome|(?:press|click|mouse\s*down) (?:was )?dispatched/i);
       } else {
         expect(result, JSON.stringify(result)).toMatchObject(direct ? { ok: true } : { ok: true, progress: { pay: 'pass' } });
       }

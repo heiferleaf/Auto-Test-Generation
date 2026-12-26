@@ -31,7 +31,7 @@ export function outlinedOrders(base64: string): string[] {
 }
 
 /** Each live suite owns a fresh profile, MCP client and workbench on ephemeral local ports. */
-export function useOrderSession(electron?: { executablePath: string; fixture: string }) {
+export function useOrderSession(electron?: { executablePath: string; fixture: string; fileRoot?: string }) {
   const client = new Client({ name: 'order-session', version: '1' });
   const executablePath = electron?.executablePath ?? process.env.INDEPENDENT_ORDER_ELECTRON;
   let profile: string;
@@ -71,6 +71,7 @@ export function useOrderSession(electron?: { executablePath: string; fixture: st
     await client.connect(new StdioClientTransport({
       command: process.execPath, cwd: fileURLToPath(new URL('../../', import.meta.url)),
       args: ['--import', 'tsx', 'src/mcp/main.ts'],
+      ...(electron?.fileRoot && { env: { ATG_TEST_FILE_ROOT: electron.fileRoot } }),
     }));
     const reservation = createServer();
     await new Promise<void>((resolve, reject) => reservation.once('error', reject).listen(0, '127.0.0.1', resolve));

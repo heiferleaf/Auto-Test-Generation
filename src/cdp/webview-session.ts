@@ -14,12 +14,14 @@ import type { SerializedNode } from './adapter';
 import type { Page, Frame } from 'playwright';
 import { asPlaywrightExpression } from '../recorder/inject';
 import { RENDERED_TEXT_SOURCE } from './rendered-text';
-import { imageElementSource, READ_PAGE_TEXT_SOURCE, SNAPSHOT_COLLECT } from './dom-query';
+import { hoverSubjectReader, imageElementSource, READ_PAGE_TEXT_SOURCE, SNAPSHOT_COLLECT } from './dom-query';
 import { cropViewport, type CssBox } from './viewport-image';
+import type { GuestScope } from './guest-owner';
+import { GUEST_FRAME_SOURCE, NESTED_GUEST_POINT, requireGuestDocument } from './guest-document';
 import { nativeFillSource } from './native-fill';
 import { dispatchFileSelection, prepareFileSelection } from './native-file';
 import type { Locator } from '../types/step';
-import { acquireClickSubject, hoverOwnedPoint, type ClickPoint } from './click-handler';
+import { acquireClickSubject, ELEMENT_CLICK_POINT_SOURCE, hoverOwnedPoint, type ClickPoint } from './click-handler';
 
 export { SNAPSHOT_COLLECT };
 
@@ -86,6 +88,8 @@ export interface CdpTarget {
   readonly id: string;
   readonly type: TargetType;
   listContexts(): ExecContext[];
+  /** One main world per reachable guest frame, including currently inactive panels. */
+  pickContexts?(): Promise<number[]>;
   /** 在目标作用域内求值；webview 默认转发到内层 UI context。 */
   evaluate<T = unknown>(expr: string, ctxId?: number): Promise<T>;
   snapshot(): Promise<SerializedNode[]>;
@@ -332,11 +336,12 @@ export class WebviewCdpTarget implements CdpTarget {
         const context = m.params?.context as ExecContext | undefined;
         if (typeof context?.id !== 'number') return;
         this.contexts.set(context.id, context);
+        this.uiContextId = undefined;
         this.settleContextWait();
       } else if (m.method === 'Runtime.executionContextDestroyed') {
         const id = m.params?.executionContextId;
         this.contexts.delete(id);
-        if (this.uiContextId === id) this.uiContextId = undefined;
+        this.uiContextId = undefined;
       } else if (m.method === 'Runtime.executionContextsCleared') {
         this.contexts.clear();
         this.uiContextId = undefined;
@@ -382,7 +387,27 @@ export class WebviewCdpTarget implements CdpTarget {
     return this.contextWait.promise;
   }
 
-  /** 选一个"承载 UI"的 context：默认优先内层（非 isDefault），否则首个非空 context。 */
+  /** Resolve by frame identity, never by the order in which execution worlds arrived.
+   * Re-evaluate multiple frames on every operation: CSS can swap visibility without a navigation.
+   */
+  async pickContexts(): Promise<number[]> {
+    await this.session.waitUntilReady();
+    await this.waitForContext();
+    this.session.assertActive();
+    const frames = this.frameContexts();
+    if (frames.size === 0) return [await this.resolveContext()];
+    return [...frames.values()].map(context => context.id);
+  }
+
+  private frameContexts(): Map<string, ExecContext> {
+    const frames = new Map<string, ExecContext>();
+    for (const context of this.listContexts()) {
+      const frame = context.auxData?.frameId;
+      if (frame && (!frames.has(frame) || context.auxData?.isDefault)) frames.set(frame, context);
+    }
+    return frames;
+  }
+
   private async resolveContext(hint?: number): Promise<number> {
     await this.session.waitUntilReady();
     if (hint !== undefined) return hint;
@@ -391,13 +416,42 @@ export class WebviewCdpTarget implements CdpTarget {
     // 内层 UI 可能延迟创建；事件唤醒避免轮询，并允许关闭立即打断等待。
     await this.waitForContext();
     this.session.assertActive();
-    // 优先非默认 context（内层 UI 通常不在 host 默认 context）。
+    const frames = this.frameContexts();
+    if (frames.size > 1) return this.documentContext(frames);
     const contexts = this.listContexts();
+    // Older peers expose world IDs but no distinct frame metadata.
     const inner = contexts.find((c) => !c.auxData?.isDefault);
     const chosen = inner ?? contexts[0];
     if (!chosen) throw new Error('WEBVIEW_NO_CONTEXT: 该 webview 暂无可用执行上下文');
     this.uiContextId = chosen.id;
     return chosen.id;
+  }
+
+  private async documentContext(frames: Map<string, ExecContext>): Promise<number> {
+    // The target's default world is the outer document. Retain the actual element
+    // during lookup so identical names/URLs and frame tree order are irrelevant.
+    const group = 'atg-frame-' + randomUUID();
+    try {
+      const frame = rendererResult(await this.session.send('Runtime.evaluate', {
+        expression: GUEST_FRAME_SOURCE, objectGroup: group, returnByValue: false, timeout: 2_000,
+        contextId: (frames.get(this.id) ?? frames.values().next().value)?.id,
+      }));
+      let frameId = this.id;
+      if (frame.objectId) {
+        const { node } = await this.session.send('DOM.describeNode', { objectId: frame.objectId, depth: 0 });
+        frameId = node?.frameId;
+      }
+      const context = frames.get(frameId);
+      if (!context || this.contexts.get(context.id) !== context) throw new Error('内嵌页面已变化，请重新观察');
+      return context.id;
+    } finally {
+      await this.session.send('Runtime.releaseObjectGroup', { objectGroup: group }).catch(() => undefined);
+    }
+  }
+
+  private scopedExpression(ctx: number, expression: string): string {
+    // Recorder and picker installs contain multiple statements. Preserve their script completion value.
+    return this.uiContextId === ctx ? expression : requireGuestDocument(asPlaywrightExpression(expression));
   }
 
   /** 暴露给测试/上层：返回当前内层 UI context id（无则解析并缓存）。 */
@@ -408,10 +462,12 @@ export class WebviewCdpTarget implements CdpTarget {
   async evaluate<T = unknown>(expr: string, ctxId?: number): Promise<T> {
     const ctx = await this.resolveContext(ctxId);
     const r = await this.session.send('Runtime.evaluate', {
-      expression: expr,
+      expression: ctxId === undefined ? this.scopedExpression(ctx, expr) : expr,
       returnByValue: true,
       awaitPromise: true,
       contextId: ctx,
+      // Limit synchronous work in a multi-frame renderer, including host-defined property accessors.
+      ...(this.uiContextId === ctx ? {} : { timeout: 3_000 }),
     });
     // Even a by-value evaluation can retain remote exception objects. Release
     // both handles without making the original failure wait for another CDP reply.
@@ -425,35 +481,58 @@ export class WebviewCdpTarget implements CdpTarget {
     return rendererResult(r).value as T;
   }
 
-  /** A single read suffices for ordinary targets. A renderer closure retains the original subject across hover reordering. */
-  async clickWithPointReader(source: string, waitForAppearance = false): Promise<void> {
+  async hover(loc: Locator, scope?: GuestScope): Promise<void> {
+    const source = `(() => {
+      const read = ${hoverSubjectReader(loc)};
+      read().scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+      return () => (${ELEMENT_CLICK_POINT_SOURCE})(read());
+    })()`;
+    await this.withPointReader(scope?.bind(source) ?? source, false, scope?.verify);
+  }
+
+  async clickWithPointReader(source: string, waitForAppearance = false, verifyOwner?: () => Promise<void>): Promise<void> {
+    await this.withPointReader(source, waitForAppearance, verifyOwner, point => this.mouseClick(point.x, point.y));
+  }
+
+  /** Retain the original renderer subject through hover. Explicit hover never supplies a press callback. */
+  private async withPointReader(
+    source: string, waitForAppearance: boolean, verifyOwner?: () => Promise<void>,
+    press?: (point: Pick<ClickPoint, 'x' | 'y'>) => Promise<void>,
+  ): Promise<void> {
     const ctx = await this.resolveContext();
     const objectGroup = 'atg-click-' + randomUUID();
     let releaseGroup = true;
     try {
       const result = await acquireClickSubject(async () => {
         const value = rendererResult(await this.session.send('Runtime.evaluate', {
-          expression: source, contextId: ctx, objectGroup, returnByValue: false,
+          expression: this.scopedExpression(ctx, source), contextId: ctx, objectGroup, returnByValue: false,
+          ...(this.uiContextId === ctx ? {} : { timeout: 3_000 }),
         }));
         return value.value === null ? null : value;
       }, waitForAppearance);
       // A primitive crosses CDP by value even with returnByValue:false, without allocating a handle.
       if (typeof result.value === 'string') {
         releaseGroup = false;
+        if (!press) throw new Error('WEBVIEW_HOVER: 无法保留悬停对象');
         const point = JSON.parse(result.value) as Pick<ClickPoint, 'x' | 'y'>;
-        await this.mouseClick(point.x, point.y);
+        if (verifyOwner) await verifyOwner();
+        await press(point);
         return;
       }
       const objectId = result.objectId;
-      if (!objectId) throw new Error('WEBVIEW_CLICK: 无法保留点击对象');
+      if (!objectId) throw new Error(press ? 'WEBVIEW_CLICK: 无法保留点击对象' : 'WEBVIEW_HOVER: 无法保留悬停对象');
       const readPoint = async () => {
+        // Hover can hide the host tab even when the old guest DOM remains intact.
+        if (verifyOwner) await verifyOwner();
         const reply = await this.session.send('Runtime.callFunctionOn', {
-          objectId, objectGroup, functionDeclaration: 'function () { return this(); }', returnByValue: true,
+          objectId, objectGroup,
+          functionDeclaration: this.uiContextId === ctx ? 'function () { return this(); }' : NESTED_GUEST_POINT,
+          returnByValue: true,
         });
         return rendererResult(reply).value as ClickPoint;
       };
       const point = await hoverOwnedPoint(readPoint, p => this.mouseMove(p.x, p.y));
-      await this.mouseClick(point.x, point.y);
+      await press?.(point);
     } finally {
       // CDP also creates handles for thrown renderer exceptions, including failed initial lookups.
       if (releaseGroup) await this.session.send('Runtime.releaseObjectGroup', { objectGroup }).catch(() => undefined);
@@ -564,16 +643,19 @@ export class WebviewCdpTarget implements CdpTarget {
     await actionReceipt(this.evaluate(nativeFillSource(target, value)));
   }
 
-  async selectFile(locator: Locator, files: readonly string[]): Promise<void> {
-    const { expression, paths } = prepareFileSelection(locator, files);
+  async selectFile(locator: Locator, files: readonly string[], scope?: GuestScope): Promise<void> {
+    const { expression: lookup, paths } = prepareFileSelection(locator, files);
+    const expression = scope?.bind(lookup) ?? lookup;
     const contextId = await this.resolveContext();
     const objectGroup = 'atg-file-' + randomUUID();
     try {
       // Keep the object in this UI context. Only the browser command receives the host paths.
       const { objectId } = rendererResult(await this.session.send('Runtime.evaluate', {
-        contextId, objectGroup, expression, returnByValue: false,
+        contextId, objectGroup, expression: this.scopedExpression(contextId, expression), returnByValue: false,
+        ...(this.uiContextId === contextId ? {} : { timeout: 3_000 }),
       }));
       if (!objectId) throw new Error('SELECT_FILE: 无法保留文件输入控件');
+      if (scope) await scope.verify();
       await dispatchFileSelection(async () => {
         const reply = await this.session.send('DOM.setFileInputFiles', { objectId, files: paths });
         if (!reply || typeof reply !== 'object') throw new Error('缺少浏览器确认');

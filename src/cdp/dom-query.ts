@@ -422,42 +422,95 @@ const CHECK_PATH_COMMAND = `
   const button = command.localName === 'button' || hasInputButtonCaption(command);
   const submit = (button && command.type === 'submit') || (command.localName === 'input' && command.type === 'image');
   const form = submit ? command.form : null;
+  const labelControl = command.localName === 'label' ? command.control : null;
   const destination = key => command.getAttribute('form' + key) ?? (form && Element.prototype.getAttribute.call(form, key));
-  const meaning = JSON.stringify([roleOf(command), nameOf(command), textOf(command),
+  // When an exact child caption identifies a row, adjacent metadata may disappear on hover.
+  // Its caption and the owning command's explicit name, destination and identity must still agree.
+  const fragment = context.exactCaption && command !== subject;
+  const label = fragment ? [referencedName(command), command.getAttribute('aria-label'),
+    command.getAttribute('title'), nameOf(subject)] : nameOf(command);
+  const meaning = JSON.stringify([roleOf(command), label, textOf(fragment ? subject : command),
     command.getAttribute('type'), command.getAttribute('href'), command.getAttribute('data-action'),
     button && command.getAttribute('value'),
     submit && [command.getAttribute('name'), destination('action'), destination('method'), destination('target')]]);
-  if (context.command && (context.command !== command || context.form !== form || context.meaning !== meaning)) {
+  if (context.command && (context.command !== command || context.form !== form || context.labelControl !== labelControl || context.meaning !== meaning)) {
     throw new Error('CLICK: 定位所指的操作对象或含义已变化');
   }
-  Object.assign(context, { command, form, meaning });
+  Object.assign(context, { command, form, labelControl, meaning });
 `;
 
-/** Playwright resolves role queries. A test id or XPath can identify a set, so match the other clues here. */
+/** Body shared by pointer operations that resolve a structural path in the renderer. */
+export const VERIFY_COMMAND_SOURCE = `{
+  const subject = el;
+  ${CLICK_SUBJECT_SOURCE}
+  ${CHECK_PATH_COMMAND}
+}`;
+
+/** Exact captions also need to preserve their action when a label changes under the pointer. */
+export const COMMAND_GUARD = `(el, exactCaption) => {
+  ${DISCLOSURE_SUMMARY_SOURCE}
+  ${ELEMENT_NAME_SOURCE}
+  const context = { exactCaption };
+  const verify = () => ${VERIFY_COMMAND_SOURCE};
+  verify();
+  return verify;
+}`;
+
+/** Hover has no first-match fallback. Retain both the hit node and its owning command across pointer movement. */
+export function hoverSubjectReader(locator: Locator): string {
+  const lookup = elementOperationSource(locator, `
+    if (!el) throw new Error(context.node ? 'HOVER: 悬停对象已变化或不可见' : 'HOVER: 未找到符合定位条件的可见对象');
+    if (context.node && context.node !== el) throw new Error('HOVER: 悬停对象已变化');
+    for (let frame = window.frameElement; frame; frame = frame.ownerDocument.defaultView?.frameElement) {
+      if (!visibleCandidate(frame)) throw new Error('HOVER: 子页面宿主不可见');
+    }
+    ${VERIFY_COMMAND_SOURCE}
+    context.node = el;
+    return el;
+  `, { modalScope: true, requireUnique: true, visibleOnly: true, strictIdentity: true, intersectXPath: true });
+  return `(() => { const context = {}; return () => ${lookup}; })()`;
+}
+
+/** Playwright supplies a structural candidate set. Recheck all business clues even after it shrinks to one. */
 export function visibleSubjectSource(identity?: Locator, action: 'CLICK' | 'FILL' = 'CLICK'): string {
-  const checkCommand = identity?.xpath && action === 'CLICK';
+  const checkCommand = action === 'CLICK';
+  // Older recordings used the form key or the leading caption of an unlabelled clickable card.
+  // Never let those hints override a real accessible name or an explicitly exact name.
+  const recordedName = identity?.css && identity.name && !identity.xpath && !identity.text
+    && identity.textExact === undefined && isRecorderChildPath(identity.css.split(' > '));
   const filter = identity ? `
     const loc = ${JSON.stringify(identity)};
-    ${checkCommand ? CLICK_SUBJECT_SOURCE : DISCLOSURE_SUMMARY_SOURCE}
-    ${ELEMENT_NAME_SOURCE}
     ${identityMatcherSource(false)}
+    ${recordedName ? `
+      const otherClues = { ...loc, name: undefined };
+      const matchesRecordedName = node => {
+        if (!matchesClues(node, otherClues) || nameOf(node)) return false;
+        const key = node.getAttribute('name') || loc.testId;
+        if (key) return key === loc.name;
+        return ${action === 'CLICK' ? 'hasClickHandler(node) && textOf(node).trim().startsWith(loc.name)' : 'false'};
+      };
+    ` : ''}
   ` : '';
   return `(nodes, context) => {
+    ${checkCommand ? CLICK_SUBJECT_SOURCE : DISCLOSURE_SUMMARY_SOURCE}
+    ${ELEMENT_NAME_SOURCE}
     ${filter}
     ${VISIBILITY_SOURCE}
     ${action === 'FILL' ? EDIT_CONTEXT_VISUAL_OWNER_SOURCE : ''}
     const visible = visibilityForPass();
     const modal = (${MODAL_SCOPE_SOURCE})(document);
+    const rechecking = ${action === 'CLICK' ? 'context?.node' : 'context'};
     let subject = null, background = null;
     for (const node of nodes) {
-      ${identity ? 'if (!matchesIdentity(node)) continue;' : ''}
-      if (!visible(node)${action === 'FILL' ? ' && !editContextVisualOwnerOf(node)' : ''}) continue;
+      ${recordedName ? 'if (!matchesIdentity(node) && !matchesRecordedName(node)) continue;'
+        : identity ? 'if (!matchesIdentity(node)) continue;' : ''}
       if (!modal.allows(node)) { background = node; continue; }
-      if (subject) throw new Error('LOCATOR_AMBIGUOUS: 定位信息匹配多个可见控件');
+      if (!visible(node)${action === 'FILL' ? ' && !editContextVisualOwnerOf(node)' : ''}) continue;
+      if (subject) throw new Error('LOCATOR_AMBIGUOUS: ' + (rechecking ? '定位结果已变化，' : '') + '定位信息匹配多个可见控件');
       subject = node;
     }
     if (!subject) modal.require(background);
-    if (!subject) throw new Error('${action}: 未找到符合定位信息的可见控件');
+    if (!subject) throw new Error('${action}: ' + (rechecking ? '定位对象已变化，' : '') + '未找到符合定位信息的可见控件');
     ${checkCommand ? CHECK_PATH_COMMAND : ''}
     ${action === 'FILL' ? `
       const editor = context;
@@ -518,6 +571,8 @@ const CHECK_TEXT_CONFLICT = `
 export function elementOperationSource(locator: Locator, operation: string, options?: {
   /** Enforce every semantic constraint even on a single structural match, without recorded-button fallback. */
   strictIdentity?: boolean;
+  /** Exclude hidden duplicates before testing uniqueness for structural and semantic queries alike. */
+  visibleOnly?: boolean;
   /** Match the same visible, non-draft text that a scoped read can return. */
   observeText?: boolean;
   /** Use native text and label sources and the same final visibility for every locator kind. */
@@ -526,10 +581,16 @@ export function elementOperationSource(locator: Locator, operation: string, opti
   modalScope?: boolean;
   /** For element crops, combine XPath with the other clues before checking uniqueness. */
   intersectXPath?: boolean;
+  /** With no other clues prefer the innermost rendered match, just as a text locator does. */
+  leafText?: boolean;
   requireUnique?: boolean; scopedExactText?: boolean; readRenderedText?: boolean; visibleButton?: boolean; visibleSemanticOnly?: boolean;
   /** Read a visible semantic match first. A hidden-only result still proves existence. */
   preferVisibleSemantic?: boolean;
   includeEditContextOwner?: boolean; nativeCssClick?: boolean;
+  /** Only a missing CSS path with no other clues may fall back to a stable key. */
+  recoverTestId?: boolean;
+  /** Conflicting structural assertions are invalid, not a false condition. */
+  rejectConflicts?: boolean;
 }): string {
   const exact = options?.scopedExactText && hasScopedExactText(locator);
   return `(() => {
@@ -545,14 +606,22 @@ export function elementOperationSource(locator: Locator, operation: string, opti
       throw new Error('LOCATOR_EMPTY: 需要元素定位');
     }
     let el = null;
-    ${options?.observeText ? 'let xpathNodes = [];' : ''}
+    ${options?.observeText || options?.rejectConflicts ? 'let xpathNodes = [];' : ''}
+    ${options?.rejectConflicts && !options?.observeText ? 'const visibleRegion = visibilityForPass(true);' : ''}
     ${identityMatcherSource(!!exact, options?.observeText, !!options?.controlReader)}
     const cssCandidates = ${cssCandidatesSource(false)};
+    ${options?.visibleOnly ? 'const visibleCandidate = visibilityForPass(true);' : ''}
     const matchingCssCandidates = ${!options?.strictIdentity && hasRecordedButtonPosition(locator) ? recordedButtonCandidatesSource(locator, options?.visibleButton === true) : `() => {
       const candidates = cssCandidates(loc.css);
+      ${options?.recoverTestId ? `
+        if (!candidates.length) {
+          const visible = visibilityForPass();
+          return cssCandidates('[data-testid]').filter(node => visible(node) && matchesIdentity(node));
+        }
+      ` : ''}
       ${options?.nativeCssClick ? `
         // Keep the original cross-component requirement through hover, even if a neighbour disappears.
-        if (candidates.some(node => node.getRootNode() !== candidates[0].getRootNode())) requireIdentity = true;
+        if ((loc.text && candidates.length === 1) || candidates.some(node => node.getRootNode() !== candidates[0].getRootNode())) requireIdentity = true;
         if (requireIdentity || (modal.active && candidates.length > 1)) return candidates.filter(matchesIdentity);
         return candidates[0]?.getRootNode() === document ? candidates.slice(0, 1) : candidates;
       ` : ''}
@@ -562,6 +631,7 @@ export function elementOperationSource(locator: Locator, operation: string, opti
     }`};
     // Resolve identity before scope. A unique background locator cannot be substituted with a foreground peer.
     const inScope = candidates => {
+      ${options?.visibleOnly ? 'candidates = candidates.filter(visibleCandidate);' : ''}
       ${options?.modalScope ? `
         const allowed = candidates.filter(modal.allows);
         if (!allowed.length) modal.require(candidates[0]);
@@ -579,7 +649,7 @@ export function elementOperationSource(locator: Locator, operation: string, opti
           throw error;
         }
         let nodes = Array.from({ length: matches.snapshotLength }, (_, i) => matches.snapshotItem(i));
-        ${options?.observeText ? 'xpathNodes = nodes;' : ''}
+        ${options?.observeText || options?.rejectConflicts ? 'xpathNodes = nodes;' : ''}
         ${options?.intersectXPath ? `
           const scoped = loc.css ? new Set(cssCandidates(loc.css)) : null;
           nodes = nodes.filter(node => node.nodeType === 1 && (!scoped || scoped.has(node)) && matchesIdentity(node));
@@ -602,6 +672,8 @@ export function elementOperationSource(locator: Locator, operation: string, opti
         for (const root of roots) for (const candidate of root.querySelectorAll(selector)) {
           if (!matchesIdentity(candidate)${options?.visibleSemanticOnly ? options.includeEditContextOwner
             ? ' || !(visibleOf(candidate) || editContextVisualOwnerOf(candidate))' : ' || !visibleOf(candidate)' : ''}) continue;
+          ${options?.visibleOnly ? 'if (!visibleCandidate(candidate)) continue;' : ''}
+          ${options?.leafText ? `if (Array.from(candidate.children).some(child => visibleOf(child) && matchesIdentity(child))) continue;` : ''}
           if (visibleForRead && !visibleForRead(candidate) && !editContextVisualOwnerOf(candidate)) {
             if (!hidden) hidden = candidate;
             continue;
@@ -625,7 +697,7 @@ export function elementOperationSource(locator: Locator, operation: string, opti
       }
     }
     ${options?.strictIdentity ? 'if (el && (el.nodeType !== 1 || !matchesIdentity(el))) el = null;' : ''}
-    ${options?.observeText ? CHECK_TEXT_CONFLICT : ''}
+    ${options?.observeText || options?.rejectConflicts ? CHECK_TEXT_CONFLICT : ''}
     ${options?.modalScope ? 'modal.require(el);' : ''}
     const visualStateOf = (node) => {
       const rect = node.getBoundingClientRect();
@@ -693,9 +765,9 @@ function renderedRegionSource(locator: Locator | undefined, observe: string): st
   return `(() => {
     try {
       // An iframe can still have laid-out text while its containing element is hidden.
-      for (let view = window; view.frameElement; view = view.parent) {
-        const frame = view.frameElement;
-        const check = view.parent.Element.prototype.checkVisibility;
+      // Hosts can expose a message proxy as window.parent, including the window itself.
+      for (let frame = window.frameElement; frame; frame = frame.ownerDocument.defaultView?.frameElement) {
+        const check = frame.ownerDocument.defaultView?.Element.prototype.checkVisibility;
         if (check && !check.call(frame, { checkOpacity: true, checkVisibilityCSS: true })) {
           throw new Error('读取正文的子页面当前不可见');
         }
@@ -710,7 +782,10 @@ function renderedRegionSource(locator: Locator | undefined, observe: string): st
 export function readElementSource(locator: Locator): string {
   // Exact identity remains binding even when a structural selector returns only one candidate.
   const exactLabel = locator.textExact === true && (locator.name !== undefined || locator.text !== undefined);
-  const exactXPath = exactLabel && !!locator.xpath;
+  const structural = !!(locator?.css || locator?.xpath);
+  const compound = structural && (exactLabel || ['css','xpath','testId','role','name','text']
+    .filter(key => locator[key as keyof Locator] !== undefined).length > 1);
+  const strict = compound && !hasRecordedButtonPosition(locator);
   return elementOperationSource(locator, `
     if (!el || el.nodeType !== 1) return null;
     const visual = visualStateOf(el);
@@ -723,8 +798,8 @@ export function readElementSource(locator: Locator): string {
     };
   `, {
     scopedExactText: true, preferVisibleSemantic: true,
-    strictIdentity: exactLabel && !!(locator.css || locator.xpath),
-    requireUnique: exactXPath, intersectXPath: exactXPath,
+    strictIdentity: strict, rejectConflicts: strict,
+    requireUnique: strict && !!locator.xpath, intersectXPath: strict && !!locator.xpath,
   });
 }
 
@@ -764,7 +839,8 @@ export const SNAPSHOT_COLLECT = `(() => {
       const box = owner ? owner.getBoundingClientRect() : rect;
       out.push({
         role: roleOf(el), name: nameOf(el, labelsByControl) || undefined,
-        text: textPreview((el.innerText || el.textContent || '').trim()),
+        // Empty rendered text can be intentional. textContent would expose scripts and hidden drafts.
+        text: textPreview(textOf(el).trim()),
         tag: el.tagName.toLowerCase(), testId: el.getAttribute('data-testid') || undefined,
         enabled: enabledOf(el), visible: !!owner || snapshotVisible(el, rect),
         rect: { x: box.left, y: box.top, width: box.width, height: box.height },

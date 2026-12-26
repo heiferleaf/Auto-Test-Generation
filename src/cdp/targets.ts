@@ -9,7 +9,7 @@ import type { WebSocket as WsType } from 'ws';
 import type { Locator } from '../types/step';
 import { isNonActionableName, isNonActionableRole } from '../recorder/inject';
 import { acquireClickSubject, CARD_CLICK_POINT_SOURCE, CLICK_HANDLER_SOURCE, DISCLOSURE_OWNER, ELEMENT_CLICK_POINT_SOURCE, hoverOwnedPoint, UnconfirmedClickError, type ClickPoint } from './click-handler';
-import { visibleSubjectSource, componentClickSource, elementOperationSource, exactClickOperationSource, hasExactClickSubject, hasRecordedButtonPosition } from './dom-query';
+import { COMMAND_GUARD, hasScopedExactText, visibleSubjectSource, componentClickSource, elementOperationSource, exactClickOperationSource, hasExactClickSubject, hasRecordedButtonPosition, hoverSubjectReader } from './dom-query';
 import { discoverEmbeddedFrames } from './embedded-frames';
 import { fillPinnedDraft, fillPinnedField } from './draft-fill';
 import { topLevelHitPoint } from './frame-hit-point';
@@ -378,16 +378,22 @@ export async function resolveImageLocator(scope: Page | Frame, loc: Locator): Pr
   return subject;
 }
 
-/**
- * 真机点击：Playwright 指针，而不是 DOM element.click()。
- * 许多桌面壳只认真实鼠标；querySelector+click 会「步骤通过、靶机不动」。
- * 候选顺序：可见文本 / label / css。count() 为 0 立即换下一路，避免每路卡 3s。
- */
+/** Keep the structural query intact, including Playwright's traversal of open shadow roots. */
+function actionScope(page: Page | Frame, loc: Locator): PwLocator {
+  const path = loc.xpath && resolveLocator(page, { xpath: loc.xpath });
+  if (loc.css) {
+    const css = page.locator(loc.css);
+    return path ? css.and(path) : css;
+  }
+  return path || resolveLocator(page, { testId: loc.testId });
+}
+
+/** Real pointer dispatch. Scoped actions must keep the same subject through preview and hover. */
 export async function clickOnPage(
   page: Page | Frame, loc: Locator, attempt?: ClickAttempt, verifyTarget?: () => Promise<void>,
 ): Promise<void> {
   await withClickOnPage(page, loc, async (chosen, subjectSource, verifySelection) => {
-    if (!subjectSource) return clickLocatedSubject(page, chosen, verifyTarget);
+    if (!subjectSource) return clickLocatedSubject(page, chosen, verifyTarget, loc.testId);
     const hadHandler = await chosen.evaluate((node, source) => (0, eval)(source)(node),
       `el => { ${CLICK_HANDLER_SOURCE} return hasClickHandler(el); }`);
     const inspect = `pinned => {
@@ -395,7 +401,12 @@ export async function clickOnPage(
       if (current !== pinned) throw new Error('CLICK: 精确定位对象已变化');
       return (${hadHandler ? CARD_CLICK_POINT_SOURCE : ELEMENT_CLICK_POINT_SOURCE})(pinned);
     }`;
-    await pressOwnedPoint(page, chosen, inspect, verifySelection, verifyTarget);
+    if (verifySelection) return pressOwnedPoint(page, chosen, inspect, verifySelection, verifyTarget);
+    const guard = await chosen.evaluateHandle((node, args) => (0, eval)(args.source)(node, args.exactCaption) as () => void,
+      { source: COMMAND_GUARD, exactCaption: hasScopedExactText(loc) });
+    try {
+      await pressOwnedPoint(page, chosen, inspect, () => guard.evaluate(check => check()), verifyTarget);
+    } finally { await guard.dispose().catch(() => {}); }
   }, 'dispatch', attempt);
 }
 
@@ -448,7 +459,7 @@ export async function withClickOnPage<T>(
 ): Promise<T> {
   const selected = hasExactClickSubject(loc) ? undefined : await resolveClickOnPage(page, loc);
   if (selected && 'scope' in selected) {
-    const path = !!loc.xpath && !loc.css;
+    const path = !!loc.xpath || (!!loc.css && selected.kind === 'named');
     const scene = path && purpose !== 'inspect' ? attempt : undefined;
     if (scene?.error) throw scene.error;
     const rejectSelection = (error: unknown): never => {
@@ -543,28 +554,32 @@ async function resolveClickOnPage(page: Page | Frame, loc: Locator): Promise<{ l
   const l = loc ?? {};
   // Keep the whole scoped query for the picture, the press and the checks on both sides of hover.
   // A missing or renamed row must never fall through to a different row or a page-wide label.
-  if (!l.css && (l.xpath || l.testId)) {
-    const scope = resolveLocator(page, l.xpath ? { xpath: l.xpath } : { testId: l.testId });
-    const clues = l.xpath ? { ...l, role: l.role || undefined, name: l.name || undefined } : l;
-    return { scope, kind: 'named', match: visibleSubjectSource(clues) };
-  }
   const text = isNonActionableName(l.text ?? l.name) ? undefined : (l.text ?? l.name);
   const roleOk = !!l.role && !isNonActionableRole(l.role) && (l.role || '').toLowerCase() !== 'generic';
+  // A bare CSS selector or CSS with only a non-exact caption keeps its legacy ordering.
+  // CSS + testId without further clues can still recover a missing path by its stable key.
+  if (l.xpath || (!l.css && l.testId) || (l.css && (roleOk || l.name || (l.testId && l.text)))) {
+    const clues = { ...l, role: l.role || undefined, name: l.name || undefined };
+    return { scope: actionScope(page, l), kind: 'named', match: visibleSubjectSource(clues) };
+  }
+  if (roleOk && !l.css) {
+    // The visible caption need not be the accessible name. Never replace a requested button
+    // with a same-caption link, nor discard its text when an accessible name matches.
+    const scope = resolveLocator(page, { role: l.role, name: l.name || undefined, textExact: l.textExact });
+    return { scope, kind: 'named', match: visibleSubjectSource({ ...l, name: l.name || undefined }) };
+  }
+  if (l.name && l.text && !l.css) {
+    return { scope: page.getByText(l.text, { exact: l.textExact ?? false }), kind: 'named', match: visibleSubjectSource(l) };
+  }
   const candidates: PwLocator[] = [];
   // css/xpath/testId 先于「无可用 name 的 role」：role=textbox 会命中页面上第一个 overlay
   //（主编辑器），把侧栏输入框的回放点飞。有可操作 name 时仍走 role+name。
   // presentation/none 绝不能 getByRole——Playwright 无该交互角色，步骤会直接失败。
   if (l.css) candidates.push(page.locator(l.css));
-  if (l.xpath) candidates.push(resolveLocator(page, { xpath: l.xpath }));
   if (l.testId) candidates.push(page.getByTestId(l.testId));
-  if (roleOk && text) {
-    candidates.push(resolveLocator(page, { role: l.role, name: text, textExact: l.textExact }));
-  } else if (roleOk && !l.css && !l.xpath && !l.testId) {
-    candidates.push(resolveLocator(page, l));
-  }
-  if (text) {
+  if (text && !l.css) {
     candidates.push(page.getByText(text, { exact: l.textExact ?? false }));
-    candidates.push(page.getByLabel(text, { exact: l.textExact ?? false }));
+    if (!l.text) candidates.push(page.getByLabel(text, { exact: l.textExact ?? false }));
   }
   if (candidates.length === 0) {
     if (l.css || l.testId || l.xpath || (roleOk && l.role) || text) {
@@ -579,11 +594,15 @@ async function resolveClickOnPage(page: Page | Frame, loc: Locator): Promise<{ l
   for (const cand of candidates) {
     let n: number;
     try { n = await cand.count(); }
-    catch (err) { lastErr = err; continue; }
+    catch (err) { if (l.testId) throw err; lastErr = err; continue; }
     if (n === 0) continue;
-    // Once role and name have matched, a text fallback could activate a different control.
-    // Retain this query so the picture and both sides of hover check the same candidate set.
-    if (roleOk && text && !l.css && !l.xpath && !l.testId && cand === candidates[0]) {
+    // A repeated key still requires a unique visible match within the original CSS scope.
+    if ((l.testId && n > 1) || (l.css && cand === candidates[0] && (l.testId || n === 1))) {
+      return { scope: cand, kind: 'named', match: visibleSubjectSource(l) };
+    }
+    // A partial name or role alone can still match a different action after pointer movement.
+    // Retain the matched query and the original command on both sides of hover.
+    if ((l.name || l.text) && !l.css && !l.xpath && !l.testId) {
       return { scope: cand, kind: 'named', match: visibleSubjectSource() };
     }
     // A selector can be unique inside each component and still match unrelated actions.
@@ -597,18 +616,24 @@ async function resolveClickOnPage(page: Page | Frame, loc: Locator): Promise<{ l
     let blockedByModal = false;
     try {
       for (let i = 0; i < n; i++) {
-        const el = cand.nth(i);
-        const subject = await el.evaluate((node, { disclosureOwner, scope }) => {
+        // Keep the singleton strict so a second match introduced during hover also stops dispatch.
+        const el = l.testId ? cand : cand.nth(i);
+        const subject = await el.evaluate((node, { disclosureOwner, scope, testId }) => {
+          if (testId && node.getAttribute('data-testid') !== testId) throw new Error('CLICK: CSS 与测试标识不匹配');
           if (!(0, eval)(scope)(node.ownerDocument).allows(node)) return 'modal';
           if (node.getAttribute('aria-hidden') === 'true' || node.hasAttribute('inert')) return 'blocked';
           // Native controls keep their own action. A text descendant may reach a disclosure through a projected ancestor.
           if (/^(BUTTON|INPUT|SELECT|TEXTAREA)$/.test(node.tagName)) return 'element';
           return (0, eval)(disclosureOwner)(node) ? 'disclosure' : 'element';
-        }, { disclosureOwner: DISCLOSURE_OWNER, scope: MODAL_SCOPE_SOURCE });
+        }, { disclosureOwner: DISCLOSURE_OWNER, scope: MODAL_SCOPE_SOURCE, testId: l.testId });
         if (subject === 'modal') { blockedByModal = true; continue; }
         if (subject === 'blocked') continue;
         const vis = await el.isVisible().catch(() => false);
         if (!vis) continue;
+        // Preserve the legacy ordering, but pin the chosen row and command across hover.
+        if (l.css && n > 1 && cand === candidates[0]) {
+          return { scope: el, kind: 'named', match: visibleSubjectSource({ css: l.css }) };
+        }
         chosen = { locator: el, disclosure: subject === 'disclosure' };
         break;
       }
@@ -617,23 +642,35 @@ async function resolveClickOnPage(page: Page | Frame, loc: Locator): Promise<{ l
     }
     if (chosen) break;
     if (blockedByModal) throw new Error('CLICK: ' + MODAL_BLOCKED);
+    if (l.testId) break;
   }
   if (!chosen) throw lastErr instanceof Error ? lastErr : new Error('CLICK: 未找到元素');
   return chosen;
 }
 
-/** Hover can reveal a different action. Dispatch only at the offset that still belongs to this subject. */
-async function pressOwnedPoint(
-  page: Page | Frame, el: ClickRecipient, source: string,
-  verifySelection?: () => Promise<void>, verifyTarget?: () => Promise<void>,
-): Promise<void> {
+/** The element handle is for scrolling only. Re-resolve the pinned object and its hit point in one renderer turn. */
+export async function hoverOnPage(page: Page | Frame, loc: Locator, verifyTarget?: () => Promise<void>): Promise<void> {
+  const reader = await page.evaluateHandle<() => HTMLElement | SVGElement>(hoverSubjectReader(loc));
+  try {
+    const subject = await reader.evaluateHandle(read => read());
+    try {
+      await moveToOwnedPoint(page, subject, () => reader.evaluate(
+        (read, source) => (0, eval)(source)(read()) as ClickPoint, ELEMENT_CLICK_POINT_SOURCE,
+      ), verifyTarget);
+    } finally { await subject.dispose().catch(() => {}); }
+  } finally { await reader.dispose().catch(() => {}); }
+}
+
+/** Movement and post-hover checks are shared. Only a click may proceed to a press. */
+async function moveToOwnedPoint(
+  page: Page | Frame, el: ClickRecipient, readLocal: () => Promise<ClickPoint>, verifyTarget?: () => Promise<void>,
+): Promise<Mouse> {
   await prepareClickGeometry(el);
   const mouse = 'mouse' in page ? page.mouse : page.page().mouse;
   await hoverOwnedPoint(
     async () => {
       if (verifyTarget) await verifyTarget();
-      await verifySelection?.();
-      const local = await el.evaluate((node, expression) => (0, eval)(expression)(node) as ClickPoint, source);
+      const local = await readLocal();
       if ('mouse' in page) return local;
       return { ...local, ...await topLevelHitPoint(page, local) };
     },
@@ -642,12 +679,26 @@ async function pressOwnedPoint(
       'CLICK: 鼠标移入等待超时，未按下。请检查应用界面是否仍在响应。',
     ),
   );
+  return mouse;
+}
+
+/** Hover can reveal a different action. Dispatch only at the offset that still belongs to this subject. */
+async function pressOwnedPoint(
+  page: Page | Frame, el: ClickRecipient, source: string,
+  verifySelection?: () => Promise<void>, verifyTarget?: () => Promise<void>,
+): Promise<void> {
+  const mouse = await moveToOwnedPoint(page, el, async () => {
+    await verifySelection?.();
+    return el.evaluate((node, expression) => (0, eval)(expression)(node) as ClickPoint, source);
+  }, verifyTarget);
   // A second move can reveal another action after our last hit test.
   await clickAtPointer(mouse);
 }
 
 /** Delegated rows and cards can contain other actions, even when the row itself has a button role. */
-async function clickLocatedSubject(page: Page | Frame, el: ClickRecipient, verifyTarget?: () => Promise<void>): Promise<void> {
+async function clickLocatedSubject(
+  page: Page | Frame, el: ClickRecipient, verifyTarget?: () => Promise<void>, testId?: string,
+): Promise<void> {
   const route = await el.evaluate((node, { nativeHandlerSource, scope }) => {
     (0, eval)(scope)(node.ownerDocument).require(node);
     if (/^(INPUT|SELECT|TEXTAREA)$/.test(node.tagName)) return 'surface';
@@ -659,7 +710,9 @@ async function clickLocatedSubject(page: Page | Frame, el: ClickRecipient, verif
     await pinned.waitForElementState('enabled', { timeout: 4000 });
     const verifySelection = async () => {
       const same = await el.evaluate((current, expected) => current === expected, pinned, { timeout: 4000 });
-      if (!same) throw new Error('CLICK: 定位所指的对象已变化');
+      if (!same || (testId && await pinned.evaluate(node => node.getAttribute('data-testid')) !== testId)) {
+        throw new Error('CLICK: 定位所指的对象已变化');
+      }
     };
     await pressOwnedPoint(page, pinned, route === 'card' ? CARD_CLICK_POINT_SOURCE : ELEMENT_CLICK_POINT_SOURCE, verifySelection, verifyTarget);
   } finally { await pinned.dispose(); }
@@ -681,15 +734,15 @@ export async function fillOnPage(page: Page | Frame, loc: Locator, value: string
     }));
   } else if (nameOk) identities.push(page.getByLabel(l.name!, { exact: l.textExact ?? false }));
   if (l.text) identities.push(page.getByText(l.text, { exact: l.textExact ?? false }));
-  const candidates: PwLocator[] = [];
-  if (l.css) candidates.push(page.locator(l.css));
-  if (l.xpath) candidates.push(page.locator(l.xpath.startsWith('xpath=') ? l.xpath : `xpath=${l.xpath}`));
-  const structuralCount = candidates.length;
-  // Use the same matcher for a single surviving id and for repeated rows. Never fall through
-  // to an unrelated form when another row still has the requested name.
-  const match = l.testId && !structuralCount ? visibleSubjectSource(l, 'FILL') : undefined;
-  if (match) candidates.push(identities[0]);
-  else candidates.push(...identities);
+  const structural = l.css || l.xpath;
+  const constrained = l.testId || (structural && (roleOk || l.name || l.text || (l.css && l.xpath)));
+  // Only an unconstrained selector may resolve several descendants to one editing host.
+  // Once a business identity is supplied there is no page-wide fallback.
+  const scope = structural || l.testId ? actionScope(page, l) : undefined;
+  const match = constrained ? visibleSubjectSource({ ...l, role: l.role || undefined, name: l.name || undefined }, 'FILL') : undefined;
+  // Visible text and the field's name describe the same editing host, never alternatives.
+  const candidates = scope ? [scope] : identities.length > 1
+    ? [identities.reduce((left, right) => left.and(right))] : identities;
 
   // The renderer bag pins actual subjects during resolution without putting state on the application.
   const retained: import('playwright').JSHandle[] = [];
@@ -722,13 +775,13 @@ export async function fillOnPage(page: Page | Frame, loc: Locator, value: string
     }
     let lastErr: unknown;
     let chosen: FillTarget | undefined;
-    for (const [candidateIndex, candidate] of candidates.entries()) {
+    for (const candidate of candidates) {
       let resolution: FillResolution;
       try {
         resolution = await resolveFillTargets(candidate, references, match);
       } catch (error) {
         // A known structural EditContext must not become a different input when an app unmounts it.
-        if (candidateIndex < structuralCount && error instanceof EditContextReadError) throw error;
+        if (scope) throw error;
         // Read-only resolution may try another representation before a target is identified.
         lastErr = error;
         continue;
@@ -736,7 +789,7 @@ export async function fillOnPage(page: Page | Frame, loc: Locator, value: string
       let targets = resolution.targets;
       // A blocked structural target must not fall through to a similarly named field in the dialog.
       if (!targets.length && resolution.blockedByModal) throw new Error('FILL: ' + MODAL_BLOCKED);
-      if (targets.length === 0 && candidateIndex < structuralCount && resolution.refusedZeroEditContext) {
+      if (targets.length === 0 && structural && resolution.refusedZeroEditContext) {
         // A known local input was refused; its text must never be redirected to a same-name Chat field.
         throw new Error('FILL: 已定位的 EditContext 编辑区域不可操作，拒绝改填其它目标');
       }
@@ -756,9 +809,9 @@ export async function fillOnPage(page: Page | Frame, loc: Locator, value: string
     if (!chosen) throw lastErr instanceof Error ? lastErr : new Error('FILL: 未找到可填充元素，请核实 locator');
 
     // A focus handler can rename the same input or mount another copy of the row.
-    const verifySelection = match ? async () => {
+    const verifySelection = match && scope ? async () => {
       if (verifyTarget) await verifyTarget();
-      const same = await identities[0].evaluateAll((nodes, { source, state }) => {
+      const same = await scope.evaluateAll((nodes, { source, state }) => {
         const editor = state.fields[0] ?? state.targets[0]?.host;
         const subject = (0, eval)(source)(nodes, editor);
         return !!editor && subject === state.subject && state.hostOf?.(subject) === editor;
@@ -770,7 +823,7 @@ export async function fillOnPage(page: Page | Frame, loc: Locator, value: string
     if (chosen.kind === 'native') {
       const field = await references.evaluateHandle((state, index) => state.fields[index], chosen.referenceIndex!);
       retained.push(field);
-      await fillPinnedField(field, value, verifySelection);
+      await fillPinnedField(field, value, verifySelection, { identity: l, subject: references });
       return;
     }
     if (chosen.referenceIndex === undefined) throw new Error('FILL: 未保留原 EditContext 编辑目标');
@@ -918,7 +971,7 @@ async function resolveFillTargets(candidate: PwLocator, references: import('play
     };
     // The selected label or descendant can survive while its actual editing host changes.
     // Retain this exact resolver with the short-lived renderer references for the focus check.
-    if (match) state.hostOf = node => editor.resolve(node, 0)?.host;
+    state.hostOf = node => editor.resolve(node, 0)?.host;
     const matches = nodes.map((node, index) =>
       match && node !== state.subject ? null : editor.resolve(node, index));
     const hosts = new Set<Element>();
