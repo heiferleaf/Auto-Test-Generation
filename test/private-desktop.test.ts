@@ -1,6 +1,7 @@
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync, type SpawnSyncReturns } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { copyFileSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { once } from 'node:events';
+import { closeSync, copyFileSync, existsSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { expect, it, onTestFinished, vi } from 'vitest';
@@ -49,7 +50,7 @@ it('refuses visible tests if the input desktop cannot be observed', () => {
   expect(() => readDesktop({ requireIsolation: true })).toThrow(/npm run test:desktop/);
 });
 
-function desktopProbe(source: string) {
+function desktopProbe(source: string, configSetup = '') {
   const dir = mkdtempSync(join(tmpdir(), 'atg private desktop ')).replaceAll('\\', '/');
   const config = dir + '/vitest.config.mjs', file = dir + '/probe.test.mjs', marker = dir + '/started';
   let mayHaveChildren = false;
@@ -60,6 +61,7 @@ function desktopProbe(source: string) {
   writeFileSync(config, `
     import { writeFileSync } from 'node:fs';
     writeFileSync(${JSON.stringify(marker)}, 'loaded');
+    ${configSetup}
     export default {
       root: ${JSON.stringify(dir)}, server: { host: '127.0.0.1', hmr: false },
       test: {
@@ -69,17 +71,26 @@ function desktopProbe(source: string) {
     };
   `);
   writeFileSync(file, source);
-  function run(entry: string[], env: NodeJS.ProcessEnv, timeout: number, name?: string) {
+  function run(entry: string[], env: NodeJS.ProcessEnv, timeout: number, name?: string, fileOutput = false) {
+    // A surviving descendant can keep inherited pipes open after the runner has exited.
+    const log = join(dir, 'runner.log');
+    const fd = fileOutput ? openSync(log, 'wx') : undefined;
     mayHaveChildren = true;
-    const result = spawnSync(process.execPath, [...entry, '--config', config, file, ...(name ? ['-t', name] : [])], {
-      encoding: 'utf8', windowsHide: true, timeout, env: { ...env, ATG_DESKTOP_LIVE: '0' },
-    });
+    let result: SpawnSyncReturns<string>;
+    try {
+      result = spawnSync(process.execPath, [...entry, '--config', config, file, ...(name ? ['-t', name] : [])], {
+        encoding: 'utf8', windowsHide: true, timeout, env: { ...env, ATG_DESKTOP_LIVE: '0' },
+        stdio: fd === undefined ? undefined : ['ignore', fd, fd],
+      });
+    } finally {
+      if (fd !== undefined) closeSync(fd);
+    }
     // A timed-out launcher can leave descendants still using this directory.
     if (result.error || result.status === null) {
       throw new Error(`Desktop probe did not exit normally. Preserved ${dir} for its children.`, { cause: result.error });
     }
     mayHaveChildren = false;
-    return { status: result.status, output: result.stdout + result.stderr };
+    return { status: result.status, output: fileOutput ? readFileSync(log, 'utf8') : result.stdout + result.stderr };
   }
   return { dir, marker, run };
 }
@@ -137,3 +148,103 @@ it.runIf(live).each([
   expect(inner.input).toBe(caller.input);
   expect(readDesktop()).toEqual(caller);
 }, 110_000);
+
+it.runIf(live).each([
+  { mode: 'ready', status: 0 },
+  { mode: 'starting', status: 37 },
+  { mode: 'timeout', status: 37 },
+])('reaps an orphaned desktop test descendant ($mode) and preserves exit code $status', async ({ mode, status }) => {
+  // This process must outlive both the intermediate parent and the test. Removing the
+  // private lease also stops it on an assertion failure, without signalling a reused PID.
+  const linger = `
+    const { existsSync, writeFileSync } = require('node:fs');
+    setTimeout(() => process.exit(2), 90_000);
+    setInterval(() => {
+      if (!existsSync(process.env.ATG_PROBE_LEASE)) process.exit(0);
+    }, 100);
+    // Keep startup unfinished beyond the launcher's entire 60 s budget in one case.
+    setTimeout(() => {
+      writeFileSync(process.env.ATG_PROBE_LEASE + '.ready', String(process.pid));
+      if (process.connected) process.send(process.pid);
+    }, ${mode === 'starting' ? 80_000 : 0});
+  `;
+  const launch = `
+    const waitForReady = ${mode !== 'starting'};
+    // A non-detached Windows child can be reaped by Node when this helper exits.
+    // Detach from the helper so the desktop runner owns the remaining cleanup.
+    const child = require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(linger)}], {
+      detached: true, windowsHide: true,
+      stdio: waitForReady ? ['ignore', 'ignore', 'ignore', 'ipc'] : 'ignore',
+    });
+    function report(pid) {
+      if (!pid || pid !== child.pid) throw new Error('Unexpected descendant PID');
+      console.log(pid);
+      if (child.connected) child.disconnect();
+      child.unref();
+    }
+    // The failing test must not wait for the new Node process to run any JS.
+    if (waitForReady) child.once('message', report);
+    else report(child.pid);
+  `;
+  const token = randomUUID();
+  const probe = desktopProbe(`
+    import { execFileSync } from 'node:child_process';
+    import { writeFileSync } from 'node:fs';
+    beforeAll(() => {
+      const pid = Number(execFileSync(process.execPath, ['-e', ${JSON.stringify(launch)}], {
+        encoding: 'utf8', windowsHide: true, timeout: 15_000,
+      }));
+      expect(pid).toBeGreaterThan(0);
+      expect(process.kill(pid, 0)).toBe(true);
+      writeFileSync(process.env.ATG_PROBE_LEASE, String(pid));
+    }, 20_000);
+    it('leaves a running descendant ' + process.env.ATG_PROBE_TOKEN, () => {
+      if (${mode === 'timeout'}) return new Promise(() => {});
+      if (${mode === 'starting'}) throw new Error(process.env.ATG_PROBE_TOKEN + ':intentional failure');
+    }, 300);
+  `, `
+    // Give an actual failing run a distinct code to detect normalization to 1.
+    process.once('exit', code => { if (code === 1) process.exitCode = 37; });
+  `);
+  const lease = join(probe.dir, 'descendant');
+  writeFileSync(lease, '');
+  // A separate Node process belongs to this outer test, outside the desktop runner.
+  // Require a fresh response on both sides of the run, even if Windows reuses a PID.
+  const peer = spawn(process.execPath, ['-e', `
+    setTimeout(() => process.exit(2), 90_000);
+    process.on('disconnect', () => process.exit(0));
+    process.on('message', nonce => process.send(nonce));
+  `], { windowsHide: true, stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
+  async function checkPeer() {
+    const nonce = randomUUID();
+    const reply = once(peer, 'message', { signal: AbortSignal.timeout(5_000) });
+    peer.send(nonce);
+    expect((await reply)[0]).toBe(nonce);
+  }
+  try {
+    await checkPeer();
+    const env = { ...process.env, ATG_PROBE_LEASE: lease, ATG_PROBE_TOKEN: token };
+    const result = probe.run(['scripts/test-desktop.mjs'], env, 60_000, undefined, true);
+    await checkPeer();
+    expect(result.status, result.output).toBe(status);
+    if (mode === 'starting') expect(result.output).toContain(token + ':intentional failure');
+    if (mode === 'timeout') {
+      expect(result.output).toContain(token);
+      expect(result.output).toMatch(/Test timed out in 300\s*ms/i);
+    }
+    const pid = Number(readFileSync(lease, 'utf8'));
+    expect(pid, result.output).toBeGreaterThan(0);
+    expect(existsSync(lease + '.ready')).toBe(mode !== 'starting');
+    // Signal zero only queries liveness. Allow Windows to finish asynchronous teardown.
+    await vi.waitFor(() => {
+      expect(() => process.kill(pid, 0), `Desktop test descendant ${pid} survived`)
+        .toThrow(expect.objectContaining({ code: 'ESRCH' }));
+    }, { interval: 100, timeout: 3_000 });
+  } finally {
+    if (peer.connected) peer.disconnect();
+    rmSync(lease, { force: true });
+    if (peer.exitCode === null && peer.signalCode === null) {
+      await once(peer, 'exit', { signal: AbortSignal.timeout(5_000) });
+    }
+  }
+}, 85_000);

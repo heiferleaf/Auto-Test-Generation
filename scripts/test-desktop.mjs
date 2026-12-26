@@ -43,6 +43,31 @@ public static class TestDesktop {
     public uint processId, threadId;
   }
 
+  // JOBOBJECT_EXTENDED_LIMIT_INFORMATION uses native pointer alignment.
+  [StructLayout(LayoutKind.Sequential)]
+  struct BasicLimits {
+    public long processTime, jobTime;
+    public uint flags;
+    public UIntPtr minWorkingSet, maxWorkingSet;
+    public uint activeProcesses;
+    public UIntPtr affinity;
+    public uint priority, scheduling;
+  }
+  [StructLayout(LayoutKind.Sequential)]
+  struct ExtendedLimits {
+    public BasicLimits basic;
+    public ulong readOps, writeOps, otherOps, readBytes, writeBytes, otherBytes;
+    public UIntPtr processMemory, jobMemory, peakProcessMemory, peakJobMemory;
+  }
+  [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+  static extern IntPtr CreateJobObject(IntPtr security, string name);
+  [DllImport("kernel32.dll", SetLastError=true)]
+  static extern bool SetInformationJobObject(IntPtr job, int kind, ref ExtendedLimits limits, int size);
+  [DllImport("kernel32.dll", SetLastError=true)]
+  static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+  [DllImport("kernel32.dll", SetLastError=true)] static extern uint ResumeThread(IntPtr thread);
+  [DllImport("kernel32.dll", SetLastError=true)] static extern bool TerminateProcess(IntPtr process, uint code);
+
   [DllImport("user32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
   static extern IntPtr CreateDesktop(string name, IntPtr device, IntPtr mode, int flags, int access, IntPtr security);
   [DllImport("user32.dll")] static extern bool CloseDesktop(IntPtr desktop);
@@ -62,19 +87,43 @@ public static class TestDesktop {
     var desktop = CreateDesktop(startup.desktop, IntPtr.Zero, IntPtr.Zero, 0, 0x1ff, IntPtr.Zero);
     if (desktop == IntPtr.Zero) throw new Win32Exception();
     try {
-      Child child;
-      // CREATE_NO_WINDOW suppresses a console, not the test application's GUI.
-      const int noConsole = 0x08000000, belowNormal = 0x4000;
-      if (!CreateProcess(node, new StringBuilder(command), IntPtr.Zero, IntPtr.Zero, true,
-          noConsole | belowNormal, IntPtr.Zero, null, ref startup, out child)) throw new Win32Exception();
-      CloseHandle(child.thread);
+      // The launcher holds the only job handle. Normal exit and launcher failure
+      // both release the job, including descendants left by an interrupted hook.
+      var job = CreateJobObject(IntPtr.Zero, null);
+      if (job == IntPtr.Zero) throw new Win32Exception();
       try {
-        int status;
-        if (WaitForSingleObject(child.process, uint.MaxValue) != 0 || !GetExitCodeProcess(child.process, out status))
+        const int extendedLimitInfo = 9;
+        const uint killOnJobClose = 0x2000;
+        var limits = new ExtendedLimits { basic = new BasicLimits { flags = killOnJobClose } };
+        if (!SetInformationJobObject(job, extendedLimitInfo, ref limits, Marshal.SizeOf(typeof(ExtendedLimits))))
           throw new Win32Exception();
-        return status;
-      } finally { CloseHandle(child.process); }
+        return RunMember(node, command, job, ref startup);
+      } finally { CloseHandle(job); }
     } finally { CloseDesktop(desktop); }
+  }
+
+  static int RunMember(string node, string command, IntPtr job, ref Startup startup) {
+    // Suspend before joining the job so even the first worker is accounted for.
+    const int noConsole = 0x08000000, belowNormal = 0x4000, suspended = 4;
+    Child child;
+    if (!CreateProcess(node, new StringBuilder(command), IntPtr.Zero, IntPtr.Zero, true,
+        noConsole | belowNormal | suspended, IntPtr.Zero, null, ref startup, out child)) throw new Win32Exception();
+    try {
+      if (!AssignProcessToJobObject(job, child.process)) {
+        var cause = new Win32Exception();
+        // Only this never-started process is outside the job.
+        if (!TerminateProcess(child.process, 1)) throw new Win32Exception();
+        throw cause;
+      }
+      if (ResumeThread(child.thread) == uint.MaxValue) throw new Win32Exception();
+      int status;
+      if (WaitForSingleObject(child.process, uint.MaxValue) != 0 || !GetExitCodeProcess(child.process, out status))
+        throw new Win32Exception();
+      return status;
+    } finally {
+      CloseHandle(child.thread);
+      CloseHandle(child.process);
+    }
   }
 }
 '@
