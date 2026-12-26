@@ -29,8 +29,10 @@ function conditionDescription(condition: Assertion | undefined): string {
 function describeOperations(step: Step): string[] {
   if (!isLeafStep(step)) {
     const control = step.control;
-    return control?.kind === 'if' || (control?.kind === 'while' && control.condition)
+    const group = control?.kind === 'if' || (control?.kind === 'while' && control.condition)
       ? [conditionDescription(control.condition)] : [];
+    if (step.expect) group.push(`后置${conditionDescription(step.expect)}`);
+    return group;
   }
   if (step.type === 'assert') return [conditionDescription(stepAssertion(step))];
   const labels: string[] = [];

@@ -1,5 +1,6 @@
 // Production MCP owns launch handles; all application control goes through the shared workbench.
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import type { InteractionEvent } from '../recorder/recorder';
@@ -153,7 +154,7 @@ export function createLiveSession(root = PROJECT_ROOT, options: { workbenchUrl?:
       if (openingSocket === candidate) openingSocket = undefined;
     }
   };
-  const getRpc = async () => {
+  const resolveRpc = async () => {
     const handle = await ensureWorkbench();
     requireLive();
     if (workbench !== handle) throw new Error('工作台已停止或已切换，请重新连接');
@@ -165,10 +166,19 @@ export function createLiveSession(root = PROJECT_ROOT, options: { workbenchUrl?:
     }
     return pending;
   };
+  // A tool may read state, wait for a port, then write. Never reacquire a
+  // replacement endpoint halfway through that sequence, even after a stop.
+  const requests = new AsyncLocalStorage<{ client?: Promise<RpcClient> }>();
+  const getRpc = () => {
+    const request = requests.getStore();
+    if (!request) return resolveRpc();
+    return request.client ??= resolveRpc();
+  };
   const inner = new WorkbenchAdapter(getRpc, () => lastPort);
 
   const deps: McpDeps & { dispose: () => Promise<void> } = {
     adapter: inner,
+    withWorkbenchRequest: call => requests.run({}, call),
     discoverApp: name => discoverWindowsApps(root, name),
     executeWithTrace: (script, fromStepId) => inner.executeWithTrace(script, fromStepId),
     executeScript: (script, fromStepId, kind, includeProgress) => inner.execute(script, fromStepId, kind, includeProgress),
@@ -221,7 +231,7 @@ export function createLiveSession(root = PROJECT_ROOT, options: { workbenchUrl?:
     },
     async loadScript(raw: unknown): Promise<Script> {
       const script = parseLoadScriptArg(raw);
-      await (await getRpc()).call('loadScript', [script]);
+      await inner.loadScript(script);
       return script;
     },
     dispose() {

@@ -149,8 +149,9 @@ export function isPureTimer(step: Step): boolean {
   return step.type === 'wait' && step.params?.key === undefined && step.expect === undefined;
 }
 
-/** 和执行器一致的条件入口；assert.expect 优先，waitUntil 用 params.assertion。 */
+/** 组只执行 expect。叶子 assert 优先使用 expect，叶子 waitUntil 使用 params.assertion。 */
 export function stepAssertion(step: Step): Assertion | undefined {
+  if (!isLeafStep(step)) return step.expect;
   if (step.type === 'assert') return step.expect ?? step.params?.assertion;
   if (step.type === 'waitUntil') return step.params?.assertion;
   return step.expect;

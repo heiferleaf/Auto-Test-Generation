@@ -9,6 +9,7 @@ import { WebSocketServer, type WebSocket } from 'ws';
 import type { IncomingMessage } from 'node:http';
 import { CdpError, PlaywrightCdpAdapter, readTargetSnapshot } from '../cdp/adapter';
 import { runAssertion } from '../executor/assert';
+import { SCRIPT_CAPABILITIES } from '../script/capabilities';
 import { restoreTargetWindow } from '../cdp/window-restore';
 import { readTargetOptions } from '../cdp/option-observation';
 import { readTargetText } from '../cdp/text-observation';
@@ -20,7 +21,7 @@ import { importScript as loadScriptJson } from '../script/io';
 import { KernelSession } from '../session/kernel-session';
 import type { KernelAdapter, RunSceneOptions } from '../session/kernel-adapter';
 
-type RpcReq = { id: number; method: keyof UiKernel | 'loadScript' | 'session.state' | 'refreshTargets' | 'snapshotTarget' | 'readText' | 'readOptions' | 'restoreWindow' | 'playbackTrace'; args: unknown[] };
+type RpcReq = { id: number; method: keyof UiKernel | 'loadScript' | 'script.capabilities' | 'session.state' | 'refreshTargets' | 'snapshotTarget' | 'readText' | 'readOptions' | 'restoreWindow' | 'playbackTrace'; args: unknown[] };
 type RpcRes = { id: number; ok: true; result?: unknown } | { id: number; ok: false; error: string };
 /** 服务端主动推送消息（非请求/响应），用于录制增量事件、运行进度等。 */
 type WsEvent = { type: 'event'; event: string; data: unknown };
@@ -178,6 +179,10 @@ export function attachKernelBridge(
       };
       try {
         const method = req.method;
+        if (method === 'script.capabilities') {
+          send({ id: req.id, ok: true, result: SCRIPT_CAPABILITIES });
+          return;
+        }
         if (method === 'session.state') { send({ id: req.id, ok: true, result: session.state }); return; }
         if (method === 'refreshTargets') {
           const list = session.state.connected && session.state.mode === 'idle' && adapter.refreshTargets ? await adapter.refreshTargets() : adapter.listTargets();

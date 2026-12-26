@@ -9,7 +9,7 @@ import { runAssertion, runControlCondition, AssertionError } from './assert';
 import { invokeAction } from './actions';
 import { prepareScriptFiles } from './script-files';
 import type { AssertionContext } from '../vision/judge';
-import { withRootRun, withStepAttempt, withStepTarget } from '../session/run-context';
+import { currentRunTarget, withRootRun, withStepAttempt, withStepTarget } from '../session/run-context';
 import { ScriptError, validateRunnableScript } from '../script/validate';
 import { assertionFailureLocator, snapshotFailureSubject, type FailureSubject } from './failure-context';
 
@@ -47,6 +47,7 @@ type ExecutionState = {
   startPath?: Set<Step>;
   onFailure?: (subject: FailureSubject) => void;
   failureReported: boolean;
+  explicitTargetSelected?: boolean;
   ctx: AssertionContext | null;
   files: ReadonlyMap<string, readonly string[]>;
 };
@@ -143,7 +144,7 @@ async function runNode(adapter: CdpAdapter, node: Step, onStep: StepProgress, st
       }
       break;
     case 'if': {
-      const passed = await evaluateCondition(adapter, node, onStep, state);
+      const passed = await observeGroup(adapter, node, onStep, state, 'branch-condition');
       const chosen = childrenOf(node)[passed ? 0 : 1];
       if (chosen) await runNode(adapter, chosen, onStep, state);
       break;
@@ -155,7 +156,7 @@ async function runNode(adapter: CdpAdapter, node: Step, onStep: StepProgress, st
       if (!ctrl.condition && children.length === 0) break;
       // 起点在循环体内时，首轮仍需判断条件，命中起点后每轮执行整个循环体。
       for (let i = 0; i < count; i++) {
-        if (ctrl.condition && !await evaluateCondition(adapter, node, onStep, state)) break;
+        if (ctrl.condition && !await observeGroup(adapter, node, onStep, state, 'branch-condition')) break;
         for (const child of children) {
           await runNode(adapter, child, onStep, state);
         }
@@ -163,18 +164,39 @@ async function runNode(adapter: CdpAdapter, node: Step, onStep: StepProgress, st
       break;
     }
   }
+
+  // Only a normally completed group whose run actually began can assert its outcome.
+  if (node.expect && state.started) await observeGroup(adapter, node, onStep, state, 'postcondition');
 }
 
-/** 进度只代表本次判断。假值是正常判断结果，子步骤失败由子步骤单独报告。 */
-async function evaluateCondition(adapter: CdpAdapter, node: Step, onStep: StepProgress, state: ExecutionState): Promise<boolean> {
+async function selectScriptTarget(adapter: CdpAdapter, node: Step, state: ExecutionState): Promise<void> {
+  if (typeof node.target === 'string') {
+    await adapter.selectTarget(node.target);
+    state.explicitTargetSelected = true;
+  } else if (node.target === undefined && !isLeafStep(node) && state.explicitTargetSelected && !currentRunTarget(adapter)) {
+    // A legacy adapter with just a mutable cursor cannot recover the original page.
+    throw new Error('当前适配器无法确认组的默认界面，不能沿用上一个显式目标');
+  }
+}
+
+/** A decision chooses a path. An unmet outcome stops the run without re-entering it. */
+async function observeGroup(
+  adapter: CdpAdapter, node: Step, onStep: StepProgress, state: ExecutionState,
+  kind: 'branch-condition' | 'postcondition',
+): Promise<boolean> {
   await onStep(node.id, 'running');
-  const condition = node.control?.condition;
+  const condition = kind === 'postcondition' ? node.expect : node.control?.condition;
   let phase: FailureSubject['phase'] = 'target';
   try {
     return await withStepTarget(adapter, node.target, true, async () => {
-      if (typeof node.target === 'string') await adapter.selectTarget(node.target);
-      phase = 'branch-condition';
+      await selectScriptTarget(adapter, node, state);
+      phase = kind;
       if (!condition) throw new Error('缺少判断条件');
+      if (kind === 'postcondition') {
+        await checkExpectation(adapter, node.id, condition, state);
+        await onStep(node.id, 'pass');
+        return true;
+      }
       const result = await runControlCondition(adapter, condition, state.ctx);
       await onStep(node.id, 'pass', result.passed);
       return result.passed;
@@ -223,7 +245,7 @@ async function runStep(adapter: CdpAdapter, step: Step, state: ExecutionState): 
   let locator: Locator | undefined;
   try {
     // Target selection is part of the step, so a disappeared target retains the same failure id.
-    if (typeof step.target === 'string') await adapter.selectTarget(step.target);
+    await selectScriptTarget(adapter, step, state);
 
     if (step.type === 'assert') {
       const assertion = step.expect ?? step.params?.assertion;

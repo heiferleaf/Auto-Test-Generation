@@ -5,6 +5,7 @@ import type { RestoreWindowRequest, WindowState } from '../cdp/window-restore';
 import type { OptionsRequest, OptionsPage } from '../cdp/option-observation';
 import type { TextRequest, TextObservation } from '../cdp/text-observation';
 import type { Script, Locator } from '../types/step';
+import { requiredCapabilities } from '../script/capabilities';
 import type { InteractionEvent } from '../recorder/recorder';
 import { RpcTransportError, type RpcClient } from '../transport/rpc-client';
 import type { RunResult, RunResultWithProgress, RunResultWithTrace } from '../types/run';
@@ -38,6 +39,7 @@ export class WorkbenchAdapter implements CdpAdapter, VisualCapable {
   };
   private async getClient(): Promise<RpcClient> {
     const client = await this.rpc();
+    if (client.isClosed) throw new RpcTransportError('WORKBENCH_CONNECTION_CHANGED', 'not-sent');
     if (client !== this.client) {
       this.client?.off('session-state', this.applyState);
       this.client?.off('transport-close', this.transportClosed);
@@ -156,13 +158,35 @@ export class WorkbenchAdapter implements CdpAdapter, VisualCapable {
     if (this.recording === owner) this.recording = undefined;
     return events;
   }
+  /** Check only capabilities needed by this draft, before sending the draft itself. */
+  private async scriptClient(script: Script): Promise<RpcClient> {
+    const client = await this.getClient();
+    const required = requiredCapabilities(script);
+    if (!required.length) return client;
+    const unsupported = '当前工作台无法确认脚本的组后置校验能力，请更新并重新启动工作台。未发送脚本';
+    let advertised: unknown;
+    try {
+      advertised = await client.call('script.capabilities', [], 3000);
+    } catch (error) {
+      if (error instanceof RpcTransportError) throw new Error('工作台连接中断或超时，未发送脚本', { cause: error });
+      throw new Error(unsupported, { cause: error });
+    }
+    if (!Array.isArray(advertised) || !advertised.every(value => typeof value === 'string')
+        || !required.every(key => advertised.includes(key))) throw new Error(unsupported);
+    return client;
+  }
+
+  async loadScript(script: Script): Promise<void> {
+    await (await this.scriptClient(script)).call('loadScript', [script]);
+  }
+
   /** Older bridges must reject this request before any action, with no fallback to ordinary playback. */
   async executeWithTrace(script: Script, fromStepId?: string) {
-    return (await this.getClient()).call<RunResultWithTrace>('playbackTrace', [script, fromStepId], 900_000);
+    return (await this.scriptClient(script)).call<RunResultWithTrace>('playbackTrace', [script, fromStepId], 900_000);
   }
 
   async execute(script: Script, fromStepId?: string, kind: 'script' | 'probe' = 'script', includeProgress = false) {
     const options = includeProgress ? { kind, includeProgress } : { kind };
-    return (await this.getClient()).call<RunResult | RunResultWithProgress>('playback', [script, fromStepId, options], 900_000);
+    return (await this.scriptClient(script)).call<RunResult | RunResultWithProgress>('playback', [script, fromStepId, options], 900_000);
   }
 }

@@ -178,7 +178,8 @@ export class KernelSession {
       return scene;
     }
     const unconfirmed = (subject !== undefined && !confirmed)
-      || (!confirmed && step !== undefined && isLeafStep(step) && step.type !== 'assert' && step.expect !== undefined);
+      || (!confirmed && step?.expect !== undefined && (isLeafStep(step)
+        ? step.type !== 'assert' : step.control?.condition !== undefined));
     // The shared operation remains busy until evidence is acquired, so the next run cannot change the scene.
     try {
       // The run's frozen index resolves to the original entry, even if observation selected another interface.
@@ -197,7 +198,7 @@ export class KernelSession {
         let locator = confirmed?.locator;
         if (!confirmed && step) {
           // Legacy adapters still use the actual observer's scope, never a redundant locator on a page-wide condition.
-          if (step.control?.kind === 'if' || step.control?.kind === 'while') locator = assertionFailureLocator(step.control.condition);
+          if (!isLeafStep(step)) locator = assertionFailureLocator(step.expect ?? step.control?.condition);
           else if (step.type === 'assert' || step.type === 'waitUntil') locator = assertionFailureLocator(stepAssertion(step));
           else locator = step.locator;
         }

@@ -39,6 +39,8 @@ export type LaunchTargetFn = (opts: { name?: string; port?: number }) => Promise
 
 export type McpDeps = {
   adapter: McpAdapter;
+  /** Pin the first workbench connection for the duration of a composite tool call. */
+  withWorkbenchRequest?: (call: () => Promise<ToolResult>) => Promise<ToolResult>;
   loadScript: (raw: unknown) => Promise<Script> | Script;
   launchTarget: LaunchTargetFn;
   discoverApp?: (name: string) => Promise<AppMatches>;
@@ -173,7 +175,12 @@ function probeId(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${seq}`;
 }
 
-export async function dispatchTool(name: string, rawArgs: unknown, deps: McpDeps): Promise<ToolResult> {
+export function dispatchTool(name: string, rawArgs: unknown, deps: McpDeps): Promise<ToolResult> {
+  const invoke = () => dispatchRequest(name, rawArgs, deps);
+  return deps.withWorkbenchRequest ? deps.withWorkbenchRequest(invoke) : invoke();
+}
+
+async function dispatchRequest(name: string, rawArgs: unknown, deps: McpDeps): Promise<ToolResult> {
   const args = asArgs(rawArgs);
   try {
     switch (name) {

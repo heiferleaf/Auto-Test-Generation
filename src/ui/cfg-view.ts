@@ -209,7 +209,7 @@ export function buildCfgGraph(script: Script): CfgGraph {
 // 从 types/step 引入（而非 './shell'）：CfgView 是与列表同级的视图组件，
 // 不应反向依赖编排者 UiShell（架构文档：CfgView 仅依赖 Script/Step 类型）。
 import type { StepRunStatus } from '../types/step';
-import { compactLabel, describeStepBody, describeDecision, TYPE_LABEL } from './step-label';
+import { compactLabel, describeStepBody, describeDecision, withPostcondition, TYPE_LABEL } from './step-label';
 
 /** 流图画布点阵间距：铺满 pan 世界，不要密成整页钉板。 */
 const CFG_DOT_GAP_PX = 20;
@@ -670,8 +670,10 @@ export class CfgView {
       el.setAttribute('data-cfg-top', 'true');
     }
     el.setAttribute('data-cfg-draggable', 'true');
-    const hideSeqChrome = !!branch && !node.isLeaf && node.kind === 'sequence'
-      && isRedundantBranchSeqLabel(this.stepIndex.get(node.id)?.control?.name?.trim() || '顺序组');
+    // A generic branch title may be redundant, its outcome is not.
+    const group = this.stepIndex.get(node.id);
+    const hideSeqChrome = !!branch && !node.isLeaf && node.kind === 'sequence' && !group?.expect
+      && isRedundantBranchSeqLabel(group?.control?.name?.trim() || '顺序组');
     if (hideSeqChrome) el.setAttribute('data-cfg-seq-in-branch', 'true');
     if (!node.isLeaf) {
       const known = (CONTROL_KINDS as readonly string[]).includes(node.kind);
@@ -808,7 +810,8 @@ export class CfgView {
     // 同上：穷尽性 switch，新增控制流类型时编译期报错而非静默标成"顺序 sequence"。
     const kind: ControlKind = node.kind;
     let base: string;
-    const control = this.stepIndex.get(node.id)?.control;
+    const step = this.stepIndex.get(node.id);
+    const control = step?.control;
     switch (kind) {
       case 'while':
       case 'if': base = describeDecision(kind, control, node.loopCount); break;
@@ -818,6 +821,7 @@ export class CfgView {
         warnUnknownControlKind(kind);
         base = `未知控制结构（${String(kind)}）`;
     }
+    base = withPostcondition(base, step?.expect);
     // 折叠时附子节点计数，让用户不展开也能判断组规模。
     if (this.collapsed.has(node.id)) {
       base += `（${countLeaves(node)} 步）`;

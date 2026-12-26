@@ -6,7 +6,7 @@
 // 同一步骤在列表与图上显示不一致。故收敛到此处，两个视图共用。
 
 import type { Assertion, AssertionKind, Locator, Step, StepType } from '../types/step';
-import { DEFAULT_WAIT_UNTIL_TIMEOUT_MS, stepAssertion } from '../types/step';
+import { DEFAULT_WAIT_UNTIL_TIMEOUT_MS, isLeafStep, stepAssertion } from '../types/step';
 import { DEFAULT_SCREENSHOT_BASELINE } from '../script/baseline-name';
 export { stepAssertion } from '../types/step';
 
@@ -104,10 +104,13 @@ function actionBody(step: Step, format: LabelText): string {
   return loc || format(step.control?.name?.trim() || step.id);
 }
 
+export function withPostcondition(body: string, expect?: Assertion, format: LabelText = compactLabel): string {
+  return expect ? `${body} · 后置校验 ${describeAssertion(expect, format)}` : body;
+}
+
 export function describeStepBody(step: Step, format: LabelText = compactLabel): string {
   const body = actionBody(step, format);
-  return step.type !== 'assert' && step.expect
-    ? `${body} · 后置校验 ${describeAssertion(step.expect, format)}` : body;
+  return step.type === 'assert' ? body : withPostcondition(body, step.expect, format);
 }
 
 /** 组标题和运行提示展示实际参与决策的条件，避免误读承载组的叶子类型。 */
@@ -124,8 +127,10 @@ export function describeDecision(kind: 'if' | 'while', control?: Step['control']
  * 无定位信息时回退到 step.id，保证节点上永远有可读文字而非空白。
  */
 export function describeStepBrief(step: Step, format: LabelText = compactLabel): string {
-  if (step.control?.kind === 'if' || step.control?.kind === 'while') {
-    return describeDecision(step.control.kind, step.control);
+  const control = step.control;
+  if (control && !isLeafStep(step)) {
+    const title = control.kind === 'sequence' ? format(control.name?.trim() || '顺序组') : describeDecision(control.kind, control);
+    return withPostcondition(title, step.expect, format);
   }
   const verb = TYPE_LABEL[step.type] ?? step.type;
   return `${verb} ${describeStepBody(step, format)}`;

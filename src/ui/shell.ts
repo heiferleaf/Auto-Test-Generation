@@ -159,7 +159,7 @@ function fileReferences(files: string[]): HTMLDetailsElement {
 
 /** 沿用已导入条件所在字段，避免编辑低优先级副本导致执行结果仍是旧条件。 */
 function assertionEditPatch(step: Step, assertion: Assertion): Partial<Step> {
-  return step.type !== 'waitUntil' && step.expect !== undefined
+  return !isLeafStep(step) || (step.type !== 'waitUntil' && step.expect !== undefined)
     ? { expect: assertion } : { params: { ...step.params, assertion } };
 }
 
@@ -1191,6 +1191,7 @@ export class UiShell {
     title.textContent = `编辑步骤：${describeStepBrief(step)}`;
     area.appendChild(title);
 
+    const leaf = isLeafStep(step);
     const pickField = pickFieldFor(step);
 
     // 组节点详情：组名、循环次数、Else。拆包只在选区浮动钮上，不进详情。
@@ -1225,7 +1226,7 @@ export class UiShell {
     }
 
     // 定位：先给人看封装（role + [name] + 截断 css），完整 css 放可展开字段里改。
-    if (step.locator) {
+    if (leaf && step.locator) {
       if (!pickField) {
         const encap = document.createElement('div');
         encap.className = 'ui-shell-encap';
@@ -1240,16 +1241,16 @@ export class UiShell {
       }
       area.appendChild(this.renderLocatorPaths(step, step.locator, 'locator'));
     }
-    if (step.type === 'selectFile' && step.params?.files?.length) {
+    if (leaf && step.type === 'selectFile' && step.params?.files?.length) {
       area.appendChild(fileReferences(step.params.files));
     }
     // 参数：fill/select 的 value、wait 的 durationMs、waitUntil/assert 的 timeoutMs。
     const val = step.params?.value ?? (step.type === 'select' ? step.params?.optionText : undefined);
-    if (step.type === 'fill' || val !== undefined) {
+    if (leaf && (step.type === 'fill' || val !== undefined)) {
       const byLabel = step.type === 'select' && step.params?.value === undefined;
       area.appendChild(this.editField(step, byLabel ? 'params.optionText' : 'params.value', step.type === 'select' ? (byLabel ? '选项显示文字' : '选项实际值') : '输入值(value)', val));
     }
-    if (isLeafStep(step) && step.type === 'wait' && step.params?.key !== undefined) {
+    if (leaf && step.type === 'wait' && step.params?.key !== undefined) {
       const text = document.createElement('textarea');
       text.required = true;
       text.rows = 2;
@@ -1261,7 +1262,7 @@ export class UiShell {
       limit.step = 'any';
       area.appendChild(this.editField(step, 'params.durationMs', `最长等待（毫秒，默认 ${DEFAULT_WAIT_UNTIL_TIMEOUT_MS}）`,
         deadline === undefined ? '' : String(deadline), { field: limit }));
-    } else if (step.params?.durationMs !== undefined) {
+    } else if (leaf && step.params?.durationMs !== undefined) {
       area.appendChild(this.editField(step, 'params.durationMs', '等待毫秒(durationMs)', String(step.params.durationMs)));
     }
     // 断言表单顺序：类型 → 点选（若需要）→ 期望值（若需要）→ 最长等待 → 确定；关闭用右上角 X。
@@ -1271,7 +1272,7 @@ export class UiShell {
       const options = ASSERTION_UI_KINDS.some(o => o.value === assertion.kind) ? ASSERTION_UI_KINDS
         : [...ASSERTION_UI_KINDS, { value: assertion.kind, label: assertionKindLabel(assertion.kind) }];
       const kindRow = this.wrapAssertSlot('kind', this.editSelect(
-        step, 'assertion.kind', step.type === 'assert' || step.type === 'waitUntil' ? '类型' : '后置校验类型', options, assertion.kind,
+        step, 'assertion.kind', leaf && (step.type === 'assert' || step.type === 'waitUntil') ? '类型' : '后置校验类型', options, assertion.kind,
         (v) => this.onKindChange(step.id, 'assertion', v),
       ));
       const help = assertionKindHelp(assertion.kind);
@@ -1283,8 +1284,9 @@ export class UiShell {
         kindRow.appendChild(hint);
       }
       area.appendChild(kindRow);
-      if (pickField === 'assertion-locator' && assertionShowsPick(assertion.kind)) {
-        area.appendChild(this.wrapAssertSlot('pick', this.renderPickBlock(step, pickField, assertion, '在软件中点选')));
+      if (assertionShowsPick(assertion.kind)) {
+        const label = leaf ? '在软件中点选' : '点选组的后置校验对象';
+        area.appendChild(this.wrapAssertSlot('pick', this.renderPickBlock(step, 'assertion-locator', assertion, label)));
       }
       if (assertionNeedsValue(assertion.kind)) {
         const spec = assertionSpec(assertion.kind);
@@ -1297,14 +1299,14 @@ export class UiShell {
         }
       }
       if (!assertionShowsPick(assertion.kind) && locatorIsPresent(assertion.locator)) area.appendChild(this.renderLocatorPaths(step, assertion.locator, 'assertion.locator'));
-      if (step.type === 'waitUntil') {
+      if (leaf && step.type === 'waitUntil') {
         area.appendChild(this.wrapAssertSlot(
           'timeout',
           this.editField(step, 'params.timeoutMs', '最长等待(ms)', String(step.params?.timeoutMs ?? DEFAULT_WAIT_UNTIL_TIMEOUT_MS)),
         ));
       }
     }
-    if (isLeafStep(step) && step.type === 'waitUntil' && step.expect) {
+    if (leaf && step.type === 'waitUntil' && step.expect) {
       // A wait can have its own postcondition. The editable fields above belong to the primary wait.
       const post = step.expect;
       const lines = [assertionKindLabel(post.kind)];
@@ -1346,7 +1348,7 @@ export class UiShell {
       if (!assertionShowsPick(cond.kind) && locatorIsPresent(cond.locator)) area.appendChild(this.renderLocatorPaths(step, cond.locator, 'condition.locator'));
     }
 
-    if (step.type === 'eval' && step.params?.code !== undefined) area.appendChild(technicalDetails('执行代码', step.params.code));
+    if (leaf && step.type === 'eval' && step.params?.code !== undefined) area.appendChild(technicalDetails('执行代码', step.params.code));
     if (compactLabel(step.id) !== step.id) area.appendChild(technicalDetails('步骤 ID', step.id));
     if (typeof step.target === 'object') area.appendChild(technicalDetails('详情页业务标识', step.target.frameText));
     else if (step.target) area.appendChild(technicalDetails('界面来源', step.target));
@@ -1802,6 +1804,13 @@ export class UiShell {
     if (!original) return;
     const base = this.editorDraft?.id === t.stepId ? this.editorDraft : original;
     const step = { ...base, ...this.readEditPatch(base) };
+    const shared = !isLeafStep(step) && !!step.control?.condition && !!step.expect;
+    if (shared && targetId && typeof step.target !== 'object' && targetId !== (step.target ?? this.uniquePageId())) {
+      this.editorDraft = step;
+      this.exitPickMode();
+      this.setBanner('进入条件和组期望共用同一界面。已保留原稿，跨界面结果请另插入独立校验步骤。');
+      return;
+    }
     let patch: Partial<Step>;
     if (t.field === 'assertion-locator') {
       const assertion = stepAssertion(step) ?? { kind: 'visible' as const };
@@ -1812,7 +1821,7 @@ export class UiShell {
       patch = { control: { ...ctrl, condition: { ...condition, locator: clean } } };
     }
     // Picking edits the locator. A transient observation ID cannot replace a reusable binding.
-    if (targetId && typeof step.target !== 'object') patch.target = targetId;
+    if (targetId && !shared && typeof step.target !== 'object') patch.target = targetId;
     this.editorDraft = { ...step, ...patch };
     this.exitPickMode();
     if (typeof step.target === 'object') this.setBanner('已更新定位，回放时仍按详情页业务标识查找。');
@@ -2386,16 +2395,21 @@ export class UiShell {
   private shotRequests = new Map<string, number>();
   private nextShotRequest = 0;
 
+  private uniquePageId(): string | undefined {
+    try {
+      const pages = this.kernel.listTargets().filter(entry => entry.type === 'page');
+      if (pages.length === 1) return pages[0].id;
+    } catch { /* The connection cannot yet confirm a unique main page. */ }
+    return undefined;
+  }
+
   /** A draft follows the same default as replay. An Agent's observation cursor may be on another page. */
   private async captureDraftShot(step: Step): Promise<void> {
     if (!this.connected || isPureTimer(step)) return;
     if (typeof step.target === 'object') return;
     let target = step.target;
     if (!target) {
-      try {
-        const pages = this.kernel.listTargets().filter(entry => entry.type === 'page');
-        if (pages.length === 1) target = pages[0].id;
-      } catch { /* No trustworthy target list, keep this step without a picture. */ }
+      target = this.uniquePageId();
       if (!target) {
         if (this.invalidatedShots.has(step.id)) {
           this.invalidatedShots.set(step.id, '定位已修改，无法确认唯一软件界面，暂无截图。');
