@@ -28,9 +28,10 @@ export function appName(raw: unknown): string {
   return raw.trim();
 }
 
-function verifiedName(key: string, item: Candidate): string | undefined {
-  const exe = win32.basename(item.realPath);
-  if (!/\.exe$/i.test(exe) || win32.basename(item.appPath).toLowerCase() !== exe.toLowerCase()) return;
+/** Determine relevance only. A name match does not establish that the file is accessible. */
+export function matchingProgramName(key: string, item: Candidate): string | undefined {
+  const exe = win32.basename(item.appPath);
+  if (!/\.exe$/i.test(exe)) return;
   if (/^(?:unins\d*|uninstall(?:er)?|setup|installer|update|updater|squirrel|crashpad_handler)\.exe$/i.test(exe)) return;
   const same = (name?: string) => !!name && nameKey(name) === key;
   if (same(exe)) return exe.slice(0, -4);
@@ -44,7 +45,8 @@ export function matchLocalApps(name: string, inventory: DiscoveryInventory): App
   const key = nameKey(appName(name));
   const unique = new Map<string, AppMatch>();
   for (const item of inventory) {
-    const label = verifiedName(key, item);
+    if (!item.realPath || win32.basename(item.appPath).toLowerCase() !== win32.basename(item.realPath).toLowerCase()) continue;
+    const label = matchingProgramName(key, item);
     if (!label) continue;
     const path = item.realPath.toLowerCase();
     if (!unique.has(path)) unique.set(path, { name: label, appPath: item.realPath, running: false, ports: [] });

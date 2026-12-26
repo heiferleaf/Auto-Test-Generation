@@ -1,7 +1,7 @@
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { tcpListeners } from '../cdp/launch-process';
-import { matchLocalApps, nameKey, type AppMatches, type DiscoveryInventory } from './app-discovery';
+import { matchLocalApps, matchingProgramName, nameKey, type AppMatches, type DiscoveryInventory } from './app-discovery';
 import { loadTargetCatalog } from './launch-target';
 import { REGISTRATION_READER } from './windows-registration';
 import { WINDOWS_ARGV } from './windows-argv';
@@ -18,9 +18,16 @@ function Name-Key([string] $value) {
 function Local-Path([string] $path) { return $path -match '^[a-z]:[\\/]' }
 $files = @{}
 $rows = [Collections.Generic.List[object]]::new()
-function Add-File([string] $file, [string] $label) {
+function Add-File([string] $file, [string] $label, [bool] $registered = $false) {
   if (!(Local-Path $file) -or $file -notmatch '\.exe$' -or $files.ContainsKey($file)) { return }
-  $item = Get-Item -LiteralPath $file -ErrorAction SilentlyContinue
+  # Missing registered files are stale. Access errors leave a known candidate unresolved.
+  # PATH, in contrast, contains speculative paths for unrelated programs.
+  if ($registered -or $label) {
+    try { $item = Get-Item -LiteralPath $file -ErrorAction Stop }
+    catch { if ($_.CategoryInfo.Category -eq 'ObjectNotFound') { return }; throw }
+  } else {
+    $item = Get-Item -LiteralPath $file -ErrorAction SilentlyContinue
+  }
   if (!$item -or $item.PSIsContainer) { return }
   $row = @{ appPath=$item.FullName; displayName=$label }
   if ($label) {
@@ -30,16 +37,16 @@ function Add-File([string] $file, [string] $label) {
   $files[$item.FullName] = $true
   $rows.Add($row)
 }
-foreach ($file in $query.presets) { Add-File $file '' }
+foreach ($file in $query.presets) { Add-File $file '' $true }
 ${REGISTRATION_READER}
 foreach ($app in (Read-Installations)) {
   if ((Name-Key $app.DisplayName) -ne $query.key) { continue }
   $dir = ([string] $app.InstallLocation).Trim().Trim('"')
   if ($dir) {
     if (Local-Path $dir) {
-      foreach ($file in (Get-ChildItem -LiteralPath $dir -File -Filter '*.exe' -ErrorAction SilentlyContinue)) {
-        Add-File $file.FullName $app.DisplayName
-      }
+      try { $executables = Get-ChildItem -LiteralPath $dir -File -Filter '*.exe' -ErrorAction Stop }
+      catch { if ($_.CategoryInfo.Category -eq 'ObjectNotFound') { continue }; throw }
+      foreach ($file in $executables) { Add-File $file.FullName $app.DisplayName }
     }
   } elseif ($app.DisplayIcon -match '^"?(.+?\.exe)(?:"|,|$)') {
     Add-File $Matches[1] $app.DisplayName
@@ -76,7 +83,7 @@ foreach ($app in (Get-CimInstance Win32_Process -Property Name,ExecutablePath,Pr
     }
     continue
   }
-  if (!$files.ContainsKey($path) -and (Name-Key $app.Name) -ne $query.key) { continue }
+  if (!$files.ContainsKey($path) -and !$expected.ContainsKey((Name-Key $app.Name))) { continue }
   $row = @{ appPath=$path; running=$true; processName=$app.Name }
   $rows.Add($row)
   if (!$app.CommandLine -or $app.CommandLine -notlike '*remote-debugging-port*') { continue }
@@ -132,18 +139,31 @@ export async function discoverWindowsApps(root: string, name: string): Promise<A
     }
     const inventory: DiscoveryInventory = [];
     for (const item of candidates) {
-      if (!item.appPath) {
-        const aliases = knownNames.has(nameKey(item.processName ?? '')) ? [name] : [];
-        inventory.push({ ...item, aliases });
+      let realPath: string | undefined;
+      if (item.appPath) {
+        try {
+          const resolved = realpathSync(item.appPath);
+          if (statSync(resolved).isFile()) realPath = resolved;
+        } catch (error) {
+          // A removed file is a stale entry. A relevant installation we cannot
+          // inspect is not evidence that another installation is the only one.
+          const code = (error as NodeJS.ErrnoException).code;
+          if (!item.running && code !== 'ENOENT' && code !== 'ENOTDIR' &&
+              (knownPaths.has(item.appPath.toLowerCase()) || matchingProgramName(key, item))) throw error;
+        }
+      }
+      if (!realPath) {
+        // The OS reported a process. Losing access to its file cannot prove the application is idle.
+        if (item.running) {
+          const processName = item.processName || basename(item.appPath);
+          const aliases = knownNames.has(nameKey(processName)) ? [name] : [];
+          inventory.push({ running: true, appPath: '', realPath: '', processName, aliases });
+        }
         continue;
       }
-      try {
-        const realPath = realpathSync(item.appPath);
-        if (!statSync(realPath).isFile()) continue;
-        const aliases = knownPaths.has(realPath.toLowerCase()) ? [name] : [];
-        const ports = item.port && listening.has(item.pid + ':' + item.port) ? [item.port] : [];
-        inventory.push({ ...item, realPath, aliases, ports });
-      } catch { /* A recently closed app or stale installation need not prevent other matches. */ }
+      const aliases = knownPaths.has(realPath.toLowerCase()) ? [name] : [];
+      const ports = item.port && listening.has(item.pid + ':' + item.port) ? [item.port] : [];
+      inventory.push({ ...item, realPath, aliases, ports });
     }
     return matchLocalApps(name, inventory);
   } catch {
