@@ -11,6 +11,7 @@ import { WebSocket } from 'ws';
 import { httpToKernelWs } from '../src/mcp/bridge-rpc';
 import { RpcClient, type RpcSocket } from '../src/transport/rpc-client';
 import { SCRIPT_SCHEMA } from '../src/types/step';
+import { readDesktop } from './fixtures/read-desktop';
 import { sourceRoot } from './helpers/independent-rd0305-source';
 
 const executablePath = process.env.ATG_RENDERED_TEXT_ELECTRON;
@@ -34,6 +35,7 @@ describe.runIf(executablePath && process.env.ATG_WINDOW_CLICK_LIVE === '1')('ord
   // Each ordinary window state gets an independent renderer and kernel so a stalled run cannot affect its neighbor.
   beforeEach(async () => {
     ownsWorkbench = false;
+    if (process.platform === 'win32') readDesktop({ requireIsolation: true });
     profile = await mkdtemp(join(tmpdir(), 'window-visibility-'));
     app = await _electron.launch({ executablePath, args: [fixture, '--user-data-dir=' + profile] });
     await app.firstWindow();

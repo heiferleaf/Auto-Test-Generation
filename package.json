@@ -6,6 +6,7 @@
   "description": "面向 Electron 桌面客户端的自动化测试平台（CDP + Playwright + 自研 MCP）",
   "scripts": {
     "test": "vitest run",
+    "test:desktop": "node scripts/test-desktop.mjs",
     "test:watch": "vitest",
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",

@@ -4,6 +4,21 @@
 > 项目约定见 [项目约定](../../AGENTS.md)。日常使用 `npm test` 启动默认回归，真机用例按环境开关启用，
 > 真机测试靠 `CODEBUDDY_LIVE=1` / `WORKBUDDY_LIVE=1` 环境变量开启，命令仍是 `npm test -- <文件>`。
 
+## Windows 后台图形测试
+
+默认回归使用 `npm.cmd test`。Windows 上验证应用主动显示、最小化和恢复时，先在 PowerShell 开一个独立的测试进程。下面第一条脚本可单独验证隔离工具。第二组命令请使用本地测试用 Electron 的实际绝对路径，关闭本次 PowerShell 后环境开关即失效。
+
+```powershell
+$env:ATG_DESKTOP_LIVE = '1'
+npm.cmd run test:desktop -- test/private-desktop.test.ts --maxWorkers=1 --minWorkers=1
+
+$env:ATG_RENDERED_TEXT_ELECTRON = (Resolve-Path '.\node_modules\electron\dist\electron.exe').Path
+$env:ATG_WINDOW_CLICK_LIVE = '1'
+npm.cmd run test:desktop -- test/desktop-start-visibility.electron.test.ts test/restore-window.electron.test.ts test/window-click-state.electron.test.ts --maxWorkers=1 --minWorkers=1
+```
+
+本项目未把 Electron 放进默认依赖。示例路径仅在该处已安装测试二进制时适用。启动器使用独立 Windows 桌面，无须切换当前桌面。启动受阻会返回错误，禁止自动改到用户桌面。三个需要可见窗口的测试会在启动前核对测试进程、直接子进程和输入桌面。隔离工具测试包含参数带空格、标准输出和错误流、内部用例故意失败、启动失败拒绝执行及子进程归属。离屏用例仍保留离屏属性，不能用它代替可见性证明。独立桌面不隔离磁盘、账号、网络和剪贴板，真实软件验收始终另行核实操作权限及数据范围。
+
 ## 发现原生下拉选项并完成真实选择
 
 - 运行 `npm test -- test/read-options-contract.test.ts test/select-contract.test.ts`。检查工具发现、参数与返回页约束、空值优先级，以及传输异常和不支持的旧端是否明确失败。
