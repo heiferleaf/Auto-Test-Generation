@@ -33,12 +33,12 @@ function fieldSelectionSource(identity: Locator): string {
     };
     const select = (${visibleSubjectSource(loc, 'FILL')});
     const originalRole = roleOf(el), originalName = nameOf(el) || el.placeholder;
-    const sameSelection = () => {
+    const sameSelection = nodes => {
       if (roleOf(el) !== originalRole || (nameOf(el) || el.placeholder) !== originalName) return false;
       if (state.subject) {
-        return select(candidates(), el) === state.subject && state.hostOf(state.subject) === el;
+        return select(nodes ?? candidates(), el) === state.subject && state.hostOf(state.subject) === el;
       }
-      if (!identity.css && !identity.xpath) {
+      if (!nodes && !identity.css && !identity.xpath) {
         // Native fields may gain a visible namesake during focus or beforeinput. A draft's
         // own text is mutable, so only compare stable field identity before the edit.
         if (!field || (!identity.name && !identity.role)) return true;
@@ -46,6 +46,10 @@ function fieldSelectionSource(identity: Locator): string {
         const modal = scope(document);
         const alternate = node => {
           if (node === el || !modal.allows(node) || roleOf(node) !== originalRole) return false;
+          if (identity.text && el.editContext) {
+            const text = textOf(node);
+            if (identity.textExact ? text !== identity.text : !text.toLowerCase().includes(identity.text.toLowerCase())) return false;
+          }
           if (!identity.name) return visible(node);
           const name = nameOf(node) || node.placeholder || '';
           return (identity.textExact ? name === identity.name : name.toLowerCase().includes(identity.name.toLowerCase())) && visible(node);
@@ -55,17 +59,39 @@ function fieldSelectionSource(identity: Locator): string {
         }
         return true;
       }
-      // Bare paths may name several fragments in one editor. Count each editing host once.
+      // Several fragments can identify one editor. Count each editing host once.
       const modal = scope(document);
       const hosts = new Set();
-      for (const node of candidates()) {
+      for (const node of nodes ?? candidates()) {
         const host = state.hostOf(node);
-        if (host && modal.allows(node) && modal.allows(host) && visible(host)) hosts.add(host);
+        if (host && !node.closest('[aria-hidden="true"], [inert]') && modal.allows(node) && modal.allows(host) && visible(host)) hosts.add(host);
+        if (hosts.size > 1) throw new Error('FILL: 定位已变化，匹配多个可见编辑目标');
       }
-      return hosts.size === 1 && hosts.has(el);
+      return hosts.has(el);
     };
   `;
 }
+
+const EDITOR_STATE = String.raw`
+    const drawn = node => {
+      const box = node.getBoundingClientRect();
+      if (!box.width || !box.height || node.checkVisibility?.({ checkOpacity: true, checkVisibilityCSS: true }) === false) return false;
+      for (let parent = node; parent; parent = parent.assignedSlot || parent.parentElement || parent.getRootNode().host) {
+        if (parent.matches('[aria-hidden="true" i],[inert],[hidden]')) return false;
+      }
+      return true;
+    };
+    const frameVisible = () => {
+      for (let frame = win.frameElement; frame; frame = frame.ownerDocument.defaultView?.frameElement) {
+        if (!drawn(frame)) return false;
+      }
+      return true;
+    };
+    const focused = () => el.getRootNode().activeElement === el;
+    const originalFieldName = el.getAttribute('name');
+    const originalId = el.getAttribute('data-testid');
+    let selectionError;
+`;
 
 const FOCUS_EDITOR = String.raw`
     const doc = el.ownerDocument;
@@ -74,21 +100,10 @@ const FOCUS_EDITOR = String.raw`
     const field = el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement;
     const originalType = el.type;
     const originalForm = field && el.form;
-    const originalFieldName = el.getAttribute('name');
-    const originalId = el.getAttribute('data-testid');
-    const visible = node => {
-      const box = node.getBoundingClientRect();
-      if (!box.width || !box.height || node.checkVisibility?.({ checkOpacity: true, checkVisibilityCSS: true }) === false) return false;
-      for (let parent = node; parent; parent = parent.assignedSlot || parent.parentElement || parent.getRootNode().host) {
-        if (parent.matches('[aria-hidden="true" i],[inert],[hidden]')) return false;
-      }
-      return true;
-    };
+    ${EDITOR_STATE}
+    const visible = drawn;
     const editable = () => {
-      if (!el.isConnected || el.ownerDocument !== doc || el.editContext || !visible(el)) return false;
-      for (let frame = win.frameElement; frame; frame = frame.ownerDocument.defaultView?.frameElement) {
-        if (!visible(frame)) return false;
-      }
+      if (!el.isConnected || el.ownerDocument !== doc || el.editContext || !visible(el) || !frameVisible()) return false;
       if (field && (el.form !== originalForm || el.getAttribute('name') !== originalFieldName)) return false;
       if (field ? el.matches(':disabled') || el.readOnly || el.type !== originalType
           : !el.isContentEditable || el.parentElement?.isContentEditable) return false;
@@ -97,8 +112,6 @@ const FOCUS_EDITOR = String.raw`
       }
       return true;
     };
-    const focused = () => el.getRootNode().activeElement === el;
-    let selectionError;
     const stillSelected = () => {
       try { return editable() && el.getAttribute('data-testid') === originalId && sameSelection(); }
       catch (error) {
@@ -117,25 +130,28 @@ const FOCUS_EDITOR = String.raw`
     }
 `;
 
-// The same browser input path serves rich drafts and native fields. Guard only this pending edit.
+// The same browser input path serves rich drafts, native fields and EditContext hosts.
 const TRUSTED_EDIT_GUARD = String.raw`
     // A parent page may block a subframe without changing focus inside the child.
     const allowsEdit = () => scope(el.ownerDocument).allows(el);
+    const deleteKey = el.editContext ? 'Backspace' : 'Delete';
     const listeners = new AbortController();
     let lostFocus = false, misdirected = false, receivedInput = false, beforeInput;
     const guard = event => {
       if (!event.isTrusted) return;
       if (event.type === 'beforeinput') {
         if (value === '' ? !event.inputType.startsWith('delete') : event.data !== value) return;
-      } else if (value !== '' || event.key !== 'Delete') return;
+      } else if (value !== '' || event.key !== deleteKey) return;
+      // EditContext applications may perform the entire deletion in keydown, without beforeinput.
+      if (deleteKey === 'Backspace' && event.type === 'keydown' && event.defaultPrevented) return;
       // Controlled editors can cancel the default action and render a new draft in this very
       // callback. Its former text may have been its name. Check the result on the pinned host.
       if (!field && event === beforeInput && event.defaultPrevented) return;
-      const released = event.type === 'keyup' && beforeInput;
+      const released = event.type === 'keyup' && (beforeInput || deleteKey === 'Backspace');
       if (lostFocus || !focused() || !allowsEdit() || !event.composedPath().includes(el) || (!released && !stillSelected())) {
         // An editor may advance focus after accepting the edit. Suppress the trailing Delete
         // release on the next field without reclassifying the completed edit as misdirected.
-        if (event.type !== 'keyup' || !beforeInput) misdirected = true;
+        if (!released) misdirected = true;
         event.preventDefault();
         event.stopImmediatePropagation();
       } else if (event.type === 'beforeinput') beforeInput = event;
@@ -168,6 +184,55 @@ const TRUSTED_EDIT_GUARD = String.raw`
     // A disconnected driver cannot release the renderer handle. Limit the lifetime of the input guard.
     const timer = win.setTimeout(() => listeners.abort(), 5000);
   `;
+
+export type EditContextSelection = {
+  verify(nodes: Element[], selectBuffer: boolean): void;
+  release(): void;
+};
+
+/** Pin identity before focus. Only the last read, after native select-all, arms the event guard. */
+export function editContextSelectionSource(identity: Locator, value: string, ownerRequired: boolean, check: string): string {
+  return `(reference, state) => {
+    const el = reference.host, win = reference.document.defaultView;
+    const field = true, value = ${JSON.stringify(value)};
+    const scope = (${MODAL_SCOPE_SOURCE});
+    const valid = (${check});
+    const options = { ownerRequired: ${ownerRequired} };
+    if (!valid(reference, options)) throw new Error('原宿主或编辑区域已失效');
+    ${EDITOR_STATE}
+    const visible = node => drawn(node) || valid(node, { ownerRequired: true, zeroWidthOnly: true });
+    ${fieldSelectionSource(identity)}
+    const verify = nodes => {
+      scope(reference.document).require(el);
+      if (!focused() || !frameVisible() || !valid(reference, options) || el.getAttribute('name') !== originalFieldName ||
+          el.getAttribute('data-testid') !== originalId || !sameSelection(nodes)) {
+        throw new Error('原宿主、EditContext、编辑区域或定位对象已变化');
+      }
+    };
+    const stillSelected = () => {
+      try { verify(); return true; }
+      catch (error) { selectionError ??= error; return false; }
+    };
+    let release;
+    return {
+      verify(nodes, selectBuffer) {
+        verify(nodes);
+        if (selectBuffer) {
+          reference.context.updateSelection(0, reference.context.text.length);
+          return;
+        }
+        ${TRUSTED_EDIT_GUARD}
+        release = () => {
+          win.clearTimeout(timer);
+          listeners.abort();
+          if (selectionError) throw selectionError;
+          if (misdirected) throw new Error('焦点或编辑对象已变化');
+        };
+      },
+      release() { release?.(); },
+    };
+  }`;
+}
 
 /** Pin the resolved control through focus and beforeinput. A focus handler can open a dialog. */
 export async function fillPinnedField(

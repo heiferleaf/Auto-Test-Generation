@@ -11,7 +11,7 @@ import { isNonActionableName, isNonActionableRole } from '../recorder/inject';
 import { acquireClickSubject, CARD_CLICK_POINT_SOURCE, CLICK_HANDLER_SOURCE, DISCLOSURE_OWNER, ELEMENT_CLICK_POINT_SOURCE, hoverOwnedPoint, UnconfirmedClickError, type ClickPoint } from './click-handler';
 import { COMMAND_GUARD, hasScopedExactText, visibleSubjectSource, componentClickSource, elementOperationSource, exactClickOperationSource, hasExactClickSubject, hasRecordedButtonPosition, hoverSubjectReader } from './dom-query';
 import { discoverEmbeddedFrames } from './embedded-frames';
-import { fillPinnedDraft, fillPinnedField } from './draft-fill';
+import { editContextSelectionSource, fillPinnedDraft, fillPinnedField, type EditContextSelection } from './draft-fill';
 import { topLevelHitPoint } from './frame-hit-point';
 import { prepareClickGeometry } from './click-geometry';
 import { PlaywrightPageTarget, WebviewCdpTarget, type CdpTarget } from './webview-session';
@@ -775,7 +775,7 @@ export async function fillOnPage(page: Page | Frame, loc: Locator, value: string
       }
     }
     let lastErr: unknown;
-    let chosen: FillTarget | undefined;
+    let chosen: (FillTarget & { candidate: PwLocator }) | undefined;
     for (const candidate of candidates) {
       let resolution: FillResolution;
       try {
@@ -796,15 +796,16 @@ export async function fillOnPage(page: Page | Frame, loc: Locator, value: string
       }
       if (targets.length === 0) continue;
       // A duplicated key may now have only one unblocked peer. Keep the other clues before choosing it.
+      let narrowed = candidate;
       if (targets.length > 1 || (resolution.blockedByModal && identities.some(identity => identity !== candidate))) {
-        let narrowed = candidate;
         for (const identity of identities) if (identity !== candidate) narrowed = narrowed.and(identity);
         const scoped = await resolveFillTargets(narrowed, references);
         targets = scoped.targets;
         if (!targets.length && (scoped.blockedByModal || resolution.blockedByModal)) throw new Error('FILL: ' + MODAL_BLOCKED);
         if (targets.length !== 1) throw new Error('FILL: locator 无法确定唯一编辑目标，请补充名称或定位信息');
       }
-      chosen = targets[0];
+      // Keep the complete query, not just its nth result. A new match must not go unnoticed.
+      chosen = { ...targets[0], candidate: narrowed };
       break;
     }
     if (!chosen) throw lastErr instanceof Error ? lastErr : new Error('FILL: 未找到可填充元素，请核实 locator');
@@ -838,23 +839,29 @@ export async function fillOnPage(page: Page | Frame, loc: Locator, value: string
     const keyboard = 'keyboard' in page ? page.keyboard : page.page().keyboard;
     let phase = '聚焦准备';
     try {
-      if (!(await reference.evaluate(checkFillEditContext, { ownerRequired }))) throw new Error('原宿主或编辑区域已失效');
+      const source = editContextSelectionSource(l, value, ownerRequired, checkFillEditContext.toString());
+      const selection = await reference.evaluateHandle((ref, { source, state }) =>
+        (0, eval)(source)(ref, state) as EditContextSelection, { source, state: references });
+      retained.push(selection);
       await host.focus();
-      await verifySelection?.();
+      await verifyTarget?.();
       phase = '交换缓冲选择';
-      if (!(await reference.evaluate(checkFillEditContext, { ownerRequired, focusRequired: true, selectBuffer: true }))) {
-        throw new Error('原宿主、EditContext、编辑区域或焦点已失效');
-      }
+      await chosen.candidate.evaluateAll((nodes, pinned) => pinned.verify(nodes, true), selection);
       // Select the application's own model as well as the exchange buffer; neither is a full-model readback.
       phase = '原生全选准备';
       await keyboard.press('ControlOrMeta+A');
-      if (!(await reference.evaluate(checkFillEditContext, { ownerRequired, focusRequired: true }))) {
-        throw new Error('原宿主、EditContext、编辑区域或焦点已失效');
+      await verifyTarget?.();
+      const release = () => selection.evaluate(pinned => pinned.release());
+      try {
+        await chosen.candidate.evaluateAll((nodes, pinned) => pinned.verify(nodes, false), selection);
+        phase = '文本派发';
+        if (value === '') await keyboard.press('Backspace');
+        else await keyboard.insertText(value);
+      } catch (error) {
+        await release().catch(() => undefined);
+        throw error;
       }
-      phase = '文本派发';
-      await verifySelection?.();
-      if (value === '') await keyboard.press('Backspace');
-      else await keyboard.insertText(value);
+      await release();
       phase = '派发后身份确认';
       if (!(await reference.evaluate(checkFillEditContext, { ownerRequired, identityOnly: true }))) {
         throw new Error('原宿主、EditContext 或编辑区域已失效，执行结果未确认');
@@ -881,9 +888,9 @@ class EditContextReadError extends Error {
   }
 }
 
-/** Check the original editing subject and, when requested, prepare only its exchange-buffer selection. */
+/** Self-contained renderer check, also reused while a pending beforeinput can still be cancelled. */
 function checkFillEditContext(subject: Element | FillReference, options: {
-  ownerRequired: boolean; zeroWidthOnly?: boolean; focusRequired?: boolean; selectBuffer?: boolean; identityOnly?: boolean;
+  ownerRequired: boolean; zeroWidthOnly?: boolean; identityOnly?: boolean;
 }): boolean {
   if (!subject) return false;
   const reference = subject instanceof Element ? undefined : subject;
@@ -923,8 +930,6 @@ function checkFillEditContext(subject: Element | FillReference, options: {
     const rect = rendered.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return false;
   }
-  if (options.focusRequired && (host.getRootNode() as Document | ShadowRoot).activeElement !== host) return false;
-  if (options.selectBuffer) context.updateSelection(0, context.text.length);
   return true;
 }
 
