@@ -1,6 +1,7 @@
 import type { CdpAdapter, ConnectOptions, TargetInfo, ScreenshotOptions, SelectOptions, CdpConnectionState, VisualCapable, VisualRect } from '../cdp/adapter';
 import { DEFAULT_CDP_PORT } from '../cdp/adapter';
 import { chooseFreePort } from '../cdp/launch-process';
+import type { RestoreWindowRequest, WindowState } from '../cdp/window-restore';
 import type { OptionsRequest, OptionsPage } from '../cdp/option-observation';
 import type { TextRequest, TextObservation } from '../cdp/text-observation';
 import type { Script, Locator } from '../types/step';
@@ -74,6 +75,16 @@ export class WorkbenchAdapter implements CdpAdapter, VisualCapable {
     catch (error) {
       if (error instanceof Error && error.message === '未知方法: snapshotTarget') {
         throw new Error('当前工作台未支持指定界面的快照，请用更新后的版本重新启动工作台');
+      }
+      throw error;
+    }
+  }
+  async restoreWindow(request: RestoreWindowRequest): Promise<WindowState> {
+    try { return await this.call('restoreWindow', request); }
+    catch (error) {
+      if (error instanceof RpcTransportError) throw new Error('恢复窗口的结果未确认，请重新观察', { cause: error });
+      if (error instanceof Error && error.message === '未知方法: restoreWindow') {
+        throw new Error('当前工作台不支持恢复窗口，请用更新后的版本重新启动工作台');
       }
       throw error;
     }

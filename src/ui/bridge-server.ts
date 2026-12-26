@@ -9,6 +9,7 @@ import { WebSocketServer, type WebSocket } from 'ws';
 import type { IncomingMessage } from 'node:http';
 import { CdpError, PlaywrightCdpAdapter, readTargetSnapshot } from '../cdp/adapter';
 import { runAssertion } from '../executor/assert';
+import { restoreTargetWindow } from '../cdp/window-restore';
 import { readTargetOptions } from '../cdp/option-observation';
 import { readTargetText } from '../cdp/text-observation';
 import type { UiKernel } from './shell';
@@ -19,7 +20,7 @@ import { importScript as loadScriptJson } from '../script/io';
 import { KernelSession } from '../session/kernel-session';
 import type { KernelAdapter, RunSceneOptions } from '../session/kernel-adapter';
 
-type RpcReq = { id: number; method: keyof UiKernel | 'loadScript' | 'session.state' | 'refreshTargets' | 'snapshotTarget' | 'readText' | 'readOptions' | 'playbackTrace'; args: unknown[] };
+type RpcReq = { id: number; method: keyof UiKernel | 'loadScript' | 'session.state' | 'refreshTargets' | 'snapshotTarget' | 'readText' | 'readOptions' | 'restoreWindow' | 'playbackTrace'; args: unknown[] };
 type RpcRes = { id: number; ok: true; result?: unknown } | { id: number; ok: false; error: string };
 /** 服务端主动推送消息（非请求/响应），用于录制增量事件、运行进度等。 */
 type WsEvent = { type: 'event'; event: string; data: unknown };
@@ -274,6 +275,13 @@ export function attachKernelBridge(
         if (method === 'query' && (req.args?.[1] === 'visible' || req.args?.[1] === 'exists')) {
           // Only the owner can distinguish a definitive miss from a snapshot-only adapter.
           const result = await runAssertion(adapter, { kind: req.args[1], locator: req.args[0] as Locator });
+          send({ id: req.id, ok: true, result });
+          return;
+        }
+        if (method === 'restoreWindow') {
+          session.assertIdle();
+          if (!Array.isArray(req.args) || req.args.length !== 1) throw new Error('restoreWindow 需要一个窗口请求');
+          const result = await restoreTargetWindow(adapter, req.args[0]);
           send({ id: req.id, ok: true, result });
           return;
         }

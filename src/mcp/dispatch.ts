@@ -5,6 +5,7 @@ import { readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import type { CdpAdapter, ScreenshotOptions, TargetInfo } from '../cdp/adapter';
 import { appName, type AppMatches } from './app-discovery';
+import { restoreTargetWindow } from '../cdp/window-restore';
 import { readTargetOptions } from '../cdp/option-observation';
 import { readTargetText } from '../cdp/text-observation';
 import { readTargetSnapshot } from '../cdp/adapter';
@@ -220,6 +221,8 @@ export async function dispatchTool(name: string, rawArgs: unknown, deps: McpDeps
         }
         return ok(deps.adapter.listTargets());
       }
+      case 'app.restore_window':
+        return ok(await restoreTargetWindow(deps.adapter, rawArgs));
       case 'page.read_options':
         return ok(await readTargetOptions(deps.adapter, rawArgs));
       case 'page.read_text':

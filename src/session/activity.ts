@@ -1,5 +1,5 @@
 /** Process-local leases protect every entry that uses the same adapter, including direct execution. */
-export type Activity = 'running' | 'recording' | 'picking' | 'connecting';
+export type Activity = 'running' | 'recording' | 'picking' | 'connecting' | 'restoring';
 const leases = new WeakMap<object, { activity: Activity }>();
 
 export class SessionBusyError extends Error {

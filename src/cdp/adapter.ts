@@ -47,6 +47,8 @@ import { nativeClickPointReader, nativeClickSubjectSource } from './native-click
 import { captureFrameViewport } from './frame-screenshot';
 import { bindGuestOperation } from './guest-owner';
 import { nativeSelectSource, nativeOptionsSource } from './native-select';
+import type { RestoreWindowRequest, WindowState } from './window-restore';
+import { restoreNativeWindow } from './native-window';
 import type { OptionsRequest, OptionsPage } from './option-observation';
 import { selectFileOnPage } from './native-file';
 import { acquireActivity, assertIdle } from '../session/activity';
@@ -183,6 +185,7 @@ export interface CdpAdapter {
   snapshotTarget?(id: string): Promise<SerializedNode[]>;
   /** Read a single explicit renderer without changing the cursor used by other clients. */
   readText?(request: TextRequest): Promise<TextObservation>;
+  restoreWindow?(request: RestoreWindowRequest): Promise<WindowState>;
   readOptions?(request: OptionsRequest): Promise<OptionsPage>;
   /** A complete query returns null for no match or a node with boolean visibility. */
   readonly completeElementQuery?: true;
@@ -686,6 +689,23 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
 
   async snapshot(): Promise<SerializedNode[]> {
     return this.currentTarget().snapshot();
+  }
+
+  async restoreWindow({ targetId, maximize = false }: RestoreWindowRequest): Promise<WindowState> {
+    const release = acquireActivity(this, 'restoring');
+    try {
+      const browser = this.requireBrowser();
+      const entry = this.operationEntry(targetId);
+      if (entry.info.type !== 'page' || !entry.page || entry.frame || entry.page.isClosed()) {
+        throw new Error('恢复窗口需要普通页面的目标标识，不能指定内嵌页');
+      }
+      const stillUnique = async () => {
+        const current = await uniqueRunPage(browser, this.targets);
+        return this.browser === browser && !!current && current.page === entry.page && current.info.id === targetId;
+      };
+      if (!await stillUnique()) throw new Error('未找到唯一匹配的普通页面，请重新观察窗口');
+      return await restoreNativeWindow(browser, this.port, maximize, stillUnique);
+    } finally { release(); }
   }
 
   /** Bind the physical renderer without moving the observation cursor used by other clients. */

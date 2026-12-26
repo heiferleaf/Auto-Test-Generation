@@ -66,7 +66,7 @@ export type TargetEntry = {
 };
 
 /** A late attach or read cannot publish an identity after its budget or keep a session alive. */
-async function probeIdentity(
+export async function probeIdentity(
   attach: () => Promise<CDPSession>, read: (session: CDPSession) => Promise<string | undefined>, budgetMs: number,
 ): Promise<string | undefined> {
   let session: CDPSession | undefined;
@@ -126,19 +126,35 @@ async function nativePageId(page: Page, budgetMs = 5000): Promise<string | undef
 /** A window awaiting its first response is already a CDP page, but absent from context.pages(). */
 export async function uniqueRunPage(browser: Browser, targets: TargetEntry[]): Promise<TargetEntry | undefined> {
   const pages = browser.contexts().flatMap(context => context.pages().filter(page => !page.isClosed()));
-  if (pages.length !== 1) return undefined;
-  const candidate = targets.find(entry => entry.info.type === 'page' && entry.page === pages[0]);
-  if (!candidate || !browser.newBrowserCDPSession) return undefined;
+  if (!pages.length || !browser.newBrowserCDPSession) return undefined;
+  const active = new Set(pages);
+  const ordinary = targets.filter(entry => entry.info.type === 'page' && entry.page && active.has(entry.page));
+  if (ordinary.length !== 1) return undefined;
+  const candidate = ordinary[0];
+  const owner = candidate.page!;
   // Fallback IDs identify a local Page only. Confirm the matching native identity in parallel.
   const budgetMs = 1000;
-  const pageId = fallbackIds.get(pages[0]) === candidate.info.id ? nativePageId(pages[0], budgetMs) : candidate.info.id;
+  const pageId = fallbackIds.get(owner) === candidate.info.id ? nativePageId(owner, budgetMs) : candidate.info.id;
+  // After a host is recreated Playwright can expose each native webview as a Page as well.
+  // Never ignore an extra Page just because the discovery list lacks an ordinary entry for it.
+  const extras = pages.filter(page => page !== owner);
+  const knownGuests = new Set(targets.filter(t => t.info.type === 'webview' && !t.page).map(t => t.info.id));
+  if (extras.length > knownGuests.size) return undefined;
+  const extraIds = Promise.all(extras.map(page => nativePageId(page, budgetMs)));
   const browserId = probeIdentity(() => browser.newBrowserCDPSession(), async session => {
     const result = await session.send('Target.getTargets');
     const windows = result.targetInfos.filter(info => info.type === 'page');
-    return windows.length === 1 ? windows[0].targetId : undefined;
+    if (windows.length !== 1) return undefined;
+    if (extras.length) {
+      const currentGuests = new Set(result.targetInfos.filter(info => info.type === 'webview' || info.type === 'iframe')
+        .map(info => info.targetId));
+      const ids = await extraIds;
+      if (new Set(ids).size !== ids.length || ids.some(id => !id || !knownGuests.has(id) || !currentGuests.has(id))) return undefined;
+    }
+    return windows[0].targetId;
   }, budgetMs);
   const [expected, sole] = await Promise.all([pageId, browserId]);
-  return sole && expected === sole && !pages[0].isClosed() ? candidate : undefined;
+  return sole && expected === sole && !owner.isClosed() ? candidate : undefined;
 }
 
 /** Probe once per Page and exclude conflicting identities instead of choosing a first match. */

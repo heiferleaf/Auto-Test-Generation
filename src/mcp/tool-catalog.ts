@@ -119,6 +119,17 @@ export const TOOL_DEFS: ToolDef[] = [
     inputSchema: obj(),
   },
   {
+    name: 'app.restore_window',
+    description: 'Windows 上恢复已连接软件的唯一最小化窗口，默认保留现有布局。仅显式要求时最大化。返回 {state,changed}。不执行脚本，恢复后重新观察业务结果，禁止盲目重发操作。',
+    inputSchema: {
+      type: 'object', required: ['targetId'], additionalProperties: false,
+      properties: {
+        targetId: { type: 'string', pattern: '\\S', description: 'app.list_targets 中唯一普通 page 的 id' },
+        maximize: { type: 'boolean', description: '需要最大化时才填 true' },
+      },
+    },
+  },
+  {
     name: 'page.snapshot',
     description:
       '当前已挂载的候选控件。原生模态对话框后的控件可见时仍为 enabled=false。自绘遮罩需另查，执行整稿前确认首步可用。text 是至多 200 个 UTF-16 码元的预览；同前缀条目可能相同。可用 page.screenshot 核实可见差异，在软件显示下批条目后再次观察。可选 targetId，省略或 null 使用当前目标。',
