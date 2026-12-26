@@ -26,17 +26,110 @@ export function createLiveSession(root = PROJECT_ROOT, options: { workbenchUrl?:
   const recorded: InteractionEvent[] = [];
 
   let rpc: RpcClient | undefined;
+  let openingSocket: RpcClient | undefined;
+  const closeRpc = () => {
+    rpc?.close();
+    rpc = undefined;
+    openingSocket?.close();
+    openingSocket = undefined;
+  };
   let starting: Promise<WorkbenchHandle> | undefined;
-  const ensureWorkbench = async (): Promise<WorkbenchHandle> => {
-    if (workbench) return workbench;
-    if (options.workbenchUrl) return workbench = { url: options.workbenchUrl, reused: true };
-    starting ??= startWorkbench({ root, cdpPort: lastPort });
-    try { return workbench = await starting; } finally { starting = undefined; }
+  let disposed = false;
+  const requireLive = () => {
+    if (disposed) throw new Error('MCP 会话已关闭');
+  };
+  const openWorkbench = async (opts: Parameters<typeof startWorkbench>[0]): Promise<WorkbenchHandle> => {
+    requireLive();
+    const selected = await startWorkbench(opts);
+    // EOF can arrive while the new process is still announcing its port.
+    if (disposed) {
+      if (!selected.reused) stopWorkbench(selected);
+      requireLive();
+    }
+    // An upgraded socket to A can outlive the HTTP listener when B takes its address.
+    if (workbench?.reused && selected.reused && selected.url === workbench.url &&
+        selected.sessionId && selected.sessionId === workbench.sessionId) return workbench;
+    closeRpc();
+    return workbench = selected;
+  };
+  const ensureWorkbench = async (opts?: { port?: number; cdpPort?: number }): Promise<WorkbenchHandle> => {
+    requireLive();
+    const requested = opts?.port;
+    const portOf = (handle: WorkbenchHandle) => Number(new URL(handle.url).port || 80);
+    const conflicts = (handle: WorkbenchHandle) => !!requested && portOf(handle) !== requested;
+    if (!starting) {
+      const child = workbench?.child;
+      // Windows can release a crashed process and its port before Node emits 'exit'.
+      let gone = !!child && (child.exitCode !== null || child.signalCode != null);
+      if (!gone && opts && child?.pid && workbench?.check) {
+        try { process.kill(child.pid, 0); } // Existence only. Never signal a PID to stop a workbench.
+        catch (error) { gone = (error as NodeJS.ErrnoException).code === 'ESRCH'; }
+      }
+      if (gone) {
+        closeRpc();
+        workbench = undefined;
+      }
+      if (!workbench && !requested && !opts?.cdpPort && options.workbenchUrl) {
+        workbench = { url: options.workbenchUrl, reused: true };
+      }
+      const recheck = workbench?.reused && opts !== undefined && workbench.url !== options.workbenchUrl;
+      if (workbench && !conflicts(workbench) && !recheck) return workbench;
+      if (workbench && !workbench.reused) throw new Error('本会话已有工作台，请先停止再选择新端口');
+      // Another session owns a borrowed endpoint. It may have exited and lost its port.
+      const port = requested ?? (workbench ? portOf(workbench) : undefined);
+      const sameBorrowedPort = recheck && workbench && !conflicts(workbench);
+      // Explicit starts and the first RPC must not race to replace the same owned handle.
+      starting = openWorkbench({ root, port, cdpPort: opts?.cdpPort ?? lastPort })
+        .catch(error => {
+          if (sameBorrowedPort) { closeRpc(); workbench = undefined; }
+          throw error;
+        })
+        .finally(() => { starting = undefined; });
+    }
+    const selected = await starting;
+    requireLive();
+    if (workbench !== selected) throw new Error('工作台已停止或已切换，请重新连接');
+    if (conflicts(selected)) throw new Error('本会话已有工作台，请先停止再选择新端口');
+    return selected;
+  };
+  // One connector per handle. Do not publish a socket to other requests until it is verified.
+  const connecting = new WeakMap<WorkbenchHandle, Promise<RpcClient>>();
+  const connectWorkbench = async (handle: WorkbenchHandle) => {
+    const identity = await handle.check?.();
+    if (handle.check && !identity) throw new Error('工作台端口不可用或服务身份已更换，未发送请求');
+    const assertCurrent = () => {
+      requireLive();
+      if (workbench !== handle) throw new Error('工作台已停止或已切换，请重新连接');
+    };
+    assertCurrent();
+    const candidate = new RpcClient(httpToKernelWs(handle.url), { createSocket: url => new WebSocket(url) as unknown as RpcSocket });
+    openingSocket = candidate;
+    try {
+      // A server may hand its port to another process between /health and the WS upgrade.
+      if (identity?.sessionId) {
+        const state = await candidate.call<{ sessionId?: string }>('session.state', [], 3000);
+        if (state?.sessionId !== identity.sessionId) throw new Error('工作台会话身份已更换，请重新连接');
+      }
+      assertCurrent();
+      return rpc = candidate;
+    } catch (error) {
+      candidate.close();
+      throw error;
+    } finally {
+      if (openingSocket === candidate) openingSocket = undefined;
+    }
   };
   const getRpc = async () => {
     const handle = await ensureWorkbench();
-    if (!rpc || rpc.isClosed) rpc = new RpcClient(httpToKernelWs(handle.url), { createSocket: url => new WebSocket(url) as unknown as RpcSocket });
-    return rpc;
+    requireLive();
+    if (workbench !== handle) throw new Error('工作台已停止或已切换，请重新连接');
+    if (rpc && !rpc.isClosed) return rpc;
+    let pending = connecting.get(handle);
+    if (!pending) {
+      pending = connectWorkbench(handle).finally(() => connecting.delete(handle));
+      connecting.set(handle, pending);
+    }
+    return pending;
   };
   const inner = new WorkbenchAdapter(getRpc, () => lastPort);
 
@@ -69,24 +162,18 @@ export function createLiveSession(root = PROJECT_ROOT, options: { workbenchUrl?:
       return { stopped, port };
     },
     async startWorkbench(opts) {
-      if (!workbench && !opts?.port && !opts?.cdpPort) {
-        const handle = await ensureWorkbench(); return { url: handle.url, reused: handle.reused };
+      const selected = await ensureWorkbench(opts ?? {});
+      // A server can stop responding before Node delivers the child exit notification.
+      if (!selected.reused && selected.check && !await selected.check()) {
+        throw new Error('工作台端口已被占用或服务身份未确认，请核实服务后重新启动');
       }
-      if (workbench?.url && workbench.child && workbench.child.exitCode === null) {
-        if (opts?.port && Number(new URL(workbench.url).port) !== opts.port) throw new Error('本会话已有工作台，请先停止再选择新端口');
-        return { url: workbench.url, reused: false };
-      }
-      const selected = await startWorkbench({
-        root,
-        port: opts?.port,
-        cdpPort: opts?.cdpPort ?? lastPort,
-      });
-      if (workbench?.url !== selected.url) { rpc?.close(); rpc = undefined; }
-      workbench = selected;
-      return { url: workbench.url, reused: workbench.reused };
+      requireLive();
+      if (workbench !== selected) throw new Error('工作台已停止或已切换，请重新连接');
+      return { url: selected.url, reused: selected.reused };
     },
     async stopWorkbench() {
-      rpc?.close(); rpc = undefined;
+      if (starting) throw new Error('工作台正在启动，请等待启动完成后再停止');
+      closeRpc();
       const result = stopWorkbench(workbench);
       if (result.stopped) workbench = undefined;
       return result;
@@ -97,8 +184,11 @@ export function createLiveSession(root = PROJECT_ROOT, options: { workbenchUrl?:
       return script;
     },
     async dispose() {
-      rpc?.close(); rpc = undefined;
-      stopWorkbench(workbench);
+      if (disposed) return;
+      disposed = true;
+      closeRpc();
+      if (workbench && !workbench.reused) stopWorkbench(workbench);
+      workbench = undefined;
     },
   };
   return deps;

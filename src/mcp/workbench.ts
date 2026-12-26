@@ -2,8 +2,8 @@
 // 子进程 stdout 必须 pipe：MCP 自己的 stdout 专给 JSON-RPC，不能被工作台日志污染。
 
 import { spawn, type ChildProcess } from 'node:child_process';
+import { get } from 'node:http';
 import { createConnection } from 'node:net';
-import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { parseWorkbenchUrl } from './parse-output';
 import { asOptionalNumber } from './json-args';
@@ -12,6 +12,9 @@ export type WorkbenchHandle = {
   url: string;
   child?: ChildProcess;
   reused?: boolean;
+  /** Recheck the actual endpoint before an explicit restart or a new RPC connection. */
+  check?: () => Promise<WorkbenchIdentity | undefined>;
+  sessionId?: string;
 };
 
 export type StartWorkbenchOpts = {
@@ -24,19 +27,43 @@ export type StartWorkbenchOpts = {
   waitMs?: number;
 };
 
+type WorkbenchIdentity = { sessionId?: string };
+
+// The loopback endpoint is selected by its own response. Node HTTP neither follows
+// redirects nor rejects otherwise valid TCP ports based on browser fetch policy.
+function readHealth(port: number): Promise<WorkbenchIdentity | undefined> {
+  return new Promise(resolve => {
+    const request = get({ host: '127.0.0.1', port, path: '/health', agent: false }, response => {
+      if (response.statusCode !== 200) { response.destroy(); resolve(undefined); return; }
+      let data = '';
+      response.setEncoding('utf8');
+      response.on('error', () => resolve(undefined));
+      response.on('data', chunk => {
+        data += chunk;
+        // A different local service might stream an entire page at this address.
+        if (data.length > 16_384) { response.destroy(); resolve(undefined); }
+      });
+      response.on('end', () => {
+        try {
+          const identity = JSON.parse(data);
+          if (identity?.service === 'electron-auto-test' && identity.protocol === 1 &&
+              (identity.sessionId === undefined || typeof identity.sessionId === 'string' && identity.sessionId)) {
+            resolve({ sessionId: identity.sessionId });
+            return;
+          }
+        } catch { /* A non-JSON service cannot be reused. */ }
+        resolve(undefined);
+      });
+    });
+    const timer = setTimeout(() => { request.destroy(); resolve(undefined); }, 1500);
+    request.once('error', () => resolve(undefined));
+    request.once('upgrade', (_, socket) => { socket.destroy(); resolve(undefined); });
+    request.once('close', () => { clearTimeout(timer); resolve(undefined); });
+  });
+}
+
 async function defaultProbe(port: number): Promise<boolean> {
-  try {
-    const ac = new AbortController();
-    const t = setTimeout(() => ac.abort(), 1500);
-    try {
-      const res = await fetch(`http://127.0.0.1:${port}/health`, { signal: ac.signal });
-      if (!res.ok) return false;
-      const identity = await res.json() as { service?: unknown; protocol?: unknown };
-      return identity.service === 'electron-auto-test' && identity.protocol === 1;
-    } finally { clearTimeout(t); }
-  } catch {
-    return false;
-  }
+  return !!await readHealth(port);
 }
 
 async function portOccupied(port: number): Promise<boolean> {
@@ -68,11 +95,24 @@ function collectText(child: ChildProcess): { get: () => string } {
 }
 
 export async function startWorkbench(opts: StartWorkbenchOpts): Promise<WorkbenchHandle> {
-  const probe = opts.probe ?? defaultProbe;
   const requested = asOptionalNumber(opts.port);
-  const existing = await findExistingWorkbench(probe, requested ?? 5173, requested ?? 5183);
+  // Keep the chosen identity across reconnects. An explicit new start performs a fresh discovery.
+  const known = new Map<number, string>();
+  const inspect = async (port: number): Promise<WorkbenchIdentity | undefined> => {
+    if (opts.probe) return await opts.probe(port) ? {} : undefined;
+    const identity = await readHealth(port);
+    if (known.has(port) && known.get(port) !== identity?.sessionId) return;
+    if (identity?.sessionId) known.set(port, identity.sessionId);
+    return identity;
+  };
+  const availability = (url: string) => {
+    const port = Number(new URL(url).port || 80);
+    return () => inspect(port);
+  };
+  const existing = await findExistingWorkbench(async port => !!await inspect(port), requested ?? 5173, requested ?? 5183);
   if (existing) {
-    return { url: existing, reused: true };
+    const port = Number(new URL(existing).port || 80);
+    return { url: existing, reused: true, sessionId: known.get(port), check: availability(existing) };
   }
 
   const uiPort = asOptionalNumber(opts.port);
@@ -90,8 +130,8 @@ export async function startWorkbench(opts: StartWorkbenchOpts): Promise<Workbenc
     windowsHide: true,
   }));
 
-  const require = createRequire(join(opts.root, 'package.json'));
-  const child = spawnUi(process.execPath, [require.resolve('tsx/cli'), join(opts.root, 'src/ui/serve.ts')], env);
+  // Keep the server's own handle. A CLI wrapper can outlive a crashed server and its port.
+  const child = spawnUi(process.execPath, ['--import', 'tsx', join(opts.root, 'src/ui/serve.ts')], env);
   let spawnError: Error | undefined;
   child.once('error', error => { spawnError = error; });
   const buf = collectText(child);
@@ -100,7 +140,7 @@ export async function startWorkbench(opts: StartWorkbenchOpts): Promise<Workbenc
   while (Date.now() < deadline) {
     if (spawnError) throw spawnError;
     const url = parseWorkbenchUrl(buf.get());
-    if (url) return { url: url.endsWith('/') ? url : `${url}/`, child, reused: false };
+    if (url) return { url: url.endsWith('/') ? url : `${url}/`, child, reused: false, check: availability(url) };
     if (child.exitCode !== null) {
       throw new Error(`工作台进程已退出（${child.exitCode}）: ${buf.get().slice(-800)}`);
     }
