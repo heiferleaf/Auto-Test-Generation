@@ -490,7 +490,7 @@ export class UiShell {
   /** 当前是否处于点选态（waitUntil/assert/选择组条件共用一套）。 */
   private pickMode = false;
   /** 点选回写目标：哪个步骤的哪个 locator 字段。 */
-  private pickTarget?: { stepId: string; field: 'assertion-locator' | 'condition-locator' };
+  private pickTarget?: { stepId: string; field: 'assertion-locator' | 'condition-locator'; ready: boolean };
   /** 'pick' 事件回调：把靶机点到的完整 locator 写回当前编辑步骤。 */
   private onPick = (data: unknown): void => {
     // 跨 WS 边界兜底：不依赖解构默认值，显式 ?? {}（§4.1）。
@@ -800,11 +800,19 @@ export class UiShell {
     if (!snapshot?.sessionId || typeof snapshot.revision !== 'number' || !Array.isArray(snapshot.targets)) return;
     if (this.sharedSnapshot?.sessionId === snapshot.sessionId && snapshot.revision < this.sharedSnapshot.revision) return;
     const previousRun = this.sharedSnapshot?.run;
+    const wasPicking = this.sharedSnapshot?.mode === 'picking';
     this.sharedSnapshot = snapshot;
     this.connected = snapshot.connected;
     if (!snapshot.connected && this.endDisconnectedCapture()) {
       this.externalMode = snapshot.mode;
       this.render(); return;
+    }
+    if (wasPicking && this.pickMode && snapshot.mode === 'idle') {
+      // A successful pick is delivered before the idle snapshot. No hit here means capture was lost.
+      this.externalMode = 'idle';
+      this.exitPickMode(false);
+      this.setBanner('点选监听已结束，未修改定位。请重新点选。');
+      return;
     }
     const run = snapshot.run;
     if (this.running) {
@@ -1763,13 +1771,15 @@ export class UiShell {
     if (!this.kernel.startPick || !this.kernel.cancelPick) return; // 旧内核无点选能力：兜底静默
     const generation = ++this.captureGeneration;
     this.pickMode = true;
-    this.pickTarget = { stepId, field };
+    this.pickTarget = { stepId, field, ready: false };
     this.kernel.on?.('pick', this.onPick);
-    // 先渲染点选态提示（同步反馈：用户点击按钮后立刻看到「请在靶机中点击目标元素」），
-    // 再 await 内核 startPick；若 startPick 失败再 exitPickMode 清掉提示。
+    // 准备时允许取消。监听安装前去点击，仍可能触发软件的业务动作。
     this.render();
     try {
       await this.kernel.startPick();
+      if (generation !== this.captureGeneration || !this.pickTarget) return;
+      this.pickTarget.ready = true;
+      this.render();
     } catch (e) {
       if (generation !== this.captureGeneration) return;
       this.exitPickMode(false); // 失败：清理订阅但不再次调 cancelPick
@@ -3151,7 +3161,9 @@ export class UiShell {
       const bar = document.createElement('div');
       bar.className = 'ui-shell-banner banner--pick';
       bar.setAttribute('data-pick-mode', 'true');
-      bar.textContent = '请到真实软件里点选目标元素。这次点击只写回当前表单，不会当成普通录制步骤。';
+      bar.textContent = this.pickTarget?.ready
+        ? '请到真实软件里点选目标元素。这次点击只写回当前表单，不会当成普通录制步骤。'
+        : '正在准备点选，暂勿操作目标软件。';
       const cancel = document.createElement('button');
       cancel.className = 'ui-shell-pick-cancel';
       cancel.textContent = '取消点选';

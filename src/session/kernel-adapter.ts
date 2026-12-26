@@ -15,7 +15,7 @@ export type KernelAdapter = CdpAdapter & {
   locateVisual(locator: Locator): Promise<VisualRect>;
   startRecording(onEvent?: (event: unknown) => void): void;
   stopRecording(): Promise<unknown[]>;
-  startPick(onPick: (locator: Locator, targetId?: string) => void): void;
-  cancelPick(): void;
+  startPick(onPick: (locator: Locator, targetId?: string) => void, onUnavailable?: () => void): void | Promise<void>;
+  cancelPick(): void | Promise<void>;
   playback(script: Script, onStep?: StepProgress, fromStepId?: string): Promise<RunResult>;
 };

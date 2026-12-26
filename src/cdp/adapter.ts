@@ -1,7 +1,7 @@
 // CDP 适配层：基于 Playwright connectOverCDP 控制 Electron 应用。
 // 设计依据：docs/design/design.md §5；错误需带明确错误码，不静默崩溃（§8-5）。
 
-import { MODAL_SCOPE_SOURCE } from './modal-scope';
+import { PickBinding, pickOwner, PICK_READY_MS } from './pick-binding';
 import { actionReceipt } from './action-outcome';
 import type { ChildProcess } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
@@ -16,7 +16,7 @@ export type { Locator } from '../types/step';
 import type { InteractionEvent } from '../recorder/recorder';
 import { appendRecordingEvent, emitRecordingEvent } from '../recorder/recorder';
 import {
-  RECORD_DRAIN, timedRecordDrain, REC_STATS_DRAIN, PICK_INJECT, PICK_DRAIN, PICK_STOP,
+  RECORD_DRAIN, timedRecordDrain, REC_STATS_DRAIN,
   REC_ACTIVE_OFF, highlightPaintSource, CLICK_HIGHLIGHT_PAINT, HIGHLIGHT_CLEAR, sanitizeLocator,
   normalizeHighlightResult, type HighlightPaintResult,
 } from '../recorder/inject';
@@ -152,9 +152,9 @@ export interface Recordable {
  */
 export interface Pickable {
   /** 进入点选态：注入一次性监听，用户在靶机点击元素后回调 onPick 并自动停止。 */
-  startPick(onPick: (locator: Locator, targetId?: string) => void): void;
+  startPick(onPick: (locator: Locator, targetId?: string) => void, onUnavailable?: () => void): void | Promise<void>;
   /** 取消点选：移除监听，丢弃未命中的会话。 */
-  cancelPick(): void;
+  cancelPick(): void | Promise<void>;
 }
 
 export type ConnectOptions = {
@@ -248,17 +248,15 @@ type RecordingCycle = {
   interrupt: () => void;
 };
 
-type PickTarget = {
-  target: CdpTarget;
-  injected: boolean;
-  pending?: Promise<unknown>;
-};
-
 type PickCycle = {
+  preparation: AbortController;
+  ready: boolean;
+  onUnavailable?: () => void;
+  owner: ReturnType<typeof pickOwner>;
   active: boolean;
   listener: ((locator: Locator, targetId?: string) => void) | null;
   release: () => void;
-  targets: Map<string, PickTarget>;
+  targets: Map<string, PickBinding>;
   timer?: ReturnType<typeof setInterval>;
   stopping?: Promise<void>;
 };
@@ -520,24 +518,38 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
   }
 
   /** 重新枚举目标（窗口/webview 可能动态增减）。 */
-  async refreshTargets(): Promise<TargetInfo[]> {
-    const browser = this.requireBrowser();
-    const generation = this.connectionGeneration;
-    const refresh = () => this.refreshBrowserTargets(browser, generation);
-    // Preserve the ordering of explicit refresh requests without blocking a replacement browser.
-    const pending = this.refreshing;
-    const task = pending?.generation === generation ? pending.task.then(refresh, refresh) : refresh();
-    this.refreshing = { generation, task };
-    try { return await task; }
-    finally { if (this.refreshing?.task === task) this.refreshing = undefined; }
+  refreshTargets(): Promise<TargetInfo[]> {
+    return this.queueTargetRefresh();
   }
 
-  private async refreshBrowserTargets(browser: Browser, generation: number): Promise<TargetInfo[]> {
-    const stillCurrent = () => this.browser === browser && generation === this.connectionGeneration;
+  private async queueTargetRefresh(preparation?: AbortSignal): Promise<TargetInfo[]> {
+    const browser = this.requireBrowser();
+    const generation = this.connectionGeneration;
+    const refresh = () => this.refreshBrowserTargets(browser, generation, preparation);
+    // Preserve explicit request order. An aborted preparation must release the queue even if
+    // a renderer or an unresponsive transport has not returned its original reply.
+    const pending = this.refreshing;
+    const request = pending?.generation === generation ? pending.task.then(refresh, refresh) : refresh();
+    let retire: (() => void) | undefined;
+    const task = preparation ? new Promise<TargetInfo[]>((resolve, reject) => {
+      retire = () => resolve(this.listTargets());
+      preparation.addEventListener('abort', retire, { once: true });
+      request.then(resolve, reject);
+    }) : request;
+    this.refreshing = { generation, task };
+    try { return await task; }
+    finally {
+      if (retire) preparation?.removeEventListener('abort', retire);
+      if (this.refreshing?.task === task) this.refreshing = undefined;
+    }
+  }
+
+  private async refreshBrowserTargets(browser: Browser, generation: number, preparation?: AbortSignal): Promise<TargetInfo[]> {
+    const stillCurrent = () => !preparation?.aborted && this.browser === browser && generation === this.connectionGeneration;
     if (!stillCurrent()) return this.listTargets();
     let raw: RawCdpTarget[] | undefined;
     try {
-      raw = await this.fetchRawTargets(this.port);
+      raw = await this.fetchRawTargets(this.port, preparation);
     } catch (error) {
       if (!stillCurrent()) return this.listTargets();
       // A failed discovery request proves nothing about availability of an existing native renderer.
@@ -546,7 +558,7 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
     }
     if (!stillCurrent()) return this.listTargets();
     const previous = this.targets;
-    const targets = await enumerateTargets(browser, raw, undefined, previous);
+    const targets = await enumerateTargets(browser, raw, undefined, previous, !!preparation);
     // A delayed refresh must not repopulate targets after disconnect or a successful switch.
     if (!stillCurrent()) {
       releaseTargets(targets, previous);
@@ -579,9 +591,10 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
   }
 
   /** 从 CDP /json 拉取原始 target 列表（保留 iframe 等真实类型）。 */
-  private async fetchRawTargets(port = this.port): Promise<RawCdpTarget[]> {
+  private async fetchRawTargets(port = this.port, signal?: AbortSignal): Promise<RawCdpTarget[]> {
     try {
-      const res = await fetch(`http://127.0.0.1:${port}/json`);
+      const url = `http://127.0.0.1:${port}/json`;
+      const res = await (signal ? fetch(url, { signal }) : fetch(url));
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const list: unknown = await res.json();
       if (!Array.isArray(list)) throw new Error('返回值不是界面列表');
@@ -979,22 +992,42 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
    * 不必先在工作台切「当前窗口」再去软件里点；哪个窗口收到点击就用哪个。
    * 手动 snapshot() 仍看当前下拉（多 webview 点选快照才需要切窗口）。
    */
-  startPick(onPick: (locator: Locator, targetId?: string) => void): void {
+  startPick(onPick: (locator: Locator, targetId?: string) => void, onUnavailable?: () => void): Promise<void> {
     this.requireBrowser();
     const cycle: PickCycle = {
+      preparation: new AbortController(),
+      ready: false, onUnavailable,
+      owner: pickOwner(),
       active: true,
       listener: onPick,
       release: acquireActivity(this, 'picking'),
       targets: new Map(),
     };
     this.pickCycle = cycle;
-    this.pollPickTargets(cycle);
-    cycle.timer = setInterval(() => { this.pollPickTargets(cycle); }, 200);
+    // The user can open a new page or add a frame after connecting. Bind the current documents
+    // within the same readiness deadline, without arming a cancelled cycle on a late refresh.
+    const initial = this.queueTargetRefresh(cycle.preparation.signal).then(async () => {
+      if (!cycle.active || this.pickCycle !== cycle) return;
+      if (!this.targets.length) throw new Error('未找到可点选的页面');
+      this.pollPickTargets(cycle);
+      await Promise.all([...cycle.targets.values()].map(state => state.pending));
+      if (!cycle.active || this.pickCycle !== cycle) return;
+      cycle.ready = true;
+      cycle.timer = setInterval(() => { this.pollPickTargets(cycle); }, 200);
+    });
+    let timer: ReturnType<typeof setTimeout>;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error('等待点选监听准备超时')), PICK_READY_MS);
+    });
+    return Promise.race([initial, timeout]).catch(async error => {
+      await this.finishPickCycle(cycle);
+      throw new Error('点选未就绪，请勿点击软件界面。' + (error instanceof Error ? error.message : String(error)));
+    }).finally(() => clearTimeout(timer));
   }
 
   /** 取消立即作废本轮；远端监听异步清理，清理完成前新操作仍会收到忙状态。 */
-  cancelPick(): void {
-    void this.clearPickResources();
+  cancelPick(): Promise<void> {
+    return this.clearPickResources();
   }
 
   private pollPickTargets(cycle: PickCycle): void {
@@ -1003,31 +1036,35 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
       let state = cycle.targets.get(entry.info.id);
       if (!state) {
         // Keep the exact handle that this session uses; a later target refresh cannot redirect STOP.
-        state = { target: entry.target, injected: false };
+        state = new PickBinding(entry.target, cycle.owner);
         cycle.targets.set(entry.info.id, state);
       }
-      if (state.pending) continue;
+      if (state.pending) {
+        // An in-flight read cannot renew the renderer lease forever. Retire all invitations together.
+        if (cycle.ready && Date.now() - state.started >= PICK_READY_MS) {
+          this.losePick(cycle);
+          return;
+        }
+        continue;
+      }
       const bound = state;
       // One scan per target bounds work and orders its inject/drain before the final STOP.
-      const pending = (async () => {
-        if (!cycle.active) return null;
-        if (!bound.injected) {
-          await bound.target.evaluate(PICK_INJECT);
-          bound.injected = true;
-        }
-        if (!cycle.active) return null;
-        return bound.target.evaluate<unknown>(PICK_DRAIN);
-      })();
+      const pending = bound.poll();
       bound.pending = pending;
       void pending.then((result) => {
         if (bound.pending === pending) bound.pending = undefined;
         if (!cycle.active || this.pickCycle !== cycle || !result) return;
         void this.finishPickCycle(cycle, { locator: sanitizePickLocator(result), targetId: entry.info.id });
       }, () => {
-        // Failed injection stays retryable while this cycle is active; cancelled cycles never rearm.
         if (bound.pending === pending) bound.pending = undefined;
+        if (cycle.ready) this.losePick(cycle);
       });
     }
+  }
+
+  private losePick(cycle: PickCycle): void {
+    if (!cycle.active || this.pickCycle !== cycle) return;
+    void this.finishPickCycle(cycle).then(() => cycle.onUnavailable?.());
   }
 
   private clearPickResources(): Promise<void> {
@@ -1040,6 +1077,7 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
   private finishPickCycle(cycle: PickCycle, hit?: { locator: Locator; targetId: string }): Promise<void> {
     if (cycle.stopping) return cycle.stopping;
     cycle.active = false;
+    cycle.preparation.abort();
     if (cycle.timer !== undefined) clearInterval(cycle.timer);
     cycle.timer = undefined;
     const complete = () => {
@@ -1057,11 +1095,7 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
       cycle.stopping = Promise.resolve();
       return cycle.stopping;
     }
-    cycle.stopping = Promise.all([...cycle.targets.values()].map(async (state) => {
-      // Wait even for a late inject/drain result, then stop this bound renderer before releasing ownership.
-      try { await state.pending; } catch { /* Other bound targets still need cleanup. */ }
-      try { await state.target.evaluate(PICK_STOP); } catch { /* An unreachable renderer is not another window. */ }
-    })).then(() => { complete(); });
+    cycle.stopping = Promise.all([...cycle.targets.values()].map(state => state.close())).then(complete);
     return cycle.stopping;
   }
 

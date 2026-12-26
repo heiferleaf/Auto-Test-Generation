@@ -770,6 +770,8 @@ export const PICK_INJECT = ATG_LOCATOR_HELPERS + `;(() => {
   };
   const handler = (ev) => {
     if (!window.${PICK_FLAG}) return;
+    // Background windows can throttle timers. Never suppress an ordinary click on an expired lease.
+    if (Date.now() >= window.__atgPickLease?.until) { cancel(); return; }
     // 配置条件的手势不得激活目标业务；完整 click 后才发布命中并释放本轮监听。
     ev.preventDefault();
     ev.stopImmediatePropagation();

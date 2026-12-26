@@ -223,19 +223,37 @@ export function attachKernelBridge(
           let finished = false;
           // 点选子模式（spec §2.3）：命中后把完整 locator 经 'pick' 事件推给浏览器端，
           // 由 UiShell 写回当前编辑步骤的 assertion.locator / control.condition.locator。
-          adapter.startPick((locator, targetId) => {
+          const ready = adapter.startPick((locator, targetId) => {
             if (epoch !== captureEpoch) return;
             finished = true; captureEpoch += 1;
             pickingOwner = undefined; session.state.mode = 'idle'; pushEvent('pick', { locator, targetId }); session.publish();
+          }, () => {
+            if (epoch !== captureEpoch) return;
+            captureEpoch += 1;
+            pickingOwner = undefined;
+            session.state.mode = 'idle';
+            session.publish();
           });
           if (!finished) { pickingOwner = ws; session.state.mode = 'picking'; }
+          try {
+            await ready;
+          } catch (error) {
+            if (epoch === captureEpoch) {
+              captureEpoch += 1;
+              pickingOwner = undefined;
+              session.state.mode = 'idle';
+              session.publish();
+            }
+            throw error;
+          }
+          if (!finished && epoch !== captureEpoch) throw new Error('点选准备期间会话已结束');
           session.publish();
           send({ id: req.id, ok: true, result: undefined });
           return;
         }
         if (method === 'cancelPick') {
           if (session.state.mode === 'picking') captureEpoch += 1;
-          adapter.cancelPick();
+          await adapter.cancelPick();
           pickingOwner = undefined;
           if (session.state.mode === 'picking') session.state.mode = 'idle'; session.publish();
           send({ id: req.id, ok: true, result: undefined });

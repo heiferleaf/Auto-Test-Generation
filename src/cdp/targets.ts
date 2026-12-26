@@ -190,6 +190,7 @@ export async function enumerateTargets(
   rawTargets?: RawCdpTarget[],
   wsCtor?: new (url: string, opts?: any) => WsType,
   previous: TargetEntry[] = [],
+  requireCompleteFrames = false,
 ): Promise<TargetEntry[]> {
   const entries: TargetEntry[] = [];
 
@@ -209,7 +210,7 @@ export async function enumerateTargets(
       const page = pagesById.get(raw.id);
       return page && rawIdCounts.get(raw.id) === 1 && classifyTargetType(raw) === 'page' ? [page] : [];
     });
-    const frames = await discoverEmbeddedFrames(hosts, previous, rawIdCounts);
+    const frames = await discoverEmbeddedFrames(hosts, previous, rawIdCounts, requireCompleteFrames);
     const previousById = new Map(previous.map(entry => [entry.info.id, entry.target]));
     const opened: WebviewCdpTarget[] = [];
     // Guests may be listed first. Only a page we could actually bind can take the main marker.
@@ -295,7 +296,7 @@ export async function enumerateTargets(
 
   // Missing native discovery must never turn a retired frame ID into a new recipient.
   const hosts = entries.flatMap(entry => entry.page ? [entry.page] : []);
-  const frames = await discoverEmbeddedFrames(hosts, previous, new Map());
+  const frames = await discoverEmbeddedFrames(hosts, previous, new Map(), requireCompleteFrames);
   // Another window can close while a sibling title or child document is being read.
   // Publish the primary marker only after the last asynchronous discovery step.
   const pages = entries.filter(entry => entry.page && !entry.page.isClosed());

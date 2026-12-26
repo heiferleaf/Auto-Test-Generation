@@ -22,6 +22,7 @@ export async function bootAppFixture(surfaces?: FixtureSurfaces) {
     observedTarget: surfaces?.targets[0]?.id ?? 'main',
     stopEvents: [] as InteractionEvent[], screenshotGate: undefined as Promise<void> | undefined,
     playbackGate: undefined as Promise<void> | undefined,
+    pickGate: undefined as Promise<void | string> | undefined,
     playbackResult: { ok: true } as { ok: boolean; failedStepId?: string; error?: string },
     screenshotBase64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jV1sAAAAASUVORK5CYII=',
   };
@@ -52,6 +53,10 @@ export async function bootAppFixture(surfaces?: FixtureSurfaces) {
       const respond = () => this.onmessage?.({ data: JSON.stringify(response) });
       if (request.method === 'screenshot' && state.screenshotGate) void state.screenshotGate.then(respond);
       else if (request.method === 'playback' && state.playbackGate) void state.playbackGate.then(respond);
+      else if (request.method === 'startPick' && state.pickGate) void state.pickGate.then(error => {
+        if (error) this.onmessage?.({ data: JSON.stringify({ id: request.id, ok: false, error }) });
+        else respond();
+      });
       else queueMicrotask(respond);
     }
     close() {}

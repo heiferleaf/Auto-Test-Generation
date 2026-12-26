@@ -146,7 +146,10 @@ describe('工作台对照原型（CFG 唯一主视图）', () => {
     click(mount.querySelector('[data-action="edit"]'));
     const beforePick = structuredClone(shell.getScript().steps[0]);
     click(mount.querySelector('[data-action="pick"]'));
-    expect(mount.querySelector('[data-pick-mode]')?.textContent).toMatch(/真实软件|靶机/);
+    // UC-08 要求点选不触发业务动作，只有捕获就绪后才能提示用户去操作。
+    expect(kernel.startPick).toHaveBeenCalledOnce();
+    await kernel.startPick.mock.results[0].value;
+    await vi.waitFor(() => expect(mount.querySelector('[data-pick-mode]')?.textContent).toMatch(/真实软件|靶机/));
     kernel.emit('pick', { locator: { name: '提交按钮', css: 'button.submit' } });
     expect(mount.querySelector('[data-detail]')?.textContent).toContain('提交按钮');
     expect((mount.querySelector('[data-edit-field="assertion.locator.css"]') as HTMLInputElement).value).toBe('button.submit');
