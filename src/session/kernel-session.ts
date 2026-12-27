@@ -49,6 +49,7 @@ export class KernelSession {
   async playback(
     script: Script, fromStepId?: string, kind: SharedRun['kind'] = 'script', receipt: boolean | 'trace' = false,
     plan?: ReadonlyMap<string, RunSceneOptions>,
+    onAccepted?: (runId: string) => void,
   ) {
     this.assertIdle();
     // Shared playback consumes the selected connection; only an explicit connect may establish another one.
@@ -66,8 +67,9 @@ export class KernelSession {
       const pendingActions = new Map<string, { shot?: string; error?: string }>();
       const stack = [...script.steps];
       while (stack.length) { const step = stack.pop()!; index.set(step.id, step); stack.push(...(step.children ?? [])); }
-      this.publish();
       try {
+        onAccepted?.(run.id);
+        this.publish();
         const result = await this.adapter.playback(script, async (stepId, status, decision) => {
           if (this.state.run !== run || run.status !== 'running') return;
           run.steps[stepId] = status;

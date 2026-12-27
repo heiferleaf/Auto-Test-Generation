@@ -346,9 +346,15 @@ export function attachKernelBridge(
           if (kind && generation !== undefined && generation !== connectionGeneration) {
             throw new Error('读取脚本后软件连接已变化，未执行操作');
           }
+          // Announce ownership once, before the first shared snapshot. Each
+          // connection sees its own role without receiving another client's ID.
+          const accepted = (runId: string) => {
+            pushEvent('playback-origin', { runId, local: true }, ws);
+            pushEvent('playback-origin', { runId, local: false }, undefined, ws);
+          };
           const res = method === 'playbackTrace'
-            ? await session.playback(script, fromStepId, 'script', 'trace')
-            : await session.playback(script, fromStepId, kind, includeProgress, plan);
+            ? await session.playback(script, fromStepId, 'script', 'trace', undefined, accepted)
+            : await session.playback(script, fromStepId, kind, includeProgress, plan, accepted);
           send({ id: req.id, ok: true, result: res });
           return;
         }

@@ -57,6 +57,18 @@ export type PlaybackResult = RunResult;
  */
 export type StepShotPlan = Record<string, RunSceneOptions>;
 
+// 只记录工作台亲自收到的来源。Script.shots 只保存图片，重新导入不能恢复采集历史。
+const shotSourceLabel = {
+  file: '文件导入配图',
+  observation: '当前画面补拍',
+  recording: '录制配图',
+  preview: '本轮执行预览',
+  run: '本轮执行配图',
+  history: '此前执行配图',
+  unknown: '配图来源未确认',
+};
+type ShotSource = keyof typeof shotSourceLabel;
+
 /** 预演单步结论。**只有两种**：找到了 / 当前状态下不存在。后者不是失败。 */
 export type DryRunOutcome = 'found' | 'notYetPresent';
 
@@ -483,7 +495,7 @@ export class UiShell {
   /** 横幅样式变体：true=琥珀色（显式演示），false=红色（降级/错误）。 */
   private bannerDemo = false;
   /** 每步一张靶机截图（不进 Step JSON）。key = step.id。 */
-  private stepShots = new Map<string, { png: string; rect?: VisualRect }>();
+  private stepShots = new Map<string, { png: string; source: ShotSource }>();
   private invalidatedShots = new Map<string, string>();
   private missingRunShots = new Set<string>();
   private previewSteps = new Map<string, Step>();
@@ -530,7 +542,7 @@ export class UiShell {
     // M3-R5：以当前脚本在 main 分支建首个提交（版本库入口，不可变）。
     this.versionStore = createStore(this.script, 'init');
     if (opts.script?.shots) {
-      this.hydrateShots(parseShotsMap(opts.script));
+      this.hydrateShots(parseShotsMap(opts.script), 'unknown');
       this.indexPreviewSteps();
     }
     // 在 UiShell 内部挂**一处**事件委托：列表项点击 → 选中/多选（反向联动），
@@ -578,6 +590,7 @@ export class UiShell {
     });
     // 常驻：对话/MCP 经桥推入脚本时立刻画 CFG。导入按钮仍是另一条用户路径。
     this.kernel.on?.('load-script', this.onLoadScript);
+    this.kernel.on?.('playback-origin', this.onPlaybackOrigin);
     this.kernel.on?.('session-state', this.onSessionState);
     this.kernel.on?.('recording-preview', this.onRecordingPreview);
     this.kernel.on?.('step-progress', this.onExternalProgress);
@@ -722,24 +735,28 @@ export class UiShell {
     const stepId = d.stepId;
     const status = d.status;
     const runId = (data as { runId?: string } | null)?.runId;
-    if (runId && this.activeRunId && runId !== this.activeRunId) return;
+    if (runId && (runId !== this.activeRunId || runId === this.completedRunId)) return;
     if (!stepId || !status) return;
     // 运行中先展示桥端预拍；同一次运行结束后的共享现场优先。
     if (status === 'running' && typeof d.shot === 'string' && d.shot) {
       this.shotRequests.delete(stepId);
-      this.storedStepShot(stepId, d.shot);
+      this.storedStepShot(stepId, d.shot, 'preview');
     }
     this.setStepStatus(stepId, status);
   };
 
-  /**
-   * 记下某一步的高亮截图。旧内核不逐步截图时收不到 shot，此处不会被调用 ——
-   * 缺图与步骤是否执行分别处理，不用其他步骤的图替代。
-   */
-  private storedStepShot(stepId: string, png: string): void {
-    this.stepShots.set(stepId, { png });
+  /** 图片与来源共同替换、失效或删除，步骤是否通过另由执行回执决定。 */
+  private storedStepShot(stepId: string, png: string, source: ShotSource): void {
+    this.stepShots.set(stepId, { png, source });
     this.invalidatedShots.delete(stepId);
     this.cfgView?.setShot(stepId, true);
+  }
+
+  /** 改稿或重跑后，未被替换的执行图只代表此前的运行。 */
+  private retireRunSources(): void {
+    for (const shot of this.stepShots.values()) {
+      if (shot.source === 'run' || shot.source === 'preview') shot.source = 'history';
+    }
   }
 
   // 注：CFG 节点状态**不另开** WS 订阅。状态经 `setStepStatus` 单点分发
@@ -755,8 +772,12 @@ export class UiShell {
   private sharedSnapshot?: SessionSnapshot;
   private externalMode: SessionSnapshot['mode'] = 'idle';
   private activeRunId?: string;
+  private requestedStart?: string;
+  private playbackOrigin?: { runId: string; local: boolean };
   private completedRunId?: string;
   private sharedScriptKey?: string;
+  // 导入、改稿或本地请求未被接纳时，即使内容改回原样，仍不能恢复上轮执行证据。
+  private localDraft = false;
   private sharedRunMatchesScript = false;
   private sharedFailure?: SharedRun['failure'];
   /** 换稿或开始执行后，停止上一份共享草稿的逐步观察。 */
@@ -815,6 +836,13 @@ export class UiShell {
     this.render();
   };
 
+  private onPlaybackOrigin = (data: unknown): void => {
+    const origin = data as { runId?: unknown; local?: unknown } | null;
+    if (typeof origin?.runId === 'string' && typeof origin.local === 'boolean') {
+      this.playbackOrigin = { runId: origin.runId, local: origin.local };
+    }
+  };
+
   private onExternalProgress = (data: unknown): void => {
     const event = data as { runId?: string } | null;
     if (this.running || !event?.runId || event.runId !== this.activeRunId || this.sharedSnapshot?.run?.kind !== 'script') return;
@@ -843,38 +871,44 @@ export class UiShell {
       return;
     }
     const run = snapshot.run;
+    const scriptKey = snapshot.script ? sharedDraftKey(snapshot.script) : undefined;
     if (this.running) {
       this.externalMode = snapshot.mode;
-      this.retireMissingRunShots(snapshot);
-      if (snapshot.script) this.hydrateShots(parseShotsMap(snapshot.script), snapshot.script);
-      if (run?.status === 'running') {
+      // 另一客户端可能先占用会话。记住已见的共享稿，只有本地稿对应的新运行才能接收进度。
+      if (snapshot.script) this.sharedScriptKey = scriptKey;
+      if (run?.kind === 'script' && run.id !== this.completedRunId
+          && run.fromStepId === this.requestedStart
+          && (this.playbackOrigin?.runId !== run.id || this.playbackOrigin.local)
+          && (this.activeRunId ? run.id === this.activeRunId : run.status === 'running')
+          && this.syncSharedShots(snapshot)) {
         this.activeRunId = run.id;
-        if (snapshot.script) this.sharedScriptKey = sharedDraftKey(snapshot.script);
-      }
-      if (run?.kind === 'script' && run.id === this.activeRunId && run.status !== 'running') {
-        this.sharedFailure = run.failure;
-        this.applySharedRunNotice(run);
-        this.syncRunNotice();
+        this.localDraft = false;
+        this.sharedRunMatchesScript = true;
+        if (run.status !== 'running') {
+          this.sharedFailure = run.failure;
+          this.applySharedRunNotice(run);
+          this.syncRunNotice();
+        }
       }
       this.syncActivityControls(); return;
     }
     if (this.recording || this.pickMode || this.recordingStopping) { this.syncActivityControls(); return; }
-    const newRun = !!run && run.id !== this.activeRunId;
-    const scriptKey = snapshot.script ? sharedDraftKey(snapshot.script) : undefined;
+    // 新旧由会话实际见过的运行区分。被拒绝的本地请求没有运行编号。
+    const newRun = !!run && run.id !== previousRun?.id;
     this.externalMode = 'idle';
     if (snapshot.script && ((scriptKey !== this.sharedScriptKey && scriptKey !== sharedDraftKey(this.script)) || (newRun && run?.kind === 'script'))) {
-      this.importScript(JSON.stringify(snapshot.script));
+      this.replaceScript(JSON.stringify(snapshot.script), 'unknown');
       // 刷新恢复尚未运行的 Agent 草稿可补图；已运行稿的缺图不能用后来的软件状态冒充。
       if (!run && snapshot.mode === 'idle' && snapshot.connected) void this.backfillStepShots();
     }
     this.externalMode = snapshot.mode;
-    if (snapshot.script) {
-      this.sharedScriptKey = scriptKey;
-      this.retireMissingRunShots(snapshot);
-      this.hydrateShots(parseShotsMap(snapshot.script), snapshot.script);
+    if (this.localDraft) {
+      this.syncActivityControls();
+      return;
     }
+    if (snapshot.script) this.sharedScriptKey = scriptKey;
     if (run) this.activeRunId = run.id;
-    const runMatchesScript = !!snapshot.script && scriptEvidenceKey(snapshot.script) === scriptEvidenceKey(this.script);
+    const runMatchesScript = this.syncSharedShots(snapshot);
     this.sharedRunMatchesScript = runMatchesScript;
     // Idle revisions, probe activity and an already displayed terminal result only update
     // connection/activity chrome. The inspector owns its live native inputs until Save or Cancel.
@@ -1104,7 +1138,7 @@ export class UiShell {
         const before = this.script;
         this.updateRecordedFill(last, ev);
         this.renderRecordedTail(before);
-        void this.captureStepShot(last.id, shotLocatorOf(last), ev.target);
+        void this.captureStepShot(last.id, 'recording', shotLocatorOf(last), ev.target);
         this.selectStep(last.id);
         return;
       }
@@ -1114,7 +1148,7 @@ export class UiShell {
     this.recordedHistory.push({ event: ev, stepId: step.id });
     this.script = ScriptEditor.insert(this.script, step);
     this.renderRecordedTail(before);
-    void this.captureStepShot(step.id, shotLocatorOf(step), ev.target);
+    void this.captureStepShot(step.id, 'recording', shotLocatorOf(step), ev.target);
     this.selectStep(step.id);
   }
 
@@ -2124,12 +2158,13 @@ export class UiShell {
   async runAll(fromStepId?: string): Promise<PlaybackResult> {
     if (this.running || this.externalMode !== 'idle' || this.recording || this.pickMode || this.recordingStopping) return { ok: false };
     this.running = true;
+    this.requestedStart = fromStepId;
     ++this.shotBackfillGen;
     this.shotRequests.clear();
     this.resetRunStatus();
     this.render();
     try { return await this.runCurrentScript(fromStepId); }
-    finally { this.running = false; this.syncActivityControls(); }
+    finally { this.running = false; this.requestedStart = undefined; this.syncActivityControls(); }
   }
 
   private async runCurrentScript(fromStepId?: string): Promise<PlaybackResult> {
@@ -2273,6 +2308,9 @@ export class UiShell {
   }
 
   private resetRunStatus(): void {
+    this.retireRunSources();
+    this.localDraft = true;
+    this.sharedRunMatchesScript = false;
     this.stepStatus.clear();
     this.stoppedStep = undefined;
     this.runNoticeText = undefined;
@@ -2320,7 +2358,7 @@ export class UiShell {
       this.showFailureScene(scene);
       return;
     }
-    await this.captureStepShot(stepId, undefined, step.target);
+    await this.captureStepShot(stepId, 'run', undefined, step.target);
     if (this.failureScene !== scene) return;
     scene.state = this.stepShots.has(stepId) ? 'ready' : 'unavailable';
     const locator = shotLocatorOf(step);
@@ -2343,7 +2381,7 @@ export class UiShell {
     this.shotRequests.delete(stepId);
     this.selectedStepId = stepId; this.selectedIds = new Set([stepId]);
     this.previewStepId = stepId; this.previewFromHover = false;
-    if (failure.pngBase64) this.stepShots.set(stepId, { png: failure.pngBase64 });
+    if (failure.pngBase64) this.storedStepShot(stepId, failure.pngBase64, 'run');
     else this.stepShots.delete(stepId);
     this.failureScene = { stepId, state: failure.pngBase64 ? 'ready' : 'unavailable', rect: failure.rect, error: failure.error };
     this.render();
@@ -2518,13 +2556,13 @@ export class UiShell {
         return;
       }
     }
-    await this.captureStepShot(step.id, shotLocatorOf(step), target);
+    await this.captureStepShot(step.id, 'observation', shotLocatorOf(step), target);
   }
 
-  private async captureStepShot(stepId: string, loc?: Locator, target?: string): Promise<void> {
+  private async captureStepShot(stepId: string, source: ShotSource, loc?: Locator, target?: string): Promise<void> {
     const ticket = ++this.nextShotRequest;
     this.shotRequests.set(stepId, ticket);
-    const capture = this.captureStepShotNow(stepId, loc, target, ticket);
+    const capture = this.captureStepShotNow(stepId, source, loc, target, ticket);
     this.pendingShots.add(capture);
     try { await capture; }
     finally {
@@ -2534,7 +2572,7 @@ export class UiShell {
   }
 
   /** 抓当前靶机画面，绑到该 step.id。有 locator 时先在靶机上画框再拍；target 用步骤上的窗口，不看下拉。 */
-  private async captureStepShotNow(stepId: string, loc?: Locator, target?: string, ticket?: number): Promise<void> {
+  private async captureStepShotNow(stepId: string, source: ShotSource, loc: Locator | undefined, target: string | undefined, ticket: number): Promise<void> {
     if (!this.connected) return;
     try {
       const opts: { highlight?: Locator; target?: string } = {};
@@ -2546,7 +2584,7 @@ export class UiShell {
       const png = pngBase64(buf);
       if (this.shotRequests.get(stepId) !== ticket) return;
       if (!png || png.length < 8) return;
-      this.storedStepShot(stepId, png);
+      this.storedStepShot(stepId, png, source);
       if (this.selectedStepId === stepId) this.showStoredShot(stepId);
     } catch (err) {
       if (this.shotRequests.get(stepId) === ticket && this.invalidatedShots.has(stepId)) {
@@ -2585,10 +2623,13 @@ export class UiShell {
     context.setAttribute('data-preview-status', failure ? 'fail' : status ?? 'pending');
     context.textContent = failure ? '本次失败现场' : this.recording ? '最近录制步骤 · 截图'
       : !stepId ? '选择步骤查看截图' : status === 'pass' ? '选中步骤 · 已通过'
-      : status === 'fail' ? '选中步骤 · 执行失败' : status === 'running' ? '当前步骤 · 执行中' : '选中步骤 · 尚未执行';
-    if (stepId && !failure && !this.recording && this.stepShots.has(stepId)) {
-      if (status === 'running' || this.externalMode === 'running') context.textContent += ' · 已有配图，本轮配图待更新';
-      else if (!status || status === 'pending') context.textContent += ' · 配图来源未确认';
+      : status === 'fail' ? '选中步骤 · 执行失败' : status === 'running' ? '当前步骤 · 执行中' : '选中步骤 · 本轮未执行';
+    const shot = stepId && this.stepShots.get(stepId);
+    if (shot && !failure && !this.recording) {
+      context.textContent += ' · ' + shotSourceLabel[shot.source];
+      if ((status === 'running' || this.externalMode === 'running') && shot.source !== 'preview' && shot.source !== 'run') {
+        context.textContent += ' · 本轮配图待更新';
+      }
     }
     const step = stepId ? this.previewSteps.get(stepId) : undefined;
     if (step && !failure && !shotLocatorOf(step)) context.textContent += ' · 无元素区域，高亮不适用';
@@ -2733,8 +2774,15 @@ export class UiShell {
    * 配图写入 getStepShots，未连接也能在舞台看到。
    */
   importScript(json: string, sidecarJson?: string): void {
+    this.replaceScript(json, 'file', sidecarJson);
+  }
+
+  private replaceScript(json: string, source: 'file' | 'unknown', sidecarJson?: string): void {
     if (this.running || this.recording || this.pickMode || this.recordingStopping) throw new Error('SESSION_BUSY: 请结束当前操作后再替换脚本');
     this.script = ScriptEditor.load(json);
+    this.localDraft = source === 'file';
+    this.renderedScriptKey = undefined;
+    this.sharedRunMatchesScript = false;
     this.clearObservedRecording();
     this.shotRequests.clear();
     ++this.shotBackfillGen;
@@ -2750,10 +2798,10 @@ export class UiShell {
     this.stepShots.clear();
     this.invalidatedShots.clear();
     this.missingRunShots.clear();
-    this.hydrateShots(parseShotsMap(this.script));
+    this.hydrateShots(parseShotsMap(this.script), source);
     if (sidecarJson) {
       try {
-        this.hydrateShots(parseShotsMap(JSON.parse(sidecarJson)));
+        this.hydrateShots(parseShotsMap(JSON.parse(sidecarJson)), 'file');
       } catch {
         /* 侧车坏了不影响步骤导入 */
       }
@@ -2771,19 +2819,26 @@ export class UiShell {
   loadScript(raw: unknown): void {
     const v = raw ?? {};
     const json = typeof v === 'string' ? v : JSON.stringify(v);
-    this.importScript(json);
+    this.replaceScript(json, 'unknown');
+  }
+
+  /** 图与结果必须来自同一稿。连接更新可以继续，但不能给本地改稿恢复旧图或执行状态。 */
+  private syncSharedShots(snapshot: SessionSnapshot): boolean {
+    const { script, run } = snapshot;
+    if (!script || scriptEvidenceKey(script) !== scriptEvidenceKey(this.script)) return false;
+    const shots = parseShotsMap(script);
+    const terminal = run?.kind === 'script' && run.status !== 'running' ? run : undefined;
+    if (terminal) this.retireMissingRunShots(script, terminal, shots);
+    this.hydrateShots(shots, 'shared', terminal);
+    return true;
   }
 
   /** Retire earlier images only for the leaves that the completed shared run reached. */
-  private retireMissingRunShots(snapshot: SessionSnapshot): void {
-    const { run, script } = snapshot;
-    if (!script || run?.kind !== 'script' || run.status === 'running'
-      || scriptEvidenceKey(script) !== scriptEvidenceKey(this.script)) return;
-    const shots = parseShotsMap(script);
+  private retireMissingRunShots(script: Script, run: SharedRun, shots: Record<string, string>): void {
     let missing = false;
     let previewChanged = false;
     for (const step of this.flattenSteps(script.steps)) {
-      if (!isLeafStep(step) || !Object.hasOwn(run.steps, step.id)) continue;
+      if (!isLeafStep(step) || !Object.hasOwn(run.steps, step.id) || this.failureScene?.stepId === step.id) continue;
       if (Object.hasOwn(shots, step.id)) {
         if (this.missingRunShots.delete(step.id)) this.invalidatedShots.delete(step.id);
         continue;
@@ -2801,32 +2856,22 @@ export class UiShell {
     if (previewChanged) this.applyPreview();
   }
 
-  private hydrateShots(map: Record<string, string>, sourceScript?: Script): void {
+  private hydrateShots(map: Record<string, string>, origin: 'file' | 'unknown' | 'shared', terminal?: SharedRun): void {
     const previewId = this.previewStepId ?? this.selectedStepId;
     let previewChanged = false;
-    let current: Map<string, Step> | undefined;
-    let source: Map<string, Step> | undefined;
-    if (sourceScript) {
-      // 旧共享状态可以继续报告连接，但不能给已修改的对象/目标拓扑恢复旧配图。
-      const keys = ['id', 'target', 'control', 'kind', 'children'];
-      if (JSON.stringify(sourceScript.steps, keys) !== JSON.stringify(this.script.steps, keys)) return;
-      if (JSON.stringify(sourceScript.app) !== JSON.stringify(this.script.app)) return;
-      current = new Map(this.flattenSteps().map(step => [step.id, step]));
-      source = new Map(this.flattenSteps(sourceScript.steps).map(step => [step.id, step]));
-    }
     for (const [id, v] of Object.entries(map ?? {})) {
-      if (source && current) {
-        // A run's failure scene (including an unavailable capture) belongs to that execution.
-        if (id === this.failureScene?.stepId) continue;
-        const previous = source.get(id), live = current.get(id);
-        if (!previous || !live || JSON.stringify(shotLocatorOf(previous)) !== JSON.stringify(shotLocatorOf(live))) continue;
-      }
+      const step = this.previewSteps.get(id);
+      if (origin === 'shared' && (!step || id === this.failureScene?.stepId)) continue;
       const png = shotToBase64(v);
       if (!png) continue;
       this.shotRequests.delete(id);
-      if (this.stepShots.get(id)?.png === png) continue;
-      this.storedStepShot(id, png);
-      if (sourceScript && id === previewId) previewChanged = true;
+      // 会话只会替换实际走过的叶步骤图。即使像素与旧图相同，终态回执也会更新来源。
+      const captured = terminal?.result && terminal.steps[id] === 'pass' && step && isLeafStep(step);
+      const source = captured ? 'run' : origin === 'shared' ? 'unknown' : origin;
+      const cached = this.stepShots.get(id);
+      if (cached?.png === png && (source === 'unknown' || cached.source === source)) continue;
+      this.storedStepShot(id, png, source);
+      if (origin === 'shared' && id === previewId) previewChanged = true;
     }
     if (previewChanged) this.applyPreview();
   }
@@ -3240,6 +3285,8 @@ export class UiShell {
     root.innerHTML = '';
     const currentScriptKey = scriptEvidenceKey(this.script);
     if (this.renderedScriptKey !== undefined && this.renderedScriptKey !== currentScriptKey) {
+      this.retireRunSources();
+      this.localDraft = true;
       this.sharedRunMatchesScript = false;
       this.stepStatus.clear();
       this.stoppedStep = undefined;
