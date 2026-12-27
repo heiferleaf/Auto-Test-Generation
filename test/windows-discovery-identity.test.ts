@@ -30,6 +30,9 @@ vi.mock('node:fs', async importOriginal => {
 });
 
 const installed = { appPath: 'D:\\DiscoveryFixture\\installed\\Quill.exe' };
+// A JavaScript initialization exception ("Cannot access ... before initialization")
+// says nothing about whether the application identity could be established.
+const uncertain = /(?:无法|不能|未能)(?:核实|确认|确定|访问)|不完整|信息不全|拒绝访问|访问(?:受限|被拒绝)|权限不足|incomplete discovery|cannot (?:verify|confirm|determine)|access (?:is )?denied|permission denied/i;
 const idle = { name: expect.any(String), appPath: installed.appPath, running: false, ports: [] };
 const running = (folder: string, processName = 'Quill.exe') => ({
   appPath: 'D:\\DiscoveryFixture\\' + folder + '\\' + processName,
@@ -55,16 +58,14 @@ describe.runIf(process.platform === 'win32')('UC-01 Windows installation and pro
     ['process executable disappeared', 'missing'],
     ['path became a directory', 'directory'],
   ])('reports uncertainty instead of a unique idle installation for %s', async (_, folder) => {
-    await expect(discover('Quill', installed, running(folder)))
-      .rejects.toThrow(/核实|确认|权限|incomplete|verify|access/i);
+    await expect(discover('Quill', installed, running(folder))).rejects.toThrow(uncertain);
   });
 
   it('also checks the binary name of a verified installation with a different product name', async () => {
     const name = 'Paper Desk';
     const product = { ...installed, displayName: name, productName: name };
     await expect(discover(name, product)).resolves.toEqual({ matches: [idle], truncated: false });
-    await expect(discover(name, running('locked', 'QUILL.EXE'), product))
-      .rejects.toThrow(/核实|确认|权限|incomplete|verify|access/i);
+    await expect(discover(name, running('locked', 'QUILL.EXE'), product)).rejects.toThrow(uncertain);
   });
 
   it.each(['Setup.exe', 'Quill Helper.exe'])('ignores an inaccessible unrelated %s', async processName => {
@@ -78,8 +79,8 @@ describe.runIf(process.platform === 'win32')('UC-01 Windows installation and pro
       appPath: 'D:\\DiscoveryFixture\\restricted\\shell.exe', displayName: 'Quill', productName: 'Quill',
     } },
   ])('reports incomplete discovery for an inaccessible installation matching by $evidence', async ({ blocked }) => {
-    await expect(discover('Quill', blocked)).rejects.toThrow(/核实|确认|权限|incomplete|verify|access/i);
-    await expect(discover('Quill', installed, blocked)).rejects.toThrow(/核实|确认|权限|incomplete|verify|access/i);
+    await expect(discover('Quill', blocked)).rejects.toThrow(uncertain);
+    await expect(discover('Quill', installed, blocked)).rejects.toThrow(uncertain);
   });
 
   it('ignores an inaccessible installer even when its product metadata matches', async () => {

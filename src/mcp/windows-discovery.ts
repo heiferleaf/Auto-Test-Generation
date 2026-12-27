@@ -17,6 +17,7 @@ function Name-Key([string] $value) {
 }
 function Local-Path([string] $path) { return $path -match '^[a-z]:[\\/]' }
 $files = @{}
+$installDirs = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 $rows = [Collections.Generic.List[object]]::new()
 function Add-File([string] $file, [string] $label, [bool] $registered = $false) {
   if (!(Local-Path $file) -or $file -notmatch '\.exe$' -or $files.ContainsKey($file)) { return }
@@ -30,9 +31,13 @@ function Add-File([string] $file, [string] $label, [bool] $registered = $false) 
   }
   if (!$item -or $item.PSIsContainer) { return }
   $row = @{ appPath=$item.FullName; displayName=$label }
-  if ($label) {
-    $row.productName = $item.VersionInfo.ProductName
-    $row.fileDescription = $item.VersionInfo.FileDescription
+  $version = $item.VersionInfo
+  $row.productName = $version.ProductName
+  $row.fileDescription = $version.FileDescription
+  $row.publisher = $version.CompanyName
+  if ((Name-Key $version.ProductName) -eq $query.key -and $version.FileDescription -and $version.CompanyName) {
+    $dir = $item.DirectoryName
+    if ($dir -ne [IO.Path]::GetPathRoot($dir)) { [void]$installDirs.Add($dir) }
   }
   $files[$item.FullName] = $true
   $rows.Add($row)
@@ -66,15 +71,30 @@ foreach ($key in $keys) {
     }
   } finally { $root.Dispose() }
 }
+$probed = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 foreach ($dir in $env:PATH.Split(';')) {
   if (!(Local-Path $dir)) { continue }
-  foreach ($stem in $query.stems) { Add-File ([IO.Path]::Combine($dir, "$stem.exe")) '' }
+  foreach ($stem in $query.stems) {
+    $candidate = [IO.Path]::Combine($dir, "$stem.exe")
+    # Only speculative PATH entries may be skipped on a failed existence check.
+    # Registered programs above must still distinguish an inaccessible file from a stale entry.
+    if ($probed.Add($candidate) -and [IO.File]::Exists($candidate)) { Add-File $candidate '' }
+  }
 }
 $expected = @{}
 $expected[$query.key] = $true
 # Include files from matching installation records. Verify their product identity in the matcher.
 foreach ($file in $files.Keys) { $expected[(Name-Key ([IO.Path]::GetFileName($file)))] = $true }
 $parserLoaded = $false
+function In-ReleaseDirectory([string] $path) {
+  if (!$installDirs.Count) { return $false }
+  $dir = [IO.Path]::GetDirectoryName($path)
+  while ($dir) {
+    $dir = [IO.Path]::GetDirectoryName($dir)
+    if ($dir -and $installDirs.Contains($dir)) { return $true }
+  }
+  return $false
+}
 foreach ($app in (Get-CimInstance Win32_Process -Property Name,ExecutablePath,ProcessId,CommandLine)) {
   $path = $app.ExecutablePath
   if (!(Local-Path $path)) {
@@ -83,20 +103,52 @@ foreach ($app in (Get-CimInstance Win32_Process -Property Name,ExecutablePath,Pr
     }
     continue
   }
-  if (!$files.ContainsKey($path) -and !$expected.ContainsKey((Name-Key $app.Name))) { continue }
+  # A file at the installation root can have the same basename as a different
+  # program under a release folder. Only an exact path proves a direct match.
+  $processKey = Name-Key $app.Name
+  $nested = !$files.ContainsKey($path) -and $processKey -ne $query.key -and (In-ReleaseDirectory $path)
+  if (!$nested -and !$files.ContainsKey($path) -and !$expected.ContainsKey($processKey)) { continue }
+  # The matcher applies one auxiliary-program rule to both installed files and release processes.
+  if ($nested -and !$app.CommandLine) { continue }
   $row = @{ appPath=$path; running=$true; processName=$app.Name }
-  $rows.Add($row)
-  if (!$app.CommandLine -or $app.CommandLine -notlike '*remote-debugging-port*') { continue }
+  if (!$nested) {
+    if ($processKey -eq $query.key -and !$files.ContainsKey($path)) {
+      try { $row.productName = [Diagnostics.FileVersionInfo]::GetVersionInfo($path).ProductName }
+      catch [IO.FileNotFoundException] { }
+    }
+    $rows.Add($row)
+    if (!$app.CommandLine -or $app.CommandLine -notlike '*remote-debugging-port*') { continue }
+  }
   if (!$parserLoaded) {
     ${WINDOWS_ARGV}
     $parserLoaded = $true
   }
   $argv = [LaunchArgs]::Read($app.CommandLine)
   $declared = @()
+  $child = $false
   for ($i = 1; $i -lt $argv.Length; $i++) {
     $arg = $argv[$i]
     if ($arg -eq '--') { break }
+    if ($arg -match '^(?:--?|/)type(?:=|$)') { $child = $true }
     if ($arg -match '^(?:--?|/)remote-debugging-port(?:=|$)') { $declared += $arg }
+  }
+  # A direct install can run its renderer from the same binary as the main process.
+  # Keep evidence that it is running but never attach via a child listener.
+  if ($child) { continue }
+  if ($nested) {
+    $process = Get-Process -Id $app.ProcessId -ErrorAction SilentlyContinue
+    if (!$process) { continue }
+    $window = $process.MainWindowHandle -ne [IntPtr]::Zero -and ![string]::IsNullOrWhiteSpace($process.MainWindowTitle)
+    if (!$window -and !$declared.Count) { continue }
+    try { $version = [Diagnostics.FileVersionInfo]::GetVersionInfo($path) }
+    catch [IO.FileNotFoundException] { continue }
+    if ((Name-Key $version.ProductName) -ne $query.key) { continue }
+    $row.nestedMain = $true
+    $row.hasMainWindow = $window
+    $row.productName = $version.ProductName
+    $row.fileDescription = $version.FileDescription
+    $row.publisher = $version.CompanyName
+    $rows.Add($row)
   }
   if ($declared.Count -eq 1 -and $declared[0] -cmatch '^--remote-debugging-port=(\d{1,5})$') {
     $port = [int]$Matches[1]
