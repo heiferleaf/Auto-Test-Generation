@@ -1,0 +1,20 @@
+body { margin: 0; color: #253933; background: #f4f5f1; font: 16px/1.65 "Microsoft YaHei", sans-serif }
+header, nav { display: flex; gap: 20px; align-items: center; padding: 16px 5% }
+header { background: #17493f; color: white }
+header span:last-child { margin-left: auto }
+nav { background: white }
+small { color: #516860 }
+main { display: grid; grid-template-columns: 2fr 1fr; gap: 24px; margin: 32px 5%; align-items: start }
+section, aside { padding: 26px; background: white; border-radius: 12px; overflow-wrap: anywhere }
+h1, h2 { margin: 0 0 16px }
+h2 { font-size: 20px }
+button, input, textarea { font: inherit; border: 1px solid #b4c6be; padding: 8px 14px; border-radius: 7px }
+button { background: #edf4ef; color: #17493f; cursor: pointer }
+button:hover:enabled, form button { color: white; background: #176456 }
+button:disabled { cursor: default; background: transparent; color: #68746e }
+input, textarea, aside button { display: block; box-sizing: border-box; width: 100%; text-align: left; margin: 10px 0 }
+textarea { height: 100px }
+article { background: #f5f3e7; margin: 16px auto; padding: 18px }
+#mobile + article { display: grid; grid-template-columns: 1fr 1fr }
+#mobile + article :is(small, h2) { grid-column: 1 / -1 }
+#mobile:disabled + article { width: 260px; display: block }

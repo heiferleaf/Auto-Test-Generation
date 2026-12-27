@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; form-action 'none'">
+  <title>筹备室 · 春日读书会</title>
+  <link rel="stylesheet" href="studio.css">
+  <script defer src="studio.js"></script>
+</head>
+<body>
+  <header><strong>筹备室</strong><span>春日读书会</span><span>小雨 · 普通成员</span></header>
+  <nav>
+    <button id="home">项目主页</button>
+    <button id="assistant">筹备助手</button>
+    <button id="personal">我的便签</button>
+    <button disabled aria-describedby="role">成员管理</button>
+    <small id="role">仅管理员可用</small>
+  </nav>
+  <main>
+    <section id="overview">
+      <h1>春日读书会</h1>
+      <p>周六下午，我们在社区花园交换最近读过的一本书。</p>
+      <p>筹备助手可以为本次活动制作资料。自己的备忘可以记在便签里。</p>
+      <button id="quick">随手记</button>
+    </section>
+    <section id="composer" hidden>
+      <h1>筹备助手</h1>
+      <form id="compose">
+        <label for="request">需要哪些资料？我会做网页、演示和文档，也可以一起制作。</label>
+        <textarea id="request" required placeholder="描述你需要的活动资料"></textarea>
+        <button>生成资料</button>
+      </form>
+      <p id="reply" role="status">每次提交都会在项目资料中新增一份所选类型的作品。</p>
+    </section>
+    <section id="notebook" hidden>
+      <h1>我的便签</h1>
+      <form id="jot">
+        <label for="note">仅自己可见</label>
+        <textarea id="note" required placeholder="写下筹备备忘"></textarea>
+        <button>保存便签</button>
+      </form>
+      <ol id="notes" aria-live="polite"></ol>
+    </section>
+    <section id="reader" hidden></section>
+    <aside>
+      <h2>项目资料</h2>
+      <div id="files" aria-live="polite">暂无资料</div>
+    </aside>
+  </main>
+  <template id="web">
+    <button id="mobile">手机预览</button>
+    <article>
+      <small>电脑端 · 双列布局</small>
+      <h2>和春天交换一本书</h2>
+      <p>签到处在银杏树下</p><p>请携带一本愿意交换的书。</p>
+    </article>
+  </template>
+  <template id="slides">
+    <article>
+      <small>1 / 2</small>
+      <h2>花园里的阅读时光</h2>
+      <p>主讲人 林青</p>
+    </article>
+    <button id="next">下一页</button>
+  </template>
+  <template id="document">
+    <article>
+      <h2>志愿者手册</h2>
+      <p>联络点 北门书亭</p>
+      <p>布置完成后，请将备用桌椅放回书亭。</p>
+    </article>
+    <form id="annotate">
+      <label for="comment">批注</label>
+      <input id="comment" required placeholder="补充筹备意见">
+      <button>保存批注</button>
+    </form>
+    <ol id="comments" aria-live="polite"></ol>
+  </template>
+</body>
+</html>

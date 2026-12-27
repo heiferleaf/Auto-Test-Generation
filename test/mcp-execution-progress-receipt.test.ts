@@ -95,7 +95,6 @@ describe('actions.execute_steps progress receipts over the public stdio session'
       surface.window.actionCount = 0;
       surface.window.document.getElementById('status').textContent = 'idle';
     }
-    target.a.window.ready = false;
   });
 
   afterAll(async () => {
@@ -120,14 +119,66 @@ describe('actions.execute_steps progress receipts over the public stdio session'
     expect(definition?.inputSchema.required ?? []).not.toContain('includeProgress');
   });
 
+  it('tools/list explains how to recheck one group without running later groups', async () => {
+    const definition = (await first.listTools()).tools.find(tool => tool.name === toolName)!;
+    const options = definition.inputSchema.properties as Record<string, { description?: string }>;
+    // 否定“继续执行”或“只传一组”也会命中关键词，须核对给调用方的完整指引。
+    expect(options.fromStepId?.description).toBe(
+      '按精确步骤 ID 指定起点，后续组仍会执行。只复验一组时，传入仅含该组的独立 Script。'
+      + '省略或 null 表示从头执行。循环内起点只在首轮跳过前序步骤，后续轮仍可能写入。',
+    );
+  });
+
+  it('a standalone group reads the current receipt while a start ID in the complete script reaches the next write', async () => {
+    const group = (id: string, child: Step): Step => ({
+      id, type: 'wait', source: 'agent', control: { kind: 'sequence' }, children: [child],
+    });
+    const check: Step = {
+      id: 'check', type: 'assert', target: 'A', source: 'agent',
+      expect: { kind: 'expr', value: 'document.getElementById("status").textContent === "idle"' },
+    };
+    const review = group('review', check);
+    const complete = script(group('prior', click('before', 'B')), review, group('submit', click('register')));
+    const isolated = script(review);
+    const statuses = () => [target.a, target.b].map(surface => surface.window.document.getElementById('status').textContent);
+    const start = target.trace.length;
+    const actions = () => target.trace.slice(start)
+      .filter(event => event.operation === 'read-expression' || event.operation === 'business-click')
+      .map(event => [event.object, event.operation, event.count]);
+    await call(first, 'script.open', { script: complete });
+    expect(await replay(first, isolated, { includeProgress: true }))
+      .toEqual({ ok: true, runId: expect.stringMatching(/\S/), progress: { check: 'pass' } });
+    expect(actions()).toEqual([['A', 'read-expression', 0]]);
+    expect(statuses()).toEqual(['idle', 'idle']);
+    expect(target.counts()).toEqual({ A: 0, B: 0 });
+
+    expect(await replay(first, complete, { fromStepId: check.id, includeProgress: true }))
+      .toEqual({ ok: true, runId: expect.stringMatching(/\S/), progress: { check: 'pass', register: 'pass' } });
+    expect(actions()).toEqual([['A', 'read-expression', 0], ['A', 'read-expression', 0], ['A', 'business-click', 1]]);
+    expect(statuses()).toEqual(['completed:A:1', 'idle']);
+    expect(target.counts()).toEqual({ A: 1, B: 0 });
+
+    // The same isolated check must now fail on the changed receipt, without submitting again.
+    expect(await replay(first, isolated, { includeProgress: true })).toEqual({
+      ok: false, failedStepId: 'check', error: '断言失败 @ step check: expr',
+      runId: expect.stringMatching(/\S/), progress: { check: 'fail' },
+    });
+    expect(actions().slice(3)).toEqual([['A', 'read-expression', 1]]);
+    expect(statuses()).toEqual(['completed:A:1', 'idle']);
+    expect(target.counts()).toEqual({ A: 1, B: 0 });
+  });
+
   it('preserves ordinary success and failure replies when omitted or false', async () => {
     const good = script(click('register'));
     const bad = script({ id: 'check', type: 'assert', source: 'agent', expect: { kind: 'titleIs', value: 'Other title' } });
-    for (const options of [{}, { includeProgress: false }]) {
+    for (const [index, options] of [{}, { includeProgress: false }].entries()) {
+      const count = index + 1;
       expect(await replay(first, good, options)).toEqual({ ok: true });
+      expect(target.counts()).toEqual({ A: count, B: 0 });
+      expect(target.a.window.document.getElementById('status').textContent).toBe(`completed:A:${count}`);
       expect(await replay(first, bad, options)).toEqual({ ok: false, failedStepId: 'check', error: expect.stringMatching(/\S/) });
+      expect(target.counts()).toEqual({ A: count, B: 0 });
     }
-    expect(target.counts()).toEqual({ A: 2, B: 0 });
   });
 
   it('keeps flat tool options out of the opened script while retaining authored script extensions', async () => {
@@ -159,12 +210,18 @@ describe('actions.execute_steps progress receipts over the public stdio session'
   });
 
   it('keeps the first branch receipt while another client runs the opposite branch and a probe', async () => {
+    const condition = 'window.actionCount % 3 === 1';
+    const decisions = () => [target.a, target.b].map(surface => surface.window.eval(condition));
     const draft = script({
-      id: 'route', type: 'wait', source: 'agent', control: { kind: 'if', condition: { kind: 'expr', value: 'window.ready' } },
+      id: 'route', type: 'wait', source: 'agent', control: { kind: 'if', condition: { kind: 'expr', value: condition } },
       children: [click('intake'), click('handover', 'B')],
     });
     expect(await call(first, 'script.open', { script: draft })).toMatchObject({ opened: true });
-    target.a.window.ready = true;
+    expect(decisions()).toEqual([false, false]);
+    const start = target.trace.length;
+    await call(first, 'page.click', { targetId: 'A', locator: { css: '#manage' } });
+    expect(target.counts()).toEqual({ A: 1, B: 0 });
+    expect(decisions()).toEqual([true, false]);
     const pause = holdNextPlaybackReply();
     const pending = replay(first, draft, { includeProgress: true });
     try {
@@ -173,13 +230,13 @@ describe('actions.execute_steps progress receipts over the public stdio session'
       let other: Receipt;
       let otherRunId: string | undefined;
       try {
-        expect(target.counts()).toEqual({ A: 1, B: 0 });
-        target.a.window.ready = false;
+        expect(target.counts()).toEqual({ A: 2, B: 0 });
+        expect(decisions()).toEqual([false, false]);
         other = await replay(second, draft, { includeProgress: true });
         otherRunId = bridge.getState().run?.id;
-        expect(target.counts()).toEqual({ A: 1, B: 1 });
-        await call(second, 'page.click', { targetId: 'A', locator: { css: '#manage' } });
         expect(target.counts()).toEqual({ A: 2, B: 1 });
+        await call(second, 'page.click', { targetId: 'A', locator: { css: '#manage' } });
+        expect(target.counts()).toEqual({ A: 3, B: 1 });
       } finally {
         held.release();
       }
@@ -189,6 +246,37 @@ describe('actions.execute_steps progress receipts over the public stdio session'
       expect.soft(firstRunId).not.toBe(otherRunId);
       expect.soft(original).toEqual({ ok: true, runId: firstRunId, progress: { route: 'pass', intake: 'pass' } });
       expect(other).toEqual({ ok: true, runId: otherRunId, progress: { route: 'pass', handover: 'pass' } });
+      // Only the guest now satisfies the same condition. Neither its answer nor a cached first decision can win.
+      expect(decisions()).toEqual([false, true]);
+      const reversed = await replay(first, draft, { includeProgress: true });
+      expect(target.counts()).toEqual({ A: 3, B: 2 });
+      expect(reversed).toEqual({
+        ok: true, runId: expect.stringMatching(/\S/), progress: { route: 'pass', handover: 'pass' },
+      });
+      expect([firstRunId, otherRunId]).not.toContain(reversed.runId);
+      await call(first, 'page.click', { targetId: 'A', locator: { css: '#manage' } });
+      expect(decisions()).toEqual([true, false]);
+      const restored = await replay(first, draft, { includeProgress: true });
+      expect(restored).toEqual({
+        ok: true, runId: expect.stringMatching(/\S/), progress: { route: 'pass', intake: 'pass' },
+      });
+      expect([firstRunId, otherRunId, reversed.runId]).not.toContain(restored.runId);
+      expect(target.counts()).toEqual({ A: 5, B: 2 });
+      const events = target.trace.slice(start).filter(event =>
+        event.operation === 'business-click' || event.operation === 'read-expression' ||
+        (event.operation === 'guest-expression' && event.detail?.includes(condition)));
+      expect(events.map(event => [event.object, event.operation, event.count])).toEqual([
+        ['A', 'business-click', 1],
+        ['A', 'read-expression', 1], ['A', 'business-click', 2],
+        ['A', 'read-expression', 2], ['B', 'business-click', 1],
+        ['A', 'business-click', 3],
+        ['A', 'read-expression', 3], ['B', 'business-click', 2],
+        ['A', 'business-click', 4],
+        ['A', 'read-expression', 4], ['A', 'business-click', 5],
+      ]);
+      for (const event of events) {
+        if (event.operation === 'read-expression') expect(event.detail).toContain(condition);
+      }
     } finally {
       pause.restore();
     }
@@ -210,7 +298,32 @@ describe('actions.execute_steps progress receipts over the public stdio session'
   it('retains the failure when a repeated leaf first passes then fails after its second business write', async () => {
     const submit = { ...click('register'), expect: { kind: 'expr' as const, value: 'window.actionCount < 2' } };
     const draft = script(click('begin', 'B'), loop('three', 3, submit), click('after', 'B'));
-    const result = await replay(first, draft, { includeProgress: true });
+    const start = target.trace.length;
+    const read = target.adapter.readExpression.bind(target.adapter);
+    const reads = vi.spyOn(target.adapter, 'readExpression').mockImplementation(async (...args) => {
+      const answer = await read(...args);
+      target.trace.push({ object: 'register', operation: 'answer:' + JSON.stringify(answer), count: target.counts().A });
+      return answer;
+    });
+    const playback = target.adapter.playback.bind(target.adapter);
+    const progress = vi.spyOn(target.adapter, 'playback').mockImplementationOnce((draft, report, fromStepId) =>
+      playback(draft, (id, status, ...detail) => {
+        if (id === 'register' && (status === 'pass' || status === 'fail')) {
+          target.trace.push({ object: id, operation: status, count: target.counts().A });
+        }
+        return report?.(id, status, ...detail);
+      }, fromStepId));
+    let result: Receipt;
+    try {
+      result = await replay(first, draft, { includeProgress: true });
+    } finally { reads.mockRestore(); progress.mockRestore(); }
+    expect(target.trace.slice(start)
+      .filter(event => event.object === 'register' || event.operation === 'business-click' || event.operation === 'read-expression')
+      .map(event => [event.object, event.operation, event.count])).toEqual([
+      ['B', 'business-click', 1],
+      ['A', 'business-click', 1], ['A', 'read-expression', 1], ['register', 'answer:true', 1], ['register', 'pass', 1],
+      ['A', 'business-click', 2], ['A', 'read-expression', 2], ['register', 'answer:false', 2], ['register', 'fail', 2],
+    ]);
     expect(target.counts()).toEqual({ A: 2, B: 1 });
     expect(result).toEqual({
       ok: false, failedStepId: 'register', error: expect.stringMatching(/\S/), runId: expect.stringMatching(/\S/),
@@ -278,19 +391,26 @@ describe('actions.execute_steps progress receipts over the public stdio session'
     const pause = holdNextPlaybackReply();
     const pending = first.callTool({ name: toolName, arguments: { script: draft, includeProgress: true } });
     try {
-      (await pause.held).replyAsOldWorkbench();
+      const held = await pause.held;
+      const completed = bridge.getState().run;
+      held.replyAsOldWorkbench();
       const reply = await pending;
-      const text = replyText(reply);
       expect(target.counts()).toEqual({ A: 1, B: 0 });
+      expect(target.a.window.document.getElementById('status').textContent).toBe('completed:A:1');
+      expect(completed).toMatchObject(outcome === 'success'
+        ? { result: { ok: true }, steps: { register: 'pass' } }
+        : { result: { ok: false, failedStepId: 'register' }, steps: { register: 'fail' } });
       expect(reply.isError).toBe(true);
-      expect(text).toMatch(/回执|进度/);
-      expect(text).toContain(outcome === 'success' ? '成功' : '失败');
-      if (outcome === 'failure') expect(text).toContain('register');
+      const text = outcome === 'success'
+        ? '脚本已返回成功，工作台未提供该次运行的步骤回执。请先核对软件中的业务记录。'
+        : '脚本已返回失败（register）：断言失败 @ step register: titleIs，工作台未提供该次运行的步骤回执。请先核对软件中的业务记录。';
+      expect(reply.content).toEqual([{ type: 'text', text }]);
     } finally {
       pause.restore();
     }
   });
 
+  // Drop the completed workbench playback reply. This does not simulate a lost guest input acknowledgement.
   it('keeps a lost receipt unconfirmed after a single write that a public read can verify', async () => {
     const draft = script(click('register'));
     await call(first, 'script.open', { script: draft });
@@ -306,7 +426,10 @@ describe('actions.execute_steps progress receipts over the public stdio session'
       held.drop();
       const reply = await pending;
       expect(reply.isError).toBe(true);
-      expect(replyText(reply)).toMatch(/未确认/);
+      // 整个响应只能有这一条结论，不能在后文或另一段中又宣告成功。
+      expect(reply.content).toEqual([{
+        type: 'text', text: 'TRANSPORT_CLOSED (playback): 执行结果未确认，请勿自动重试',
+      }]);
       expect(statuses()).toEqual(['completed:A:1', 'idle']);
       expect(await call(second, 'assert.run', receipt)).toEqual({ passed: true });
       expect(target.counts()).toEqual({ A: 1, B: 0 });
