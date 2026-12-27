@@ -13,12 +13,14 @@
 <aside id="list" hidden></aside>
 <section id="preview" hidden>
   <div role="tab" aria-selected="true"></div>
-  <div>
-    <div id="save" role="button"></div><button id="upload" aria-controls="destinations">上传到云端</button>
+  <div role="toolbar">
+    <div id="save" role="button" tabindex="0" style="display:inline-block; padding:2px 8px; border:1px solid">保存</div>
+    <button id="upload" aria-controls="destinations">上传到云端</button>
     <span><button id="share" aria-haspopup="menu" aria-expanded="false" aria-controls="channels"></button></span>
   </div>
-  <!-- The file viewer has its own page. Only the host's error state is readable here. -->
-  <div id="file-content" style="min-height: 2em"><div hidden>文件出错或已被删除</div></div>
+  <!-- The painted sample only exercises the preview and toolbar. Real document contents,
+       persistence and permissions require a separate client check. -->
+  <div id="file-content" style="min-height: 2em"><div hidden>文件出错或已被删除</div><canvas width="400" height="48"></canvas></div>
   <div role="menu" id="destinations" hidden><button>资料库</button></div>
   <ul role="none" id="channels" aria-labelledby="share" hidden></ul>
   <section id="link" hidden><button></button><button aria-label="关闭">关闭</button><button>复制链接</button></section>
@@ -41,7 +43,7 @@
   find('#upload').onclick = () => { find('#destinations').hidden = false; };
   const actions = window.fileActions = [];
   for (const type of ['pointerdown', 'click']) preview.addEventListener(type, event => {
-    const target = event.target.closest('button, [role=menuitem]');
+    const target = event.target.closest('button, [role=button], [role=menuitem]');
     if (target) actions.push(type + ' ' + target.innerText.split('\n')[0]);
   });
   editor.addEventListener('input', () => { send.disabled = !editor.textContent.trim(); });
@@ -62,6 +64,14 @@
     share.setAttribute('aria-expanded', 'false');
     const tab = preview.querySelector('[role=tab]');
     tab.title = tab.textContent = file.name;
+    const canvas = find('#file-content canvas');
+    if (canvas && window.CanvasRenderingContext2D) {
+      const context = canvas.getContext('2d');
+      context.clearRect(0, 0, canvas.width, canvas.height);
+      context.font = '14px sans-serif';
+      context.fillText(file.name, 8, 18);
+      context.fillText('样本室月报　收样 12 件', 8, 39);
+    }
     find('#upload').setAttribute('aria-label', '将 ' + file.name + ' 上传到云端');
     find('#link button').textContent = file.name;
     find('#save').setAttribute('aria-label', '保存 ' + file.name);

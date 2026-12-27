@@ -1,12 +1,13 @@
 import { readFileSync } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { JSDOM, type TestDom } from './helpers/dom';
+import { previewStates } from './fixtures/workbuddy-preview-states';
 
 const caseId = 'WB-MAY-54';
 const word = caseId + '-样本室月报.docx';
 const slides = caseId + '-样本室月报.pptx';
 
-type Locator = { xpath?: string; css?: string; role?: string; name?: string; textExact?: boolean };
+type Locator = { xpath?: string; css?: string; role?: string; name?: string; text?: string; testId?: string; textExact?: boolean };
 type Condition = { kind: string; value?: string; locator?: Locator };
 type Step = {
   id: string; type: string; target?: string; locator?: Locator; expect?: Condition;
@@ -35,7 +36,10 @@ beforeEach(() => {
     return this.checkVisibility() ? new window.DOMRect(0, 0, 100, 24) : new window.DOMRect();
   };
   Object.defineProperty(window.HTMLElement.prototype, 'innerText', {
-    get(this: HTMLElement) { return this.textContent; },
+    get(this: HTMLElement): string {
+      return [...this.childNodes].map(node => node instanceof window.HTMLElement
+        ? node.hidden ? '' : node.innerText : node.textContent).join('');
+    },
   });
 });
 afterEach(() => window.close());
@@ -46,17 +50,36 @@ function show(html: string) {
 
 function targets(locator: Locator) {
   const doc = window.document;
-  if (locator.css) return [...doc.querySelectorAll(locator.css)].filter(e => e.checkVisibility());
-  if (locator.role === 'button') {
-    return [...doc.querySelectorAll('button')].filter(e => {
-      const label = e.getAttribute('aria-label') ?? e.innerText;
-      return e.checkVisibility() && (locator.textExact ? label === locator.name : label.includes(locator.name ?? ''));
-    });
-  }
-  const matches = doc.evaluate(locator.xpath!, doc, null, window.XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
-  return Array.from({ length: matches.snapshotLength }, (_, i) => matches.snapshotItem(i) as Element)
-    .filter(e => e.checkVisibility());
+  const path = locator.xpath && doc.evaluate(locator.xpath, doc, null, window.XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
+  const candidates = path
+    ? Array.from({ length: path.snapshotLength }, (_, i) => path.snapshotItem(i) as Element)
+    : [...doc.querySelectorAll(locator.css ?? '*')];
+  const matches = (actual: string, clue?: string) => clue === undefined ||
+    (locator.textExact ? actual === clue : actual.includes(clue));
+  // Only the native controls and explicit labels used by these fixtures.
+  return candidates.filter(e => {
+    if (!e.checkVisibility() || (locator.css && !e.matches(locator.css))) return false;
+    if (locator.testId !== undefined && e.getAttribute('data-testid') !== locator.testId) return false;
+    const role = e.getAttribute('role') ?? (e.tagName === 'BUTTON' ? 'button' : e.tagName === 'INPUT' ? 'textbox' : null);
+    if (locator.role !== undefined && role !== locator.role) return false;
+    const text = e instanceof window.HTMLElement ? e.innerText : e.textContent ?? '';
+    const label = e.getAttribute('aria-label') ?? e.getAttribute('placeholder') ?? text;
+    return matches(label, locator.name) && matches(text, locator.text);
+  });
 }
+
+it('requires all locator clues on the same visible file action or input', () => {
+  show('<button id="upload" aria-label="上传" data-testid="upload">上传</button><button id="share" aria-label="分享">分享</button>' +
+    '<input id="query" aria-label="搜索文件">');
+  const upload = { css: '#upload', role: 'button', name: '上传', textExact: true };
+  expect(targets(upload)).toEqual([window.document.querySelector('#upload')]);
+  expect(targets({ ...upload, testId: 'upload', text: '上传', xpath: '//*[@id="upload"]' }).map(el => el.id)).toEqual(['upload']);
+  for (const conflict of [
+    { ...upload, text: '分享' }, { ...upload, testId: 'share' },
+    { ...upload, name: '分享' }, { ...upload, role: 'textbox' }, { ...upload, xpath: '//*[@id="share"]' },
+    { xpath: '//*[@id="share"]', role: 'button', name: '上传' }, { css: '#query', name: '搜索联系人' },
+  ]) expect.soft(targets(conflict).map(node => node.id), JSON.stringify(conflict)).toEqual([]);
+});
 
 function passes(step: Step) {
   return passesOn(step, '{{HOST_TARGET_ID}}');
@@ -162,6 +185,24 @@ describe('WorkBuddy draft protection', () => {
     expect.soft(guards.every(passes)).toBe(false);
     expect(targets(write.locator!).map(e => e.getAttribute('aria-label'))).toEqual([]);
   });
+
+  it('protects the visible file query when a hidden copy precedes it', () => {
+    const search = library('find-library-word');
+    const guards = between(search, 'open-library-search', 'search-library-word');
+    const write = search.find(s => s.id === 'search-library-word')!;
+    show('<div role="dialog"><div hidden><input placeholder="搜索文件"></div><input placeholder="搜索文件"></div>');
+    const doc = window.document;
+    const [hidden, visible] = doc.querySelectorAll('input');
+    visible.focus();
+    for (const [old, current, ready] of [['旧查询', '', true], ['', '保留我的查询', false]] as const) {
+      hidden.value = old;
+      visible.value = current;
+      expect.soft(guards.every(passes), '可见查询 ' + current).toBe(ready);
+      expect(targets(write.locator!)).toEqual([visible]);
+      expect([hidden.value, visible.value]).toEqual([old, current]);
+      expect(doc.activeElement).toBe(visible);
+    }
+  });
 });
 
 describe('WorkBuddy file menus', () => {
@@ -216,12 +257,18 @@ describe('WorkBuddy file menus', () => {
       ? `<button id="${id}">资料库</button>`
       : `<li id="${id}" role="menuitem"><div>${title}</div><small>查看此方式的说明</small></li>`;
     function menu(binding: string, content: string) {
+      const neighbor = upload ? '分享 ' + file : '将 ' + file + ' 上传到云端';
       show(`<aside><button aria-expanded="true" aria-label="${label('旧版-' + file)}" aria-controls="other"></button>
         <ul role="menu" id="other">${option('wrong')}</ul></aside>
-        <div><button aria-label="保存 ${file}"></button><span>
-          <button id="trigger" aria-label="${label(file)}" aria-haspopup="menu" aria-expanded="true"
-            ${binding === 'controls' ? 'aria-controls="ours"' : ''}></button>
-        </span></div>
+        <section>
+          <div role="tab" aria-selected="true" title="${file}">${file}</div>
+          <div role="toolbar"><button aria-label="保存 ${file}">保存</button>
+            <span><button id="neighbor" aria-label="${neighbor}" aria-haspopup="menu">${upload ? '分享' : '上传到云端'}</button></span>
+            <span><button id="trigger" aria-label="${label(file)}" aria-haspopup="menu" aria-expanded="true"
+              ${binding === 'controls' ? 'aria-controls="ours"' : ''}>${upload ? '上传到云端' : '分享'}</button></span>
+          </div>
+          <div id="body"><canvas></canvas></div>
+        </section>
         <ul role="menu" id="ours" ${binding === 'label' ? 'aria-labelledby="trigger"' : ''}>${content}</ul>`);
     }
     function verify(ok: boolean) {
@@ -260,12 +307,94 @@ describe('WorkBuddy file menus', () => {
       verify(false);
     });
 
+    it('rejects an unbound menu elsewhere on the same toolbar and a collapsed owner', () => {
+      const doc = window.document;
+      for (const location of ['#neighbor', '[role=toolbar]']) {
+        menu('none', option('mine'));
+        doc.querySelector('aside')!.remove();
+        const ours = doc.getElementById('ours')!;
+        const anchor = doc.querySelector(location)!;
+        if (location === '#neighbor') anchor.after(ours);
+        else anchor.append(ours);
+        verify(false);
+        ours.setAttribute('aria-labelledby', 'trigger');
+        verify(true);
+      }
+      for (const binding of ['controls', 'label']) {
+        menu(binding, option('mine'));
+        verify(true);
+        doc.getElementById('trigger')!.setAttribute('aria-expanded', 'false');
+        verify(false);
+      }
+    });
+
+    if (action === 'upload' || action === 'link') {
+      it('rechecks the active file and usable body after opening the menu, before choosing', () => {
+        const group = upload ? library('upload-personal-word') : create;
+        const open = upload ? 'open-upload-destinations' : 'share-open-share-word';
+        const choose = upload ? 'choose-personal-library' : 'choose-file-link-once';
+        const checks = between(group, open, choose);
+        const doc = previewWord();
+        const trigger = upload ? 'upload' : 'share';
+        const panel = doc.querySelector<HTMLElement>(upload ? '#destinations' : '#channels')!;
+        panel.setAttribute('role', 'menu');
+        const tab = doc.querySelector('[role=tab]')!;
+        const body = doc.getElementById('file-content')!;
+        expect(passes(group.find(s => s.id === (upload ? 'preview-word' : 'share-preview-word'))!)).toBe(true);
+        checkAction(group, open, trigger, upload ? 'find-cloud-upload' : 'file-share-toolbar-ready');
+        doc.getElementById(trigger)!.click();
+        expect(panel.checkVisibility()).toBe(true);
+        panel.querySelector('button,[role=menuitem]')!.id = 'mine';
+        verify(true);
+        expect(checks.every(passes), '正常预览与已展开菜单').toBe(true);
+        tab.setAttribute('aria-selected', 'false');
+        expect.soft(checks.every(passes), '原页签已取消激活').toBe(false);
+        tab.setAttribute('aria-selected', 'true');
+        tab.textContent = '旧版-' + file;
+        tab.setAttribute('title', tab.textContent);
+        expect.soft(checks.every(passes), '用户已切换文档').toBe(false);
+        tab.textContent = file;
+        tab.setAttribute('title', file);
+        for (const [html, ready] of [
+          ['', false], ['<div>加载中…</div>', false],
+          ['<p>预览加载失败</p><canvas></canvas>', false],
+          ['<p>文件出错或已被删除</p><canvas></canvas>', false],
+          ['<p>本月修复预览加载失败的问题，收样 12 件。</p>', true],
+          ...previewStates.map(([, body, ready]) => [body, ready] as const),
+        ] as const) {
+          body.innerHTML = html;
+          expect.soft(checks.every(passes), html || '预览已清空').toBe(ready);
+        }
+      });
+    }
+
     it('rejects a single shared menu when both file buttons claim it and no reverse binding exists', () => {
       menu('controls', option('mine'));
       window.document.getElementById('other')!.remove();
       const oldButton = window.document.querySelector('aside button')!;
       oldButton.setAttribute('aria-haspopup', 'menu');
       oldButton.setAttribute('aria-controls', 'ours');
+      verify(false);
+    });
+
+    it('rejects conflicting aria-controls and aria-labelledby even with just one matching option', () => {
+      menu('controls', option('mine'));
+      const doc = window.document;
+      const trigger = doc.getElementById('trigger')!;
+      const oldButton = doc.querySelector('aside button')!;
+      oldButton.id = 'old-trigger';
+      oldButton.removeAttribute('aria-controls');
+      doc.getElementById('other')!.replaceChildren();
+      const ours = doc.getElementById('ours')!;
+      ours.setAttribute('aria-labelledby', trigger.id);
+      verify(true);
+      ours.setAttribute('aria-labelledby', oldButton.id);
+      verify(false);
+      ours.setAttribute('aria-labelledby', trigger.id);
+      trigger.setAttribute('aria-controls', 'other');
+      verify(false);
+      trigger.removeAttribute('aria-controls');
+      oldButton.setAttribute('aria-controls', ours.id);
       verify(false);
     });
   });

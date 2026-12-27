@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { importScript } from '../src/script/io';
 import type { Assertion, Locator, Step } from '../src/types/step';
 import { JSDOM, type TestDom } from './helpers/dom';
+import { previewStates } from './fixtures/workbuddy-preview-states';
 
 let window: TestDom['window'];
 
@@ -38,9 +39,12 @@ function matches(locator: Locator) {
     (locator.textExact ? s.trim() === expected : s.includes(expected));
   return nodes.filter(node => {
     const role = node.getAttribute('role') ?? (node.matches('button') ? 'button' : undefined);
+    // These fixtures use a single referenced caption, which can itself be hidden.
+    const labelledBy = node.getAttribute('aria-labelledby');
+    const caption = labelledBy ? doc.getElementById(labelledBy)?.textContent : undefined;
     return (!locator.css || node.matches(locator.css))
       && (!locator.role || role === locator.role) && (!locator.testId || node.dataset.testid === locator.testId)
-      && same(node.getAttribute('aria-label') ?? node.innerText, locator.name) && same(node.innerText, locator.text);
+      && same(caption ?? node.getAttribute('aria-label') ?? node.innerText, locator.name) && same(node.innerText, locator.text);
   });
 }
 
@@ -68,18 +72,27 @@ function passes(condition: Assertion) {
 type View = Record<string, string>;
 function probe(group: Step, ...views: View[]) {
   const actions: string[] = [];
-  function visit(step: Step): boolean {
-    if (step.control?.kind === 'sequence') return step.children!.every(visit);
+  function display(step: Step) {
     const html = views[actions.length]?.[String(step.target)];
     if (html === undefined) throw new Error('未预期的操作或页面 ' + step.id + ' @ ' + step.target);
     window.document.querySelector('main')!.innerHTML = html;
     for (const field of window.document.querySelectorAll<HTMLInputElement>('input[data-live]')) {
       field.value = field.dataset.live!;
     }
+  }
+  function after(step: Step) {
+    if (!step.expect) return true;
+    display(step);
+    return passes(step.expect);
+  }
+  function visit(step: Step): boolean {
+    if (step.control?.kind === 'sequence') return step.children!.every(visit) && after(step);
+    display(step);
     if (step.control?.kind === 'if') {
       const branch = step.children![passes(step.control.condition!) ? 0 : 1];
-      return branch === undefined || visit(branch);
+      return (branch === undefined || visit(branch)) && after(step);
     }
+    if (step.control) throw new Error('未覆盖控制流 ' + step.control.kind);
     if (step.type === 'waitUntil') return passes(step.params!.assertion!);
     if (step.type === 'assert') return passes((step.expect ?? step.params?.assertion)!);
     if (step.type !== 'click' && step.type !== 'fill') throw new Error('未预期动作 ' + step.type);
@@ -97,18 +110,35 @@ function probe(group: Step, ...views: View[]) {
       if (hovered.length !== 1 || hovered[0] !== node) return false;
     }
     actions.push((owner.dataset.action ?? node.outerHTML) + (step.type === 'fill' ? '=' + step.params?.value : ''));
-    if (step.expect) {
-      window.document.querySelector('main')!.innerHTML = views[actions.length][String(step.target)];
-      return passes(step.expect);
-    }
-    return true;
+    return after(step);
   }
-  return { complete: group.children!.every(visit), actions };
+  return { complete: visit(group), actions };
 }
 
 function button(name: string, text = '') {
   return `<button data-action="${name}" aria-label="${name}">${text}</button>`;
 }
+
+it('业务检查必须核对顺序组与已选分支执行后的界面', () => {
+  const target = 'host';
+  const click: Step = { id: 'open', source: 'agent', type: 'click', target, locator: { role: 'button', name: '打开' } };
+  const sequence: Step = { id: 'inner', source: 'agent', type: 'wait', target, control: { kind: 'sequence' }, children: [click] };
+  const branch: Step = {
+    ...sequence, id: 'branch', control: { kind: 'if', condition: { kind: 'expr', value: 'true' } }, children: [sequence],
+  };
+  const before = { host: button('打开') };
+  const after = { host: '<span id="result">完成</span>' };
+  for (const stage of [sequence, branch]) {
+    for (const [value, complete] of [['false', false], ['!!document.querySelector("#result")', true]] as const) {
+      const checked: Step = { ...stage, expect: { kind: 'expr', value } };
+      const outer: Step = { ...sequence, id: 'outer', children: [checked] };
+      for (const group of [checked, outer]) {
+        expect.soft(probe(group, before, after), group.id + ' ' + stage.id + ' ' + value)
+          .toEqual({ complete, actions: ['打开'] });
+      }
+    }
+  }
+});
 
 // Rebind every stage, including negative cases, to an independent session and document.
 describe.each([
@@ -145,6 +175,36 @@ describe.each([
 
   const history = () => groups('codebuddy-history', 3);
   const library = () => groups('workbuddy-library-access', 7);
+
+  it.each([
+    ['office-delivery', 'preview-word'], ['office-delivery', 'preview-ppt'],
+    ['personal-library-and-link', 'preview-word'], ['personal-library-and-link', 'share-preview-word'],
+  ])('%s 的 %s 只接受当前工具栏所属文件的有效预览', (sample, id) => {
+    const json = readFileSync(new URL(`../examples/workbuddy-${sample}.script.json`, import.meta.url), 'utf8')
+      .replaceAll('{{HOST_TARGET_ID}}', host).replaceAll('{{DATA_MANAGEMENT_TARGET_ID}}', cloud)
+      .replaceAll('{{CASE_ID}}', caseId).replaceAll('{{TASK_TITLE}}', title).replaceAll('{{OUTPUT_DIR}}', 'test-output');
+    const guards = importScript(json).steps.flatMap(group => group.children ?? []).filter(step => step.id === id);
+    expect(guards).toHaveLength(1);
+    expect(guards[0]).toMatchObject({ type: 'waitUntil', target: host, params: { assertion: { kind: 'expr' } } });
+    const name = id === 'preview-ppt' ? word.replace('.docx', '.pptx') : word;
+    const panel = (content: string) => `<section><div role="tab" aria-selected="true" title="${name}">${name}</div>
+      <div>${button('保存 ' + name)}${button('将 ' + name + ' 上传到云端', '上传到云端')}
+        <span><button aria-haspopup="menu" aria-label="分享 ${name}">分享</button></span></div>${content}</section>`;
+    const other = `<section><div>${old}</div><div>上月收样 25 件</div><canvas></canvas></section>`;
+    for (const [html, expected] of [
+      [panel('<div>月报正文，收样 12 件</div>'), true],
+      [panel('<div><canvas></canvas></div>'), true],
+      ...previewStates.map(([, body, ready]) => [panel('<div>' + body + '</div>'), ready] as const),
+      [panel('<div aria-busy="true"><canvas></canvas></div>'), false],
+      [panel('<div>月报正文，收样 12 件</div>') + other, true],
+      [panel('') + other, false],
+      [panel('<div style="height:80px"></div>'), false],
+      [panel('<div>加载中…</div>'), false],
+    ] as const) {
+      window.document.querySelector('main')!.innerHTML = html;
+      expect.soft(passes(guards[0].params!.assertion!), html).toBe(expected);
+    }
+  });
 
   describe('CodeBuddy history', () => {
     const home = button('History') + button('History settings');
@@ -198,6 +258,18 @@ describe.each([
   }
 
   describe('WorkBuddy personal library', () => {
+    it('checks the visible query in both lookups even when a hidden copy precedes it', () => {
+      const [before, , after] = library();
+      const field = (name: string, value: string) => empty
+        .replace('data-action="query"', `data-action="${name}" data-live="${value}"`);
+      const dialog = (hidden: string, visible: string) => search('最近浏览',
+        '<div hidden>' + field('hidden', hidden) + '</div>' + field('query', visible));
+      for (const [group, response, last] of [[before, results(other), '关闭窗口'], [after, results(own), word]] as const) {
+        const lookup = (view: View) => probe(group, ...navigation, view, response, onHost(surface));
+        expect.soft(lookup(dialog('', '原查询')), group.id).toEqual({ complete: false, actions: searched });
+        expect.soft(lookup(dialog('旧查询', '')), group.id).toEqual({ complete: true, actions: [...searchActions, last] });
+      }
+    });
     it('protects drafts and contact lookup in both searches', () => {
       const [before, , after] = library();
       for (const stage of [before, after]) {
@@ -256,23 +328,79 @@ describe.each([
       const otherTask = task.replace('data-action="task"', 'data-action="other-task"').replace(title, title + '旧');
       const list = button('查看所有产物 (2)', '查看所有产物 (2)');
       const file = `<div role="button" data-action="file">${word}</div>`;
-      const uploadButton = '<div role="button" data-action="upload" aria-label="上传到云端"></div>';
+      const shareButton = button('分享 ' + word).replace('<button ', '<button id="share-action" ');
+      const uploadButton = '<div id="upload-action" role="button" data-action="upload" aria-label="上传到云端"></div>';
       const menu = '<div role="menu"><div role="menuitem" data-action="library">资料库</div></div>';
+      const labelledMenu = (owner: 'upload' | 'share') => menu.replace('role="menu"', `role="menu" aria-labelledby="${owner}-action"`);
       // The agent checks the canvas in an MCP screenshot before this stage.
       // A working preview need not expose the document body as DOM text.
       const preview = (popup = '', name = word, body = '<canvas></canvas>') => `<div role="tab" aria-selected="true" title="${name}">${name}</div>
-      <section><div><span>${button('分享 ' + word)}</span><span>${uploadButton}${popup}</span></div>
+      <section><div><span>${shareButton}</span><span>${uploadButton}${popup}</span></div>
       <div>${body}</div></section>`;
       const start = [onHost(otherTask + task), onHost(task + list), onHost(list + file)];
       const opened = ['task', '查看所有产物 (2)', 'file'];
       for (const rows of [otherTask, task + task]) {
         expect(probe(upload, onHost(rows))).toEqual({ complete: false, actions: [] });
       }
-      expect(probe(upload, ...start, onHost(preview()), onHost(preview(menu)), onHost('正在上传到资料库…')))
-        .toEqual({ complete: true, actions: [...opened, 'upload', 'library'] });
+      const otherPreview = `<aside aria-label="${old}"><section><div><canvas></canvas></div></section></aside>`;
+      const nativeUpload = '<button id="upload-action" data-action="upload" aria-label="上传到云端">上传</button>';
+      for (const control of [uploadButton, nativeUpload]) {
+        const toolbar = (html: string) => onHost(html.replace(uploadButton, control));
+        for (const ready of [preview(menu), preview(labelledMenu('upload')), preview(menu) + otherPreview]) {
+          expect(probe(upload, ...start, toolbar(preview()), toolbar(ready), onHost('正在上传到资料库…')), control)
+            .toEqual({ complete: true, actions: [...opened, 'upload', 'library'] });
+        }
+      }
+      const wait = upload.children!.find(step => step.id === 'require-personal-library-option')!;
+      const choose = upload.children!.find(step => step.id === 'choose-library-once')!;
+      expect(wait).toMatchObject({ type: 'waitUntil', target: host });
+      expect(choose).toMatchObject({ type: 'click', target: host });
+      const receipt = onHost('正在上传到资料库…');
+      for (const [reason, body, usable] of previewStates) {
+        // Keep the other stage valid to distinguish a late check from an early one.
+        const open = probe(upload, ...start, onHost(preview('', word, body)), onHost(preview(menu)), receipt);
+        const chooseAfter = probe(upload, ...start, onHost(preview()), onHost(preview(menu, word, body)), receipt);
+        const completed = { complete: true, actions: [...opened, 'upload', 'library'] };
+        expect.soft(open, '打开前 ' + reason).toEqual(usable ? completed : { complete: false, actions: opened });
+        expect.soft(chooseAfter, '选择前 ' + reason).toEqual(usable ? completed : { complete: false, actions: [...opened, 'upload'] });
+      }
+      const besideShare = (popup: string) => preview().replace(shareButton, shareButton + popup);
+      const sharedToolbar = (popup: string) => preview().replace('</span></div>', '</span>' + popup + '</div>');
+      const otherDestination = menu.replace('role="menuitem"', 'role="menuitem" aria-labelledby="destination"')
+        + '<span id="destination" hidden>发送给联系人</span>';
+      for (const [scenario, ready, ours] of [
+        ['资料库选项实际名称为发送给联系人', preview(otherDestination), false],
+        ['位于分享按钮下的无绑定菜单', besideShare(menu), false],
+        ['只归属于工具栏的无绑定菜单', sharedToolbar(menu), false],
+        ['同栏但明确标注了上传按钮', sharedToolbar(labelledMenu('upload')), true],
+        ['上传入口明确收起', preview(labelledMenu('upload')).replace('id="upload-action"', 'id="upload-action" aria-expanded="false"'), false],
+        ['上传入口仍展开', preview(labelledMenu('upload')).replace('id="upload-action"', 'id="upload-action" aria-expanded="true"'), true],
+      ] as const) {
+        window.document.querySelector('main')!.innerHTML = ready;
+        expect.soft(passes(wait.params!.assertion!), scenario).toBe(ours);
+        const hits = matches(choose.locator!).filter(node => node.checkVisibility());
+        expect.soft(hits.map(node => node.dataset.action), scenario).toEqual(ours ? ['library'] : []);
+        expect.soft(probe(upload, ...start, onHost(preview()), onHost(ready), receipt), scenario)
+          .toEqual({ complete: ours, actions: [...opened, 'upload', ...(ours ? ['library'] : [])] });
+      }
+      for (const [owner, controls] of [['upload', 'choices'], ['share', 'choices'], ['share', 'tooltip choices']]) {
+        const popup = menu.replace('role="menu"', 'role="menu" id="choices"');
+        const ready = preview(popup).replace(`id="${owner}-action"`, `id="${owner}-action" aria-controls="${controls}"`);
+        const ours = owner === 'upload';
+        const scenario = `${owner} controls ${controls}`;
+        window.document.querySelector('main')!.innerHTML = ready;
+        expect.soft(passes(wait.params!.assertion!), scenario).toBe(ours);
+        // The owner may change after a successful wait. Resolve the click independently.
+        const hits = matches(choose.locator!).filter(node => node.checkVisibility());
+        expect.soft(hits.map(node => node.dataset.action), scenario).toEqual(ours ? ['library'] : []);
+        const result = probe(upload, ...start, onHost(preview()), onHost(ready), onHost('正在上传到资料库…'));
+        expect.soft(result, scenario).toEqual({ complete: ours, actions: [...opened, 'upload', ...(ours ? ['library'] : [])] });
+      }
       const stale = '样本室月报 ## 代号：' + caseId;
       const expired = '<p>文件出错或已被删除</p>';
+      const busy = (popup = '') => preview(popup).replace('<div><canvas>', '<div aria-busy="true"><canvas>');
       for (const invalid of [preview('', old), preview('', word, expired), preview('', word, stale + expired),
+        busy(),
         preview('', word, expired) + '<aside>' + stale + '</aside>',
         preview().replace('aria-selected="true"', 'aria-selected="false"')]) {
         expect(probe(upload, ...start, onHost(invalid))).toEqual({ complete: false, actions: opened });
@@ -283,10 +411,28 @@ describe.each([
       for (const [reason, changed] of [
         ['文件已替换', preview(menu, old)],
         ['预览已失效', preview(menu, word, expired)],
+        ['预览已消失', preview(menu, word, '')],
+        ['画布仍可见但预览正在更新', busy(menu)],
+        ['只有另一份文件有画布', preview(menu, word, '') + otherPreview],
+        ['预览只剩加载提示', preview(menu, word, '<p>加载中…</p>')],
+        ['菜单标明属于同栏分享按钮', preview(labelledMenu('share'))],
+        ['同栏两个资料库菜单', preview(menu + menu)],
         ['页签未激活', preview(menu).replace('aria-selected="true"', 'aria-selected="false"')],
       ]) {
         expect.soft(probe(upload, ...start, onHost(preview()), onHost(changed), onHost('正在上传到资料库…')), reason)
           .toEqual({ complete: false, actions: [...opened, 'upload'] });
+      }
+      const wrongMenu = labelledMenu('share').replace('data-action="library"', 'data-action="share-library"');
+      const sidebar = '<aside>' + menu.replace('data-action="library"', 'data-action="sidebar-library"') + '</aside>';
+      for (const changed of [
+        sidebar + preview(menu), preview(menu) + sidebar,
+        preview(wrongMenu + labelledMenu('upload')), preview(labelledMenu('upload') + wrongMenu),
+      ]) {
+        const result = probe(upload, ...start, onHost(preview()), onHost(changed), onHost('正在上传到资料库…'));
+        expect.soft([
+          { complete: false, actions: [...opened, 'upload'] },
+          { complete: true, actions: [...opened, 'upload', 'library'] },
+        ], changed).toContainEqual(result);
       }
     });
   });
@@ -368,6 +514,16 @@ describe.each([
           .toEqual({ complete: false, actions: ['分享', scopeButton] });
         expect(probe(restore, accessible, onCloud(panel(linkScope, wrong))))
           .toEqual({ complete: false, actions: [scopeButton] });
+      }
+    });
+
+    it('rejects a link scope item named 可编辑 before granting access', () => {
+      const [, , , grant] = library();
+      for (const attribute of ['aria-label="可编辑"', 'aria-labelledby="edit-scope"']) {
+        const changed = choices.replace(`data-action="${linkScope}"`, `data-action="可编辑" ${attribute}`)
+          + (attribute.startsWith('aria-labelledby') ? '<span id="edit-scope" hidden>可编辑</span>' : '');
+        expect.soft(probe(grant, fileOnly, restricted, onCloud(panel(privateScope, changed)), accessible), attribute)
+          .toEqual({ complete: false, actions: ['分享', scopeButton] });
       }
     });
 

@@ -9,11 +9,149 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { SerializedNode, TargetInfo } from '../src/cdp/adapter';
 import { SCRIPT_SCHEMA, type Locator, type Script } from '../src/types/step';
 import { sourceRoot } from './helpers/independent-rd0305-source';
+import { isUnmetWait } from './helpers/workbuddy-flow-observer';
+import { emptyNotice, reportWithQuote, retryOnly } from './fixtures/workbuddy-preview-states';
+import { JSDOM } from './helpers/dom';
 
 const title = 'Parcel drafts';
 const prompt = 'Describe this parcel';
 const currentDraft = 'Inspect the old seal';
 const adjacentDraft = 'Keep the packing list';
+
+type Receipt = { ok: boolean; failedStepId?: string; error?: string; progress: Record<string, string> };
+
+function stoppedAtWait(script: Script, receipt: Receipt, id: string) {
+  expect(receipt).toMatchObject({ ok: false, failedStepId: id, progress: { [id]: 'fail' } });
+  const step = script.steps.flatMap(group => group.children ?? []).find(step => step.id === id);
+  expect(step?.type).toBe('waitUntil');
+  const assertion = step?.params?.assertion;
+  const expression = assertion?.kind === 'expr' ? assertion.value : undefined;
+  if (assertion?.kind === 'expr') expect(expression).toBeTypeOf('string');
+  expect(isUnmetWait(receipt.error, assertion?.kind, id, expression), receipt.error).toBe(true);
+  return id;
+}
+
+// This fixture has one persistent contenteditable. Watch only its edit events and contents.
+function watchOfficeDraft(editor: Element) {
+  let edited = false;
+  const changed = () => { edited = true; };
+  const events = ['beforeinput', 'input'];
+  for (const type of events) editor.addEventListener(type, changed);
+  const view = editor.ownerDocument.defaultView!;
+  const observer = new view.MutationObserver(changed);
+  observer.observe(editor, { childList: true, characterData: true, subtree: true });
+  return () => {
+    for (const type of events) editor.removeEventListener(type, changed);
+    const pending = observer.takeRecords();
+    observer.disconnect();
+    return edited || pending.length > 0;
+  };
+}
+
+it('detects silent writes cleared before checking the Office draft', () => {
+  const { window } = new JSDOM('<div contenteditable="true"></div>', { runScripts: 'outside-only' });
+  try {
+    const editor = window.document.querySelector('div')!;
+    const untouched = watchOfficeDraft(editor);
+    editor.setAttribute('style', 'outline: 1px solid blue');
+    expect(untouched()).toBe(false);
+    const stop = watchOfficeDraft(editor);
+    editor.textContent = '未经授权的填写';
+    editor.textContent = '';
+    expect(editor.textContent).toBe('');
+    expect(stop()).toBe(true);
+  } finally { window.close(); }
+});
+
+function expectOfficeDraftRefusal(script: Script, result: Receipt) {
+  const steps = script.steps.find(group => group.id === 'generate-report')!.children!;
+  const id = 'empty-draft';
+  const guard = steps.find(step => step.id === id)!;
+  const write = steps.findIndex(step => step.id === 'write-material');
+  expect(steps.indexOf(guard)).toBeGreaterThanOrEqual(0);
+  expect(write).toBeGreaterThan(steps.indexOf(guard));
+  expect(steps.findIndex(step => step.id === 'dispatch-once')).toBeGreaterThan(write);
+  for (const step of steps.slice(write)) expect(result.progress[step.id], step.id).toBeUndefined();
+  expect(result).toMatchObject({ ok: false, failedStepId: id, progress: { [id]: 'fail' } });
+  if (guard.type === 'waitUntil') {
+    expect(guard.params?.assertion?.kind).toBe('expr');
+    stoppedAtWait(script, result, id);
+  } else {
+    expect(guard.type).toBe('assert');
+    expect((guard.expect ?? guard.params?.assertion)?.kind).toBe('expr');
+    expect(result.error).toBe(`断言失败 @ step ${id}: expr`);
+  }
+}
+
+it('only accepts a false empty-draft expression for a matching Office artifact', () => {
+  const script: Script = { schema: SCRIPT_SCHEMA, app: { name: title }, steps: [{
+    id: 'generate-report', type: 'wait', source: 'agent', control: { kind: 'sequence' }, children: [
+      { id: 'empty-draft', type: 'assert', source: 'agent', expect: { kind: 'expr', value: 'false' } },
+      { id: 'write-material', type: 'fill', source: 'agent' },
+      { id: 'confirm-single-draft', type: 'assert', source: 'agent', expect: { kind: 'expr', value: 'false' } },
+      { id: 'dispatch-once', type: 'click', source: 'agent' },
+    ],
+  }] };
+  const stopped = (error?: string, id = 'empty-draft', progress = { [id]: 'fail' }) =>
+    expectOfficeDraftRefusal(script, { ok: false, failedStepId: id, error, progress });
+  const mismatch = '断言失败 @ step empty-draft: expr';
+  expect(() => stopped(mismatch)).not.toThrow();
+  for (const error of [undefined, '连接已断开', '表达式求值异常', mismatch + '；原因：网络已断开',
+    mismatch.replace('expr', 'visible'), mismatch.replace('empty-draft', 'confirm-single-draft')]) {
+    expect.soft(() => stopped(error), error).toThrow();
+  }
+  expect.soft(() => stopped(mismatch.replace('empty-draft', 'confirm-single-draft'), 'confirm-single-draft')).toThrow();
+  expect.soft(() => stopped(mismatch, 'empty-draft', { 'empty-draft': 'fail', 'write-material': 'pass' })).toThrow();
+});
+
+it('only resumes a pending Office condition after an actual wait timeout', () => {
+  const id = 'pending-preview';
+  const script = (value: string): Script => ({
+    schema: SCRIPT_SCHEMA, app: { name: title },
+    steps: [{
+      id: 'preview', type: 'wait', source: 'agent', control: { kind: 'sequence' },
+      children: [{ id, type: 'waitUntil', source: 'agent', params: { assertion: { kind: 'expr', value } } }],
+    }],
+  });
+  const stopped = (error?: string, value = 'false') => stoppedAtWait(script(value),
+    { ok: false, failedStepId: id, progress: { [id]: 'fail' }, error }, id);
+  for (const generic of ['waitUntil 超时 1000 ms，expr 条件未满足', 'waitUntil 超时 1000ms，最后一次未匹配原因：expr 返回 false']) {
+    expect(isUnmetWait(generic, 'expr', id)).toBe(true);
+    expect.soft(() => stopped(generic), '未标明是哪条表达式').toThrow();
+  }
+  const trace = 'waitUntil 超时（0ms，轮询 1 次）: expr；期望 "false"，最后一次未匹配原因：表达式求值不为真：false';
+  expect(stopped(trace)).toBe(id);
+  const long = '(() => {\n  const message = "连接已断开"; return message === "' + 'x'.repeat(200) + '" })()';
+  const clipped = long.replace(/\s+/g, ' ').slice(0, 160) + '…';
+  const echoed = 'step pending-preview failed: waitUntil 超时（0ms，轮询 1 次）: expr；期望 ' +
+    JSON.stringify(long) + '，最后一次未匹配原因：表达式求值不为真：' + clipped;
+  expect(isUnmetWait(echoed, 'expr', id)).toBe(true);
+  expect(isUnmetWait(echoed + '，网络已断开', 'expr', id)).toBe(false);
+  const wrapped = (reason: string) => 'step pending-preview failed: ' + reason + '；原因：' + reason;
+  expect(stopped(wrapped(trace))).toBe(id);
+  const longTrace = echoed.slice('step pending-preview failed: '.length);
+  expect.soft(() => stopped(wrapped(longTrace)), '步骤标识相同，超时表达式不同').toThrow();
+  expect(stopped(wrapped(longTrace), long)).toBe(id);
+  const another = longTrace.replace('x'.repeat(200), 'x'.repeat(199) + 'y');
+  expect.soft(() => stopped(wrapped(another), long), '截断回显相同，完整表达式不同').toThrow();
+  for (const error of [
+    wrapped(trace).replace('pending-preview', 'other-step'),
+    wrapped(trace).replace('；原因：', '；原因：网络已断开'),
+    'step pending-preview failed: ' + trace + '；原因：' + longTrace,
+  ]) expect.soft(() => stopped(error)).toThrow();
+  for (const error of [
+    wrapped(longTrace.replace(clipped, clipped.slice(0, 10) + '…')),
+    wrapped(longTrace) + '；网络已断开',
+  ]) expect.soft(() => stopped(error, long)).toThrow();
+  for (const message of [undefined, '表达式求值异常', 'waitUntil 超时 1000 ms，条件求值失败',
+    'waitUntil 超时', 'waitUntil 超时，连接已断开', 'waitUntil 超时，最后一次未匹配原因：通道中断',
+    'waitUntil 超时，期望 "expr 返回 false"，最后一次未匹配原因：未知错误',
+    'waitUntil 超时，expr 条件未满足，连接已断开', 'waitUntil 超时，expr 返回 false，脚本异常',
+    'waitUntil 超时，expr 返回 false，网络已断开', trace + '，网络已断开',
+    'waitUntil 超时 1000 ms，读取失败', 'Protocol error: Runtime.evaluate timed out', '只读模式禁止副作用']) {
+    expect.soft(() => stopped(message), message ?? '缺少原因').toThrow();
+  }
+});
 
 describe.runIf(process.env.GENERIC_OBSERVATION_LIVE === '1')('editing a draft reported by public MCP', () => {
   const client = new Client({ name: 'draft-identity-contract', version: '1' });
@@ -71,13 +209,22 @@ describe.runIf(process.env.GENERIC_OBSERVATION_LIVE === '1')('editing a draft re
   const slides = caseId + '-样本室月报.pptx';
   const task = '样本室月报任务';
   const channels = ['发送链接', '发送文件到微信', '发送文件到企业微信'];
-  type Receipt = { ok: boolean; failedStepId?: string; progress: Record<string, string> };
   type Evidence = { tasks: string[]; previews: string[]; menus: Array<{ file: string; options: string[] }>; channelClicks: unknown[] };
   const observe = () => page.evaluate(() => (window as unknown as { officeEvidence: Evidence }).officeEvidence);
   const fileActions = () => page.evaluate(() => (window as unknown as { fileActions: string[] }).fileActions);
   const deliver = (id: string, name: string) => page.evaluate(file => {
     document.dispatchEvent(new CustomEvent('deliver-file', { detail: file }));
   }, { id, name });
+
+  async function expectPreviewVisible(file: string) {
+    const preview = page.locator('#preview');
+    const toolbar = preview.getByRole('toolbar');
+    const save = toolbar.getByRole('button', { name: '保存 ' + file, exact: true });
+    expect(await toolbar.isVisible()).toBe(true);
+    expect(await save.isVisible()).toBe(true);
+    expect(await save.allInnerTexts()).toEqual(['保存']);
+    expect(await preview.locator('#file-content').isVisible()).toBe(true);
+  }
 
   async function example(name: string, group?: string) {
     const sample = await readFile(join(sourceRoot, 'examples/workbuddy-' + name + '.script.json'), 'utf8');
@@ -98,13 +245,6 @@ describe.runIf(process.env.GENERIC_OBSERVATION_LIVE === '1')('editing a draft re
     return call<Receipt>('actions.execute_steps', { script, includeProgress: true });
   }
 
-  function stoppedAtWait(script: Script, receipt: Receipt, id: string) {
-    expect(receipt).toMatchObject({ ok: false, failedStepId: id, progress: { [id]: 'fail' } });
-    const step = script.steps.flatMap(group => group.children ?? []).find(step => step.id === id);
-    expect(step?.type).toBe('waitUntil');
-    return id;
-  }
-
   it('keeps waiting for this Word report when the Office slides arrive first', async () => {
     const script = await example('office-delivery', 'wait-for-office');
     await page.setContent(await readFile(join(sourceRoot, 'test/fixtures/workbuddy-office-delivery.html'), 'utf8'));
@@ -113,6 +253,29 @@ describe.runIf(process.env.GENERIC_OBSERVATION_LIVE === '1')('editing a draft re
     stoppedAtWait(script, await runGroup(script), 'wait-delivery-files');
     expect(await observe()).toEqual({ tasks: [], previews: [], menus: [], channelClicks: [] });
   }, 30_000);
+
+  it.each([[word], [slides], [word, slides]].map(files => ({ files })))(
+    'stops before sending when a matching Office artifact already exists ($files)', async ({ files }) => {
+      const script = await example('office-delivery');
+      await page.setContent(await readFile(join(sourceRoot, 'test/fixtures/workbuddy-office-delivery.html'), 'utf8'));
+      for (const name of files) await deliver('archive-' + name, name);
+      expect(await page.locator('#cards article > button:first-child:visible').allInnerTexts()).toEqual(files);
+      const draft = page.getByRole('textbox', { name: '任务描述' });
+      expect(await draft.textContent()).toBe('');
+      const watcher = await draft.evaluateHandle(watchOfficeDraft);
+      let result: Receipt;
+      try {
+        result = await runGroup(script);
+      } finally {
+        try { expect.soft(await watcher.evaluate(stop => stop())).toBe(false); }
+        finally { await watcher.dispose(); }
+      }
+      expect.soft(await draft.textContent()).toBe('');
+      expect.soft(await observe()).toEqual({ tasks: [], previews: [], menus: [], channelClicks: [] });
+      expect.soft(await fileActions()).toEqual([]);
+      expectOfficeDraftRefusal(script, result);
+    }, 30_000,
+  );
 
   it('resumes the Office example after partial delivery and verifies each preview menu after one dispatch', async () => {
     const script = await example('office-delivery');
@@ -143,12 +306,14 @@ describe.runIf(process.env.GENERIC_OBSERVATION_LIVE === '1')('editing a draft re
 
     await deliver('new-slides', slides);
     const missingWordChannel = await run(afterWord);
+    await expectPreviewVisible(word);
     const afterWordMenu = stoppedAtWait(script, missingWordChannel, 'channel-word-1');
     const wordMenu = { file: 'new-word', options: [channels[0], channels[2]] };
     expect(await observe()).toEqual({ tasks: observed.tasks, previews: ['new-word'], menus: [wordMenu], channelClicks: [] });
     await enableChannels();
 
     const missingSlidesChannel = await run(afterWordMenu);
+    await expectPreviewVisible(slides);
     const afterSlidesMenu = stoppedAtWait(script, missingSlidesChannel, 'channel-ppt-2');
     const evidence = await observe();
     expect(evidence).toEqual({ tasks: observed.tasks, previews: ['new-word', 'new-slides'],
@@ -158,22 +323,33 @@ describe.runIf(process.env.GENERIC_OBSERVATION_LIVE === '1')('editing a draft re
     expect(await observe()).toEqual(evidence);
   }, 60_000);
 
+  // The fixture establishes a visible preview and the target of each local action.
+  // Actual file contents, persistence, clipboard writes and permissions require a separate client check.
   const previews = [
     { group: 'review-word', file: word, check: 'preview-word', expected: ['分享', '分享'] },
     { group: 'review-slides', file: slides, check: 'preview-ppt', expected: ['分享', '分享'] },
     { group: 'upload-personal-word', file: word, check: 'preview-word', expected: ['上传到云端', '资料库'] },
     { group: 'create-file-link', file: word, check: 'share-preview-word', expected: ['分享', '发送链接', '复制链接'] },
-  ].flatMap(row => (row.group === 'review-word' ? ['ready', 'error', 'error after notice'] : ['ready', 'error'])
+  ].flatMap(row => ['ready', 'text', 'empty', 'loading', 'other document', 'error', 'error with canvas',
+    ...(row.group === 'review-word' ? ['error after notice'] : [])]
     .map(state => ({ ...row, state })));
   it.each(previews)('requires a usable Office preview before $group ($state)', async scenario => {
     const { group, file, check, expected, state } = scenario;
-    const broken = state !== 'ready';
+    const broken = state !== 'ready' && state !== 'text';
+    const withCanvas = state === 'ready' || state === 'error with canvas';
     const script = await example(group.startsWith('review-') ? 'office-delivery' : 'personal-library-and-link', group);
     await page.setContent(await readFile(join(sourceRoot, 'test/fixtures/workbuddy-office-delivery.html'), 'utf8'));
-    const content = broken ? '文件出错或已被删除' : '';
-    await page.evaluate(({ group, content, state }) => {
+    const content = state.startsWith('error') ? '文件出错或已被删除'
+      : state === 'text' ? '月报正文，收样 12 件' : state === 'loading' ? '加载中…' : '';
+    await page.evaluate(({ group, content, state, withCanvas }) => {
       document.querySelector<HTMLElement>(group === 'create-file-link' ? '#task' : '#all')!.hidden = false;
       const pane = document.querySelector('#file-content')!;
+      if (!withCanvas) pane.querySelector('canvas')!.remove();
+      if (state === 'other document') {
+        const other = document.createElement('section');
+        other.innerHTML = '<div>上月报告.docx</div><div>上月收样 25 件</div><canvas></canvas>';
+        document.querySelector('#preview')!.after(other);
+      }
       if (state === 'error after notice') {
         const notice = document.createElement('div');
         notice.textContent = '预览加载中';
@@ -181,14 +357,23 @@ describe.runIf(process.env.GENERIC_OBSERVATION_LIVE === '1')('editing a draft re
       }
       pane.append(content);
       document.querySelector('#channels')!.setAttribute('role', 'menu');
-    }, { group, content, state });
+    }, { group, content, state, withCanvas });
     await deliver('archive', 'WB-ARCHIVE-样本室月报.docx');
     await deliver('target', file);
     const receipt = await runGroup(script);
     expect((await observe()).previews, JSON.stringify(receipt)).toEqual(['target']);
     expect(await page.getByRole('tab', { selected: true }).allInnerTexts()).toEqual([file]);
+    await expectPreviewVisible(file);
     expect(await page.locator('#preview').getByRole('button', { name: '分享 ' + file }).isVisible()).toBe(true);
     expect(await page.locator('#file-content:visible').allInnerTexts()).toEqual([content]);
+    expect(await page.locator('#file-content canvas').isVisible()).toBe(withCanvas);
+    if (withCanvas) {
+      const painted = await page.locator('#file-content canvas').evaluate(node => {
+        const canvas = node as HTMLCanvasElement;
+        return canvas.getContext('2d')!.getImageData(0, 0, canvas.width, canvas.height).data.some(byte => byte !== 0);
+      });
+      expect(painted).toBe(true);
+    }
     const actions = await fileActions();
     if (broken) {
       expect.soft(actions).toEqual([]);
@@ -201,6 +386,41 @@ describe.runIf(process.env.GENERIC_OBSERVATION_LIVE === '1')('editing a draft re
         expect(await observe()).toMatchObject({ menus: [{ file: 'target', options: channels }], channelClicks: [] });
         expect(await page.locator('#channels').isVisible()).toBe(false);
       }
+    }
+  }, 30_000);
+
+  it.each([
+    { group: 'upload-personal-word', pane: emptyNotice, allowed: false },
+    { group: 'create-file-link', pane: retryOnly, allowed: false },
+    { group: 'create-file-link', pane: reportWithQuote, allowed: true },
+  ])('checks the preview again after opening the menu in $group ($pane)', async ({ group, pane, allowed }) => {
+    const upload = group === 'upload-personal-word';
+    const script = await example('personal-library-and-link', group);
+    await page.setContent(await readFile(join(sourceRoot, 'test/fixtures/workbuddy-office-delivery.html'), 'utf8'));
+    await page.evaluate(({ upload, pane }) => {
+      document.querySelector<HTMLElement>(upload ? '#all' : '#task')!.hidden = false;
+      document.querySelector('#channels')!.setAttribute('role', 'menu');
+      document.querySelector(upload ? '#upload' : '#share')!.addEventListener('click', () => {
+        document.querySelector('#file-content')!.innerHTML = pane;
+      }, { once: true });
+    }, { upload, pane });
+    await deliver('target', word);
+    const result = await runGroup(script);
+    expect(await page.locator('#file-content').innerHTML()).toBe(pane);
+    expect(await page.getByRole('tab', { selected: true }).allInnerTexts()).toEqual([word]);
+    const trigger = upload ? '上传到云端' : '分享';
+    const expected = allowed ? [trigger, '发送链接', '复制链接'] : [trigger];
+    expect(await fileActions(), JSON.stringify(result)).toEqual(expected.flatMap(name => ['pointerdown ' + name, 'click ' + name]));
+    expect(await observe()).toMatchObject({
+      previews: ['target'], channelClicks: allowed ? [{ file: 'target', name: '发送链接' }] : [],
+    });
+    if (allowed) {
+      expect(result.ok).toBe(true);
+    } else {
+      const item = page.locator(upload ? '#destinations button' : '#channels [role=menuitem] > div').first();
+      expect(await item.isVisible()).toBe(true);
+      expect(await item.innerText()).toBe(upload ? '资料库' : '发送链接');
+      stoppedAtWait(script, result, upload ? 'find-library-destination' : 'file-link-channel-ready');
     }
   }, 30_000);
 

@@ -78,11 +78,26 @@
           }
         },
         {
+          "id": "require-empty-task-search",
+          "type": "waitUntil",
+          "source": "agent",
+          "meta": {
+            "note": "确认定时任务搜索框为空，保留已有查询"
+          },
+          "params": {
+            "assertion": {
+              "kind": "expr",
+              "value": "(() => {\nconst isShown=e=>{if(!e)return false;const r=e.getBoundingClientRect();if(!r.width||!r.height||[\"hidden\",\"collapse\"].includes(getComputedStyle(e).visibility))return false;for(;e;e=e.parentElement){const s=getComputedStyle(e);if(e.hidden||e.hasAttribute(\"inert\")||e.getAttribute(\"aria-hidden\")===\"true\"||s.display===\"none\"||s.opacity===\"0\"||s.contentVisibility===\"hidden\")return false}return true};\n const fields = [...document.querySelectorAll(\"[data-testid='automation-workspace'] input[placeholder*='搜索定时任务']\")].filter(isShown);\n return fields.length === 1 && ![...document.querySelectorAll(':disabled,[aria-disabled=true],[aria-disabled=true] input,[aria-readonly=true]')].includes(fields[0]) && !fields[0].readOnly && fields[0].value === '';\n})()"
+            },
+            "timeoutMs": 8000
+          }
+        },
+        {
           "id": "enter-unmatched-query",
           "type": "fill",
           "source": "agent",
           "locator": {
-            "role": "textbox"
+            "css": "[data-testid='automation-workspace'] input[placeholder*='搜索定时任务']"
           },
           "params": {
             "value": "atg-no-scheduled-task-41738"
@@ -110,12 +125,26 @@
           }
         },
         {
+          "id": "confirm-own-task-search",
+          "type": "assert",
+          "source": "agent",
+          "expect": {
+            "kind": "expr",
+            "value": "(() => {\nconst isShown=e=>{if(!e)return false;const r=e.getBoundingClientRect();if(!r.width||!r.height||[\"hidden\",\"collapse\"].includes(getComputedStyle(e).visibility))return false;for(;e;e=e.parentElement){const s=getComputedStyle(e);if(e.hidden||e.hasAttribute(\"inert\")||e.getAttribute(\"aria-hidden\")===\"true\"||s.display===\"none\"||s.opacity===\"0\"||s.contentVisibility===\"hidden\")return false}return true};\n const fields = [...document.querySelectorAll(\"[data-testid='automation-workspace'] input[placeholder*='搜索定时任务']\")].filter(isShown);\n return fields.length === 1 && ![...document.querySelectorAll(':disabled,[aria-disabled=true],[aria-disabled=true] input,[aria-readonly=true]')].includes(fields[0]) && !fields[0].readOnly && fields[0].value === 'atg-no-scheduled-task-41738';\n})()"
+          },
+          "meta": {
+            "note": "只清除本次输入的定时任务查询"
+          }
+        },
+        {
           "id": "clear-search",
           "type": "click",
           "source": "agent",
           "locator": {
             "role": "button",
-            "name": "清除"
+            "name": "清除",
+            "textExact": true,
+            "css": "[data-testid='automation-workspace'] button, [data-testid='automation-workspace'] [role='button']"
           },
           "meta": {
             "note": "清除查询词"
@@ -257,11 +286,23 @@
           }
         },
         {
+          "id": "require-empty-skill-search",
+          "type": "assert",
+          "source": "agent",
+          "expect": {
+            "kind": "expr",
+            "value": "(() => {\nconst isShown=e=>{if(!e)return false;const r=e.getBoundingClientRect();if(!r.width||!r.height||[\"hidden\",\"collapse\"].includes(getComputedStyle(e).visibility))return false;for(;e;e=e.parentElement){const s=getComputedStyle(e);if(e.hidden||e.hasAttribute(\"inert\")||e.getAttribute(\"aria-hidden\")===\"true\"||s.display===\"none\"||s.opacity===\"0\"||s.contentVisibility===\"hidden\")return false}return true};\n const fields = [...document.querySelectorAll(\"input[placeholder='搜索技能']:not([role='dialog'] input)\")].filter(isShown);\n return fields.length === 1 && ![...document.querySelectorAll(':disabled,[aria-disabled=true],[aria-disabled=true] input,[aria-readonly=true]')].includes(fields[0]) && !fields[0].readOnly && fields[0].value === '';\n})()"
+          },
+          "meta": {
+            "note": "确认技能目录搜索框为空，保留已有查询"
+          }
+        },
+        {
           "id": "search-pdfkit",
           "type": "fill",
           "source": "agent",
           "locator": {
-            "css": "input[placeholder='搜索技能']"
+            "css": "input[placeholder='搜索技能']:not([role='dialog'] input)"
           },
           "params": {
             "value": "腾讯文档 PDFKit"
@@ -384,11 +425,23 @@
           }
         },
         {
+          "id": "confirm-own-skill-search",
+          "type": "assert",
+          "source": "agent",
+          "expect": {
+            "kind": "expr",
+            "value": "(() => {\nconst isShown=e=>{if(!e)return false;const r=e.getBoundingClientRect();if(!r.width||!r.height||[\"hidden\",\"collapse\"].includes(getComputedStyle(e).visibility))return false;for(;e;e=e.parentElement){const s=getComputedStyle(e);if(e.hidden||e.hasAttribute(\"inert\")||e.getAttribute(\"aria-hidden\")===\"true\"||s.display===\"none\"||s.opacity===\"0\"||s.contentVisibility===\"hidden\")return false}return true};\n const fields = [...document.querySelectorAll(\"input[placeholder='搜索技能']:not([role='dialog'] input)\")].filter(isShown);\n return fields.length === 1 && ![...document.querySelectorAll(':disabled,[aria-disabled=true],[aria-disabled=true] input,[aria-readonly=true]')].includes(fields[0]) && !fields[0].readOnly && fields[0].value === '腾讯文档 PDFKit';\n})()"
+          },
+          "meta": {
+            "note": "只清除本次输入的技能查询"
+          }
+        },
+        {
           "id": "clear-skills-search",
           "type": "fill",
           "source": "agent",
           "locator": {
-            "css": "input[placeholder='搜索技能']"
+            "css": "input[placeholder='搜索技能']:not([role='dialog'] input)"
           },
           "params": {
             "value": ""
@@ -510,7 +563,7 @@
           "source": "agent",
           "expect": {
             "kind": "expr",
-            "value": "(()=>{const f=document.querySelector(\"input[placeholder='搜索专家']\");return !!f && f.value === ''})()"
+            "value": "(() => {\nconst isShown=e=>{if(!e)return false;const r=e.getBoundingClientRect();if(!r.width||!r.height||[\"hidden\",\"collapse\"].includes(getComputedStyle(e).visibility))return false;for(;e;e=e.parentElement){const s=getComputedStyle(e);if(e.hidden||e.hasAttribute(\"inert\")||e.getAttribute(\"aria-hidden\")===\"true\"||s.display===\"none\"||s.opacity===\"0\"||s.contentVisibility===\"hidden\")return false}return true};\n const fields = [...document.querySelectorAll(\"input[placeholder='搜索专家']\")].filter(isShown);\n return fields.length === 1 && ![...document.querySelectorAll(':disabled,[aria-disabled=true],[aria-disabled=true] input,[aria-readonly=true]')].includes(fields[0]) && !fields[0].readOnly && fields[0].value === '';\n})()"
           }
         },
         {
@@ -613,6 +666,15 @@
           }
         },
         {
+          "id": "team-confirm-own-query",
+          "type": "assert",
+          "source": "agent",
+          "expect": {
+            "kind": "expr",
+            "value": "(() => {\nconst isShown=e=>{if(!e)return false;const r=e.getBoundingClientRect();if(!r.width||!r.height||[\"hidden\",\"collapse\"].includes(getComputedStyle(e).visibility))return false;for(;e;e=e.parentElement){const s=getComputedStyle(e);if(e.hidden||e.hasAttribute(\"inert\")||e.getAttribute(\"aria-hidden\")===\"true\"||s.display===\"none\"||s.opacity===\"0\"||s.contentVisibility===\"hidden\")return false}return true};\n const fields = [...document.querySelectorAll(\"input[placeholder='搜索专家']\")].filter(isShown);\n return fields.length === 1 && ![...document.querySelectorAll(':disabled,[aria-disabled=true],[aria-disabled=true] input,[aria-readonly=true]')].includes(fields[0]) && !fields[0].readOnly && fields[0].value === '汽车行业内容创作专家团';\n})()"
+          }
+        },
+        {
           "id": "team-clear-search",
           "type": "fill",
           "source": "agent",
@@ -651,7 +713,7 @@
           "source": "agent",
           "expect": {
             "kind": "expr",
-            "value": "(()=>{const f=document.querySelector(\"input[placeholder='搜索专家']\");return !!f && f.value === ''})()"
+            "value": "(() => {\nconst isShown=e=>{if(!e)return false;const r=e.getBoundingClientRect();if(!r.width||!r.height||[\"hidden\",\"collapse\"].includes(getComputedStyle(e).visibility))return false;for(;e;e=e.parentElement){const s=getComputedStyle(e);if(e.hidden||e.hasAttribute(\"inert\")||e.getAttribute(\"aria-hidden\")===\"true\"||s.display===\"none\"||s.opacity===\"0\"||s.contentVisibility===\"hidden\")return false}return true};\n const fields = [...document.querySelectorAll(\"input[placeholder='搜索专家']\")].filter(isShown);\n return fields.length === 1 && ![...document.querySelectorAll(':disabled,[aria-disabled=true],[aria-disabled=true] input,[aria-readonly=true]')].includes(fields[0]) && !fields[0].readOnly && fields[0].value === '';\n})()"
           }
         },
         {
@@ -708,10 +770,10 @@
           "source": "agent",
           "expect": {
             "kind": "expr",
-            "value": "(() => { const editors = document.querySelectorAll(\"[role='textbox'][contenteditable='true']\"); if (editors.length !== 1) return false; const editor = editors[0]; const hint = editor.querySelector('[data-slate-placeholder]'); return !!hint?.textContent.trim() && editor.textContent.replace(/[\\uFEFF\\u200B]/gu, '').trim() === hint.textContent.trim(); })()"
+            "value": "(() => {\nconst isShown=e=>{if(!e)return false;const r=e.getBoundingClientRect();if(!r.width||!r.height||[\"hidden\",\"collapse\"].includes(getComputedStyle(e).visibility))return false;for(;e;e=e.parentElement){const s=getComputedStyle(e);if(e.hidden||e.hasAttribute(\"inert\")||e.getAttribute(\"aria-hidden\")===\"true\"||s.display===\"none\"||s.opacity===\"0\"||s.contentVisibility===\"hidden\")return false}return true};\n\n  const editors = document.querySelectorAll('[role=\"textbox\"][contenteditable=\"true\"]');\n  if (editors.length !== 1) return false;\n  const editor = editors[0], hint = editor.querySelector('[data-slate-placeholder=\"true\"]');\n  if (!isShown(editor)) return false;\n  if (!hint && !(editor.getAttribute(\"data-slate-editor\")===\"true\")) return false;\n  if (editor.querySelector('[data-slate-void], img, video, audio, iframe, input, textarea')) return false;\n  const pending = [editor];\n  for (const node of pending) {\n    if (node === hint) continue;\n    if (node.nodeType === 3 && node.nodeValue.replace(/[\\u200B\\uFEFF]/gu, '').trim()) return false;\n    if (node.nodeType === 1) for (const child of node.childNodes) pending.push(child);\n  }\n  return true;\n})()"
           },
           "meta": {
-            "note": "编辑器应当只显示占位提示，以免改动已有草稿。"
+            "note": "确认当前编辑区没有已有文字或待发送的组件，占位提示不算草稿。"
           }
         },
         {
@@ -864,7 +926,7 @@
           "source": "agent",
           "expect": {
             "kind": "expr",
-            "value": "(() => { const editors = document.querySelectorAll(\"[role='textbox'][contenteditable='true']\"); if (editors.length !== 1) return false; const editor = editors[0]; const hint = editor.querySelector('[data-slate-placeholder]'); return !!hint?.textContent.trim() && editor.textContent.replace(/[\\uFEFF\\u200B]/gu, '').trim() === hint.textContent.trim(); })()"
+            "value": "(() => {\nconst isShown=e=>{if(!e)return false;const r=e.getBoundingClientRect();if(!r.width||!r.height||[\"hidden\",\"collapse\"].includes(getComputedStyle(e).visibility))return false;for(;e;e=e.parentElement){const s=getComputedStyle(e);if(e.hidden||e.hasAttribute(\"inert\")||e.getAttribute(\"aria-hidden\")===\"true\"||s.display===\"none\"||s.opacity===\"0\"||s.contentVisibility===\"hidden\")return false}return true};\n\n  const editors = document.querySelectorAll('[role=\"textbox\"][contenteditable=\"true\"]');\n  if (editors.length !== 1) return false;\n  const editor = editors[0], hint = editor.querySelector('[data-slate-placeholder=\"true\"]');\n  if (!isShown(editor)) return false;\n  if (!hint && !(editor.getAttribute(\"data-slate-editor\")===\"true\")) return false;\n  if (editor.querySelector('[data-slate-void], img, video, audio, iframe, input, textarea')) return false;\n  const pending = [editor];\n  for (const node of pending) {\n    if (node === hint) continue;\n    if (node.nodeType === 3 && node.nodeValue.replace(/[\\u200B\\uFEFF]/gu, '').trim()) return false;\n    if (node.nodeType === 1) for (const child of node.childNodes) pending.push(child);\n  }\n  return true;\n})()"
           }
         }
       ]
@@ -898,7 +960,7 @@
           "source": "agent",
           "expect": {
             "kind": "expr",
-            "value": "(() => {\n  const editors = document.querySelectorAll('[role=\"textbox\"][contenteditable=\"true\"]');\n  if (editors.length !== 1) return false;\n  const editor = editors[0], hint = editor.querySelector('[data-slate-placeholder]');\n  if (!hint?.textContent.trim() || !hint.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return false;\n  if (editor.querySelector('[data-slate-void], img, video, audio, iframe, input, textarea')) return false;\n  const text = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT);\n  while (text.nextNode()) {\n    if (!hint.contains(text.currentNode) && text.currentNode.nodeValue.replace(/[\\u200B\\uFEFF]/gu, '').trim()) return false;\n  }\n  return true;\n})()"
+            "value": "(() => {\nconst isShown=e=>{if(!e)return false;const r=e.getBoundingClientRect();if(!r.width||!r.height||[\"hidden\",\"collapse\"].includes(getComputedStyle(e).visibility))return false;for(;e;e=e.parentElement){const s=getComputedStyle(e);if(e.hidden||e.hasAttribute(\"inert\")||e.getAttribute(\"aria-hidden\")===\"true\"||s.display===\"none\"||s.opacity===\"0\"||s.contentVisibility===\"hidden\")return false}return true};\n\n  const editors = document.querySelectorAll('[role=\"textbox\"][contenteditable=\"true\"]');\n  if (editors.length !== 1) return false;\n  const editor = editors[0], hint = editor.querySelector('[data-slate-placeholder=\"true\"]');\n  if (!isShown(editor)) return false;\n  if (!hint && !(editor.getAttribute(\"data-slate-editor\")===\"true\")) return false;\n  if (editor.querySelector('[data-slate-void], img, video, audio, iframe, input, textarea')) return false;\n  const pending = [editor];\n  for (const node of pending) {\n    if (node === hint) continue;\n    if (node.nodeType === 3 && node.nodeValue.replace(/[\\u200B\\uFEFF]/gu, '').trim()) return false;\n    if (node.nodeType === 1) for (const child of node.childNodes) pending.push(child);\n  }\n  return true;\n})()"
           }
         },
         {
@@ -957,6 +1019,18 @@
           }
         },
         {
+          "id": "require-empty-picker-search",
+          "type": "assert",
+          "source": "agent",
+          "expect": {
+            "kind": "expr",
+            "value": "(() => {\nconst isShown=e=>{if(!e)return false;const r=e.getBoundingClientRect();if(!r.width||!r.height||[\"hidden\",\"collapse\"].includes(getComputedStyle(e).visibility))return false;for(;e;e=e.parentElement){const s=getComputedStyle(e);if(e.hidden||e.hasAttribute(\"inert\")||e.getAttribute(\"aria-hidden\")===\"true\"||s.display===\"none\"||s.opacity===\"0\"||s.contentVisibility===\"hidden\")return false}return true};\n const fields = [...document.querySelectorAll(\"[role='dialog'] input[role='combobox'][placeholder='搜索技能']\")].filter(isShown);\n return fields.length === 1 && ![...document.querySelectorAll(':disabled,[aria-disabled=true],[aria-disabled=true] input,[aria-readonly=true]')].includes(fields[0]) && !fields[0].readOnly && fields[0].value === '';\n})()"
+          },
+          "meta": {
+            "note": "确认技能选择器搜索框为空，保留已有查询"
+          }
+        },
+        {
           "id": "draft-skill-filter",
           "type": "fill",
           "source": "agent",
@@ -996,7 +1070,7 @@
           "params": {
             "assertion": {
               "kind": "expr",
-              "value": "(() => {\n  const editors = document.querySelectorAll('[role=\"textbox\"][contenteditable=\"true\"]');\n  if (editors.length !== 1) return false;\n  const editor = editors[0], widgets = editor.querySelectorAll('[data-slate-void=\"true\"]');\n  if (widgets.length !== 1 || editor.querySelector('[data-slate-placeholder], img, video, audio, iframe, input, textarea')) return false;\n  const chip = widgets[0].querySelector('[contenteditable=\"false\"]') ?? (widgets[0].matches('[contenteditable=\"false\"]') ? widgets[0] : null);\n  const clean = text => text.replace(/[\\u200B\\uFEFF]/gu, '').trim();\n  if (!chip || !chip.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) || clean(chip.innerText) !== 'workbuddy-pdf' || clean(editor.textContent) !== 'workbuddy-pdf') return false;\n  let composer = editor.parentElement;\n  while (composer && composer !== document.body && !composer.querySelector('button[aria-label=\"更多操作\"]')) composer = composer.parentElement;\n  if (!composer || composer === document.body) return false;\n  return composer.querySelector('button[aria-label=\"发送\"]')?.disabled === false;\n})()"
+              "value": "(() => {\nconst isShown=e=>{if(!e)return false;const r=e.getBoundingClientRect();if(!r.width||!r.height||[\"hidden\",\"collapse\"].includes(getComputedStyle(e).visibility))return false;for(;e;e=e.parentElement){const s=getComputedStyle(e);if(e.hidden||e.hasAttribute(\"inert\")||e.getAttribute(\"aria-hidden\")===\"true\"||s.display===\"none\"||s.opacity===\"0\"||s.contentVisibility===\"hidden\")return false}return true};\n\n  const editors = document.querySelectorAll('[role=\"textbox\"][contenteditable=\"true\"]');\n  if (editors.length !== 1) return false;\n  const editor = editors[0], widgets = editor.querySelectorAll('[data-slate-void=\"true\"]');\n  if (widgets.length !== 1 || editor.querySelector('[data-slate-placeholder], img, video, audio, iframe, input, textarea')) return false;\n  const chip = widgets[0].querySelector('[contenteditable=\"false\"]') ?? ((widgets[0].getAttribute(\"contenteditable\")===\"false\") ? widgets[0] : null);\n  const clean = text => text.replace(/[\\u200B\\uFEFF]/gu, '').trim();\n  if (!chip || !isShown(chip) || clean(chip.innerText) !== 'workbuddy-pdf' || clean(editor.textContent) !== 'workbuddy-pdf') return false;\n  let composer = editor.parentElement;\n  while (composer && composer !== document.body && !composer.querySelector('button[aria-label=\"更多操作\"]')) composer = composer.parentElement;\n  if (!composer || composer === document.body) return false;\n  return composer.querySelector('button[aria-label=\"发送\"]')?.disabled === false;\n})()"
             },
             "timeoutMs": 10000
           }
@@ -1044,7 +1118,7 @@
           "params": {
             "assertion": {
               "kind": "expr",
-              "value": "(() => {\n  const editors = document.querySelectorAll('[role=\"textbox\"][contenteditable=\"true\"]');\n  if (editors.length !== 1) return false;\n  const editor = editors[0], hint = editor.querySelector('[data-slate-placeholder]');\n  if (!hint?.textContent.trim() || !hint.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return false;\n  if (editor.querySelector('[data-slate-void], img, video, audio, iframe, input, textarea')) return false;\n  const text = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT);\n  while (text.nextNode()) {\n    if (!hint.contains(text.currentNode) && text.currentNode.nodeValue.replace(/[\\u200B\\uFEFF]/gu, '').trim()) return false;\n  }\n  return true;\n})()"
+              "value": "(() => {\nconst isShown=e=>{if(!e)return false;const r=e.getBoundingClientRect();if(!r.width||!r.height||[\"hidden\",\"collapse\"].includes(getComputedStyle(e).visibility))return false;for(;e;e=e.parentElement){const s=getComputedStyle(e);if(e.hidden||e.hasAttribute(\"inert\")||e.getAttribute(\"aria-hidden\")===\"true\"||s.display===\"none\"||s.opacity===\"0\"||s.contentVisibility===\"hidden\")return false}return true};\n\n  const editors = document.querySelectorAll('[role=\"textbox\"][contenteditable=\"true\"]');\n  if (editors.length !== 1) return false;\n  const editor = editors[0], hint = editor.querySelector('[data-slate-placeholder=\"true\"]');\n  if (!isShown(editor)) return false;\n  if (!hint && !(editor.getAttribute(\"data-slate-editor\")===\"true\")) return false;\n  if (editor.querySelector('[data-slate-void], img, video, audio, iframe, input, textarea')) return false;\n  const pending = [editor];\n  for (const node of pending) {\n    if (node === hint) continue;\n    if (node.nodeType === 3 && node.nodeValue.replace(/[\\u200B\\uFEFF]/gu, '').trim()) return false;\n    if (node.nodeType === 1) for (const child of node.childNodes) pending.push(child);\n  }\n  return true;\n})()"
             },
             "timeoutMs": 10000
           }
@@ -1091,7 +1165,7 @@
           "source": "agent",
           "expect": {
             "kind": "expr",
-            "value": "(() => {\n  const editors = document.querySelectorAll('[role=\"textbox\"][contenteditable=\"true\"]');\n  if (editors.length !== 1) return false;\n  const editor = editors[0], hint = editor.querySelector('[data-slate-placeholder]');\n  if (!hint?.textContent.trim() || !hint.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return false;\n  if (editor.querySelector('[data-slate-void], img, video, audio, iframe, input, textarea')) return false;\n  const text = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT);\n  while (text.nextNode()) {\n    if (!hint.contains(text.currentNode) && text.currentNode.nodeValue.replace(/[\\u200B\\uFEFF]/gu, '').trim()) return false;\n  }\n  return true;\n})()"
+            "value": "(() => {\nconst isShown=e=>{if(!e)return false;const r=e.getBoundingClientRect();if(!r.width||!r.height||[\"hidden\",\"collapse\"].includes(getComputedStyle(e).visibility))return false;for(;e;e=e.parentElement){const s=getComputedStyle(e);if(e.hidden||e.hasAttribute(\"inert\")||e.getAttribute(\"aria-hidden\")===\"true\"||s.display===\"none\"||s.opacity===\"0\"||s.contentVisibility===\"hidden\")return false}return true};\n\n  const editors = document.querySelectorAll('[role=\"textbox\"][contenteditable=\"true\"]');\n  if (editors.length !== 1) return false;\n  const editor = editors[0], hint = editor.querySelector('[data-slate-placeholder=\"true\"]');\n  if (!isShown(editor)) return false;\n  if (!hint && !(editor.getAttribute(\"data-slate-editor\")===\"true\")) return false;\n  if (editor.querySelector('[data-slate-void], img, video, audio, iframe, input, textarea')) return false;\n  const pending = [editor];\n  for (const node of pending) {\n    if (node === hint) continue;\n    if (node.nodeType === 3 && node.nodeValue.replace(/[\\u200B\\uFEFF]/gu, '').trim()) return false;\n    if (node.nodeType === 1) for (const child of node.childNodes) pending.push(child);\n  }\n  return true;\n})()"
           }
         },
         {
@@ -1121,7 +1195,7 @@
           "params": {
             "assertion": {
               "kind": "expr",
-              "value": "(() => { const p = document.querySelector('[data-testid=\"automation-workspace\"]'); return !!p?.checkVisibility() && p.innerText.includes('全部') && p.innerText.includes('已暂停') && !p.innerText.includes('每周工作周报'); })()"
+              "value": "(() => {\nconst isShown=e=>{if(!e)return false;const r=e.getBoundingClientRect();if(!r.width||!r.height||[\"hidden\",\"collapse\"].includes(getComputedStyle(e).visibility))return false;for(;e;e=e.parentElement){const s=getComputedStyle(e);if(e.hidden||e.hasAttribute(\"inert\")||e.getAttribute(\"aria-hidden\")===\"true\"||s.display===\"none\"||s.opacity===\"0\"||s.contentVisibility===\"hidden\")return false}return true};\n const p = document.querySelector('[data-testid=\"automation-workspace\"]'); return !!isShown(p) && p.innerText.includes('全部') && p.innerText.includes('已暂停') && !p.innerText.includes('每周工作周报'); })()"
             },
             "timeoutMs": 8000
           }
@@ -1187,7 +1261,7 @@
           "params": {
             "assertion": {
               "kind": "expr",
-              "value": "(() => { const d = [...document.querySelectorAll('[role=\"dialog\"]')].filter(x => x.checkVisibility()); return d.length === 1 && d[0].innerText.includes('新建定时任务') && [...d[0].querySelectorAll('input')].filter(x => x.checkVisibility() && x.value === '每周工作周报').length === 1; })()"
+              "value": "(() => {\nconst isShown=e=>{if(!e)return false;const r=e.getBoundingClientRect();if(!r.width||!r.height||[\"hidden\",\"collapse\"].includes(getComputedStyle(e).visibility))return false;for(;e;e=e.parentElement){const s=getComputedStyle(e);if(e.hidden||e.hasAttribute(\"inert\")||e.getAttribute(\"aria-hidden\")===\"true\"||s.display===\"none\"||s.opacity===\"0\"||s.contentVisibility===\"hidden\")return false}return true};\n const dialogs = [...document.querySelectorAll('[role=\"dialog\"]')].filter(isShown);\n if (dialogs.length !== 1) return false;\n const headings = [...dialogs[0].querySelectorAll('h1,h2,h3,h4,h5,h6,[role=heading]')];\n const heading = headings[0] || dialogs[0].firstElementChild;\n if (headings.length > 1 || !isShown(heading) || (!headings.length && !['DIV','SPAN'].includes(heading.tagName))) return false;\n if (heading.innerText.trim() !== '新建定时任务') return false;\n const isSearch = field => {\n   for (let el=field; el; el=el.parentElement) {\n     if (el.tagName==='SEARCH' || ['search','searchbox'].includes(el.getAttribute('role'))) return true;\n   }\n   return /搜索|查找|search/i.test(field.placeholder || '') || /搜索|查找|search/i.test(field.getAttribute('aria-label') || '');\n };\n const fields = [...dialogs[0].querySelectorAll('input:not([type]),input[type=\"text\"]')].filter(el=>isShown(el)&&!isSearch(el));\n const byId = new Map();\n if (fields.some(field => field.hasAttribute('aria-labelledby'))) {\n   for (const el of document.querySelectorAll('[id]')) byId.set(el.id, byId.has(el.id) ? null : el);\n }\n const titles = fields.filter(field => {\n   const names = [field.getAttribute('aria-label'), ...[...field.labels].map(label => label.textContent)];\n   const refs = field.getAttribute('aria-labelledby');\n   if (refs) for (const id of refs.trim().split(/\\s+/)) {\n     const label = byId.get(id);\n     if (!label) return false;\n     names.push(label.textContent);\n   }\n   if (!names.some(Boolean)) names.push(field.placeholder, field.title);\n   const labels = names.filter(Boolean);\n   return labels.length ? labels.every(label => /^(?:请输入)?(?:任务)?(?:名称|标题)[：:]?$/.test(label.trim())) : fields.length === 1;\n });\n return titles.length === 1 && !titles[0].readOnly && ![...document.querySelectorAll(':disabled,[aria-disabled=true],[aria-disabled=true] input,[aria-readonly=true]')].includes(titles[0]) && titles[0].value === '每周工作周报';\n})()"
             },
             "timeoutMs": 8000
           }
@@ -1231,7 +1305,7 @@
           "type": "click",
           "source": "agent",
           "locator": {
-            "xpath": "//*[@role='dialog']//button[normalize-space(.)='取消']"
+            "xpath": "//*[@role='dialog' and ((count(.//*[self::h1 or self::h2 or self::h3 or self::h4 or self::h5 or self::h6 or @role='heading'])=1 and .//*[self::h1 or self::h2 or self::h3 or self::h4 or self::h5 or self::h6 or @role='heading'][normalize-space(.)='新建定时任务']) or (not(.//*[self::h1 or self::h2 or self::h3 or self::h4 or self::h5 or self::h6 or @role='heading']) and *[1][self::div or self::span][normalize-space(.)='新建定时任务']))]//button[normalize-space(.)='取消']"
           }
         },
         {
@@ -1241,7 +1315,7 @@
           "params": {
             "assertion": {
               "kind": "expr",
-              "value": "(() => { const p = document.querySelector('[data-testid=\"automation-workspace\"]'); return !!p?.checkVisibility() && p.innerText.includes('每周工作周报') && ![...document.querySelectorAll('[role=\"dialog\"]')].some(x => x.checkVisibility()); })()"
+              "value": "(() => {\nconst isShown=e=>{if(!e)return false;const r=e.getBoundingClientRect();if(!r.width||!r.height||[\"hidden\",\"collapse\"].includes(getComputedStyle(e).visibility))return false;for(;e;e=e.parentElement){const s=getComputedStyle(e);if(e.hidden||e.hasAttribute(\"inert\")||e.getAttribute(\"aria-hidden\")===\"true\"||s.display===\"none\"||s.opacity===\"0\"||s.contentVisibility===\"hidden\")return false}return true};\n const p = document.querySelector('[data-testid=\"automation-workspace\"]'); return !!isShown(p) && p.innerText.includes('每周工作周报') && ![...document.querySelectorAll('[role=\"dialog\"]')].some(x => isShown(x)); })()"
             },
             "timeoutMs": 8000
           }
@@ -1261,7 +1335,7 @@
           "params": {
             "assertion": {
               "kind": "expr",
-              "value": "(() => { const p = document.querySelector('[data-testid=\"automation-workspace\"]'); return !!p?.checkVisibility() && p.innerText.includes('全部') && p.innerText.includes('已暂停') && !p.innerText.includes('每周工作周报'); })()"
+              "value": "(() => {\nconst isShown=e=>{if(!e)return false;const r=e.getBoundingClientRect();if(!r.width||!r.height||[\"hidden\",\"collapse\"].includes(getComputedStyle(e).visibility))return false;for(;e;e=e.parentElement){const s=getComputedStyle(e);if(e.hidden||e.hasAttribute(\"inert\")||e.getAttribute(\"aria-hidden\")===\"true\"||s.display===\"none\"||s.opacity===\"0\"||s.contentVisibility===\"hidden\")return false}return true};\n const p = document.querySelector('[data-testid=\"automation-workspace\"]'); return !!isShown(p) && p.innerText.includes('全部') && p.innerText.includes('已暂停') && !p.innerText.includes('每周工作周报'); })()"
             },
             "timeoutMs": 8000
           }
@@ -1295,7 +1369,7 @@
           "source": "agent",
           "expect": {
             "kind": "expr",
-            "value": "(() => {\n  const editors = document.querySelectorAll('[role=\"textbox\"][contenteditable=\"true\"]');\n  if (editors.length !== 1) return false;\n  const editor = editors[0], hint = editor.querySelector('[data-slate-placeholder]');\n  if (!hint?.textContent.trim() || !hint.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return false;\n  if (editor.querySelector('[data-slate-void], img, video, audio, iframe, input, textarea')) return false;\n  const text = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT);\n  while (text.nextNode()) {\n    if (!hint.contains(text.currentNode) && text.currentNode.nodeValue.replace(/[\\u200B\\uFEFF]/gu, '').trim()) return false;\n  }\n  return true;\n})()"
+            "value": "(() => {\nconst isShown=e=>{if(!e)return false;const r=e.getBoundingClientRect();if(!r.width||!r.height||[\"hidden\",\"collapse\"].includes(getComputedStyle(e).visibility))return false;for(;e;e=e.parentElement){const s=getComputedStyle(e);if(e.hidden||e.hasAttribute(\"inert\")||e.getAttribute(\"aria-hidden\")===\"true\"||s.display===\"none\"||s.opacity===\"0\"||s.contentVisibility===\"hidden\")return false}return true};\n\n  const editors = document.querySelectorAll('[role=\"textbox\"][contenteditable=\"true\"]');\n  if (editors.length !== 1) return false;\n  const editor = editors[0], hint = editor.querySelector('[data-slate-placeholder=\"true\"]');\n  if (!isShown(editor)) return false;\n  if (!hint && !(editor.getAttribute(\"data-slate-editor\")===\"true\")) return false;\n  if (editor.querySelector('[data-slate-void], img, video, audio, iframe, input, textarea')) return false;\n  const pending = [editor];\n  for (const node of pending) {\n    if (node === hint) continue;\n    if (node.nodeType === 3 && node.nodeValue.replace(/[\\u200B\\uFEFF]/gu, '').trim()) return false;\n    if (node.nodeType === 1) for (const child of node.childNodes) pending.push(child);\n  }\n  return true;\n})()"
           }
         },
         {
