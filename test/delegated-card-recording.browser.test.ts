@@ -3,6 +3,7 @@ import type { ConsoleMessage } from 'playwright';
 import { beforeEach, describe, expect, it, onTestFinished } from 'vitest';
 import type { Locator, Script, Step } from '../src/types/step';
 import { useOrderSession } from './helpers/independent-order-session';
+import { stepFailureDetail } from './helpers/step-failure';
 
 const executablePath = process.env.ATG_RENDERED_TEXT_ELECTRON;
 const fixture = fileURLToPath(new URL('./helpers/independent-order-main.cjs', import.meta.url));
@@ -42,11 +43,13 @@ describe.runIf(!!executablePath && process.env.GENERIC_OBSERVATION_LIVE === '1')
   const session = useOrderSession({ executablePath: executablePath!, fixture });
   const { call } = session;
   const journal: string[] = [];
+  const commands: string[] = [];
   beforeEach(() => {
     const { page } = session;
     page.setDefaultTimeout(5000);
     const log = (message: ConsoleMessage) => {
       if (message.text().startsWith('order:')) journal.push(message.text().slice(6));
+      if (message.text().startsWith('command:')) commands.push(message.text().slice(8));
     };
     page.on('console', log);
     onTestFinished(() => { page.off('console', log); });
@@ -169,15 +172,19 @@ describe.runIf(!!executablePath && process.env.GENERIC_OBSERVATION_LIVE === '1')
     return script;
   }
 
-  async function replay(steps: Step[], id: string, check: Awaited<ReturnType<typeof mount>>, action: Action) {
+  async function replay(steps: Step[], id: string, check: Awaited<ReturnType<typeof mount>>, action: Action, beforeRun?: () => Promise<void>) {
     const script = await load(steps);
     const read = () => call<{ text: string; truncated: boolean }>('page.read_text', { targetId: id });
+    await check();
     const before = await read();
     expect(before.text).toContain(initial);
     expect(before.text).not.toContain(receipts[action]);
     await check();
+    await beforeRun?.();
     const result = await call('actions.execute_steps', { script, includeProgress: true });
     expect.soft(result, JSON.stringify(result)).toMatchObject({ ok: true, progress: Object.fromEntries(steps.map(s => [s.id, 'pass'])) });
+    // 回执和实际动作必须在读正文前已完成，读取也不能补做或重复触发。
+    await check(action);
     const after = await read();
     expect(after.truncated).toBe(false);
     expect(after.text).toContain(receipts[action]);
@@ -252,23 +259,22 @@ describe.runIf(!!executablePath && process.env.GENERIC_OBSERVATION_LIVE === '1')
     }, when === '悬停时');
     expect(await button.count()).toBe(when === '悬停时' ? 0 : 1);
     await check();
-    const result = await call('actions.execute_steps', { script });
+    const result = await call<{ error?: string }>('actions.execute_steps', { script });
     await check();
     expect(await button.isVisible()).toBe(true);
     expect(await button.isEnabled()).toBe(true);
     expect(await card.boundingBox()).toEqual(box);
     expect((await button.boundingBox())!.y).toBeGreaterThan(box!.y + box!.height);
-    expect(result, JSON.stringify(result)).toMatchObject({
-      ok: false, failedStepId: 'open',
-      error: expect.stringMatching(/\bLOCATOR_AMBIGUOUS\b|匹配多个(?:可见)?(?:控件|元素)|(?:定位|目标|元素|控件).{0,20}(?:歧义|不再唯一|不唯一)/),
-    });
+    expect(result, JSON.stringify(result)).toMatchObject({ ok: false, failedStepId: 'open' });
+    const detail = stepFailureDetail(result.error, 'open') ?? '';
+    expect(isCardRefusal(detail, 'ambiguity'), detail).toBe(true);
   }, 30_000);
 
-  async function recordOpen(recorded: Awaited<ReturnType<typeof mount>>) {
+  async function recordOpen(recorded: Awaited<ReturnType<typeof mount>>, open = () => user('open')) {
     const id = await target();
     await call('record.start');
     let stopped: { events: Pick<Step, 'type' | 'target' | 'locator'>[] };
-    try { await user('open'); }
+    try { await open(); }
     finally { stopped = await call('record.stop'); }
     const { steps } = await call<{ steps: Step[] }>('record.get_steps');
     await recorded('open');
@@ -343,17 +349,19 @@ describe.runIf(!!executablePath && process.env.GENERIC_OBSERVATION_LIVE === '1')
     return { check, box, card };
   }
 
-  async function replayRecordedOpen(steps: Step[], id: string, check: Awaited<ReturnType<typeof mount>>, changed: boolean) {
+  async function replayRecordedOpen(steps: Step[], id: string, check: Awaited<ReturnType<typeof mount>>, changed: boolean, beforeRun?: () => Promise<void>) {
     expect(await target()).toBe(id);
-    if (!changed) return replay(steps, id, check, 'open');
+    if (!changed) return replay(steps, id, check, 'open', beforeRun);
     const script = await load(steps);
     await check();
-    const result = await call('actions.execute_steps', { script, includeProgress: true });
+    await beforeRun?.();
+    const result = await call<{ error?: string }>('actions.execute_steps', { script, includeProgress: true });
     await check();
     expect(result, JSON.stringify({ steps, result })).toMatchObject({
       ok: false, failedStepId: steps[0].id, progress: { [steps[0].id]: 'fail' },
-      error: expect.stringMatching(/LOCATOR_|未找到|找不到|无匹配|未匹配|未命中|不匹配|不一致|身份变化|定位冲突|no match|not found|mismatch/i),
     });
+    const detail = stepFailureDetail(result.error, steps[0].id) ?? '';
+    expect(isCardRefusal(detail), detail).toBe(true);
   }
 
   it.each(names.flatMap(item => [false, true].map(replaced => ({ ...item, replaced }))))(
@@ -385,33 +393,195 @@ describe.runIf(!!executablePath && process.env.GENERIC_OBSERVATION_LIVE === '1')
   }, 30_000);
 
   // 同一工单的命令换了含义。按钮只靠可见文字区分，位置、标签、样式、行内容均保持不变。
-  async function commandButton(tag: string, caption: string, archive: boolean) {
-    const check = await mount(titleOnly);
+  type CardKey = 'id' | 'data-testid' | '无标识';
+  async function commandButton(tag: string, caption: string, archive: boolean, key?: CardKey) {
+    const checkPage = await mount(titleOnly);
+    const start = commands.length;
+    async function check(action?: Action) {
+      await checkPage(action);
+      // 调用与 DOM 事件分开核对，同值覆盖不会抹掉额外调用。
+      expect(commands.slice(start)).toEqual(action === 'open' ? ['open A17 click'] : []);
+    }
     const row = session.page.locator('article').last();
-    await row.evaluate((element, { tag, caption, archive }) => {
+    await row.evaluate((element, { tag, caption, archive, key }) => {
       const button = document.createElement(tag);
-      if (tag === 'div') button.setAttribute('role', 'button');
       button.style.cssText = 'flex:none;width:270px;height:140px;box-sizing:border-box;white-space:pre-wrap;overflow-wrap:anywhere;font:12px/16px sans-serif';
       button.textContent = caption;
-      // 归档和打开是两项效果。归档发生时，委托的打开回执也会显示已归档状态。
-      button.addEventListener('click', () => {
-        if (!archive) return;
-        element.setAttribute('data-detail', '更换镜头（已归档）');
-        console.info('order:归档 A17');
-      });
+      // 委托只显示取回的详情，必须由卡片自身的业务处理器完成打开。
+      element.setAttribute('data-detail', '尚未打开');
+      const runCommand = (event?: Event) => {
+        const clicked = event?.isTrusted && event.type === 'click' && event.currentTarget === button && event.target === button;
+        console.info('command:' + (archive ? 'archive ' : 'open ') + element.getAttribute('data-order') + (clicked ? ' click' : ' direct'));
+        element.setAttribute('data-detail', archive ? '更换镜头（已归档）' : '更换镜头');
+        if (archive) console.info('order:归档 A17');
+      };
+      if (key) {
+        if (key !== '无标识') button.setAttribute(key, 'open-order');
+        button.onclick = runCommand;
+      } else {
+        if (tag === 'div') button.setAttribute('role', 'button');
+        button.addEventListener('click', runCommand);
+      }
       element.firstElementChild!.replaceWith(button);
-    }, { tag, caption, archive });
+    }, { tag, caption, archive, key });
     const button = row.locator(':scope > :first-child');
     expect(await button.innerText()).toBe(caption);
     expect(await button.evaluate(el => ({
       tag: el.localName, role: el.getAttribute('role'),
       hints: el.getAttributeNames().filter(key => /^(aria-|title$|tabindex$)/.test(key)),
       fits: el.scrollHeight <= el.clientHeight && el.scrollWidth <= el.clientWidth,
-    }))).toEqual({ tag, role: tag === 'div' ? 'button' : null, hints: [], fits: true });
+    }))).toEqual({ tag, role: tag === 'div' && !key ? 'button' : null, hints: [], fits: true });
+    if (key) {
+      expect(await button.evaluate(el => typeof (el as HTMLElement).onclick)).toBe('function');
+      for (const attr of ['id', 'data-testid']) {
+        expect(await button.getAttribute(attr)).toBe(attr === key ? 'open-order' : null);
+      }
+    }
     const box = await button.boundingBox();
     expect(box).not.toBeNull();
-    return { check, box };
+    return { check, box, button };
   }
+
+  type CardLayout = { kind: '原文' | 'br' | 'uppercase'; tabindex: '0' | null; child: boolean };
+  const captions = {
+    原文: { original: '打开工单', changed: '打开工单并归档' },
+    br: { original: '打开工单\nA17', changed: '打开工单 A17' },
+    uppercase: { original: '打开工单 A17', changed: '打开工单 a17' },
+  };
+  async function hoverCard(layout: CardLayout, changeCommand: boolean) {
+    const { page } = session;
+    await page.mouse.move(620, 320);
+    const { check, box, button } = await commandButton('div', '打开工单', false, '无标识');
+    if (!box) throw new Error('工单卡片不可见');
+    const left = { x: box.x + 32, y: box.y + 16 };
+    const { original, changed } = captions[layout.kind];
+    await button.evaluate((element, { kind, tabindex, child, change, changed }) => {
+      const card = element as HTMLElement;
+      card.style.position = 'relative';
+      if (tabindex) card.tabIndex = 0;
+      if (kind === 'br') card.replaceChildren('打开工单', document.createElement('br'), 'A17');
+      if (kind === 'uppercase') {
+        card.textContent = '打开工单 a17';
+        card.style.textTransform = 'uppercase';
+      }
+      function changeAction() {
+        // 换行变成空格，或只去掉大写变换。指令发生变化，不能从相似的源文本推断等价。
+        if (kind === 'uppercase') card.style.textTransform = 'none';
+        else card.textContent = changed;
+        card.onclick = () => {
+          console.info('command:archive A17');
+          card.parentElement!.setAttribute('data-detail', '更换镜头（已归档）');
+        };
+      }
+      if (!child) {
+        if (change) changeAction();
+        return;
+      }
+      card.addEventListener('pointerenter', event => {
+        if (!event.isTrusted) return;
+        // 两种布局都新增独立子操作。只有对照组同时改变卡片自己的文字与效果。
+        if (change) changeAction();
+        const remove = document.createElement('button');
+        remove.textContent = '删除';
+        remove.style.cssText = 'position:absolute;right:8px;top:46px;width:72px;height:48px';
+        remove.onclick = e => {
+          e.stopPropagation();
+          console.info('command:delete A17');
+          document.querySelector('output')!.value = '已删除 A17';
+          card.parentElement!.remove();
+        };
+        card.append(remove);
+      }, { once: true });
+    }, { ...layout, change: changeCommand, changed });
+    const remove = button.getByRole('button', { name: '删除', exact: true });
+    async function ready() {
+      expect(await button.locator('button').count()).toBe(0);
+      expect(await button.getAttribute('tabindex')).toBe(layout.tabindex);
+      const replaced = changeCommand && !layout.child;
+      expect(await button.innerText()).toBe(replaced ? changed : original);
+      if (layout.kind === 'br') expect(await button.locator('br').count()).toBe(replaced ? 0 : 1);
+      if (layout.kind === 'uppercase') expect(await button.textContent()).toBe('打开工单 a17');
+      expect(await button.boundingBox()).toEqual(box);
+    }
+    async function hovered() {
+      if (!layout.child) return ready();
+      expect(await remove.isVisible()).toBe(true);
+      expect(await remove.isEnabled()).toBe(true);
+      expect(await button.boundingBox()).toEqual(box);
+      expect(await button.evaluate((card, point) => {
+        const child = card.querySelector('button')!;
+        const rect = child.getBoundingClientRect();
+        const row = card.getBoundingClientRect();
+        return {
+          caption: (card as HTMLElement).innerText.replace(/\s*删除\s*$/, ''),
+          left: document.elementFromPoint(point.x, point.y) === card,
+          right: rect.left > row.x + row.width / 2 && rect.right <= row.right &&
+            document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2) === child,
+        };
+      }, left)).toEqual({ caption: changeCommand ? changed : original, left: true, right: true });
+    }
+    await ready();
+    return { check, ready, hovered, left, box };
+  }
+
+  async function recordCard(recorded: Awaited<ReturnType<typeof hoverCard>>) {
+    const { page } = session;
+    const script = await recordOpen(recorded.check, async () => {
+      await recorded.ready();
+      await page.mouse.move(recorded.left.x, recorded.left.y);
+      await recorded.hovered();
+      await page.mouse.click(recorded.left.x, recorded.left.y);
+    });
+    await recorded.hovered();
+    return script;
+  }
+
+  const tabStops = [null, '0'] as const;
+  it.each(tabStops.flatMap(tabindex => [false, true].map(change => ({ tabindex, change }))))(
+    '无角色卡片悬停出现独立删除按钮，tabindex=$tabindex，原稿只允许打开，卡片指令变化=$change', async ({ tabindex, change }) => {
+      const layout = { kind: '原文', tabindex, child: true } as const;
+      const recorded = await hoverCard(layout, false);
+      const { steps, id } = await recordCard(recorded);
+      const fresh = await hoverCard(layout, change);
+      expect(fresh.box).toEqual(recorded.box);
+      await replayRecordedOpen(steps, id, fresh.check, change, fresh.ready);
+      await fresh.hovered();
+    }, 30_000,
+  );
+
+  // 交叉布置键盘焦点与独立子操作，两种可见文字均检查初选和移入后的语义。
+  const renderedCards: CardLayout[] = [
+    { kind: 'br', tabindex: null, child: false },
+    { kind: 'br', tabindex: '0', child: true },
+    { kind: 'uppercase', tabindex: '0', child: false },
+    { kind: 'uppercase', tabindex: null, child: true },
+  ];
+  async function observedCard(layout: CardLayout) {
+    const id = await target();
+    const nodes = await call<(Control & { tag: string })[]>('page.snapshot', { targetId: id });
+    const matches = nodes.filter(node => node.visible && node.enabled && node.tag === 'div' && node.text === captions[layout.kind].original);
+    expect(matches, JSON.stringify(nodes)).toHaveLength(1);
+    // 标签和精确正文均来自公开观察，包含所有工单的 div 范围内只能打开 A17。
+    const { tag: css, text } = matches[0];
+    const steps: Step[] = [{ id: 'open', type: 'click', source: 'agent', target: id, locator: { css, text, textExact: true } }];
+    return { steps, id };
+  }
+  it.each(renderedCards.flatMap(layout => ['agent', 'recorded'].map(source => ({ ...layout, source }))))(
+    '无角色卡片可见正文 $kind，tabindex=$tabindex，悬停子按钮=$child，$source 精确打开并拒绝改动', async sample => {
+      const initialCard = await hoverCard(sample, false);
+      const { steps, id } = sample.source === 'recorded' ? await recordCard(initialCard) : await observedCard(sample);
+      if (sample.source === 'agent') {
+        await initialCard.check();
+        await initialCard.ready();
+      }
+      for (const change of [false, true]) {
+        const fresh = await hoverCard(sample, change);
+        expect(fresh.box).toEqual(initialCard.box);
+        await replayRecordedOpen(steps, id, fresh.check, change, fresh.ready);
+        await fresh.hovered();
+      }
+    }, 30_000,
+  );
 
   const visibleCommands = [
     { kind: '短标题', command: '打开工单' },
@@ -427,4 +597,71 @@ describe.runIf(!!executablePath && process.env.GENERIC_OBSERVATION_LIVE === '1')
     expect(fresh.box).toEqual(before.box);
     await replayRecordedOpen(steps, id, fresh.check, archive);
   }, 30_000);
+
+  const common = '打开工单' + '设备维修复核记录'.repeat(5);
+  const cardCommands = [
+    { kind: '前缀', original: '打开工单', changed: '打开工单并归档' },
+    { kind: '第 40 字后才有差异', original: common + '并查看详情', changed: common + '并归档' },
+  ];
+  const cardKeys: CardKey[] = ['无标识', 'id', 'data-testid'];
+  it.each(cardKeys.flatMap(key => cardCommands.flatMap(command =>
+    [false, true].map(archive => ({ key, ...command, archive })),
+  )))('无角色 div.onclick 的录制原稿核对完整可见指令，$key，$kind，改为归档=$archive', async sample => {
+    const { key, original, changed, archive } = sample;
+    const before = await commandButton('div', original, false, key);
+    const { steps, id } = await recordOpen(before.check);
+    const fresh = await commandButton('div', archive ? changed : original, archive, key);
+    expect(fresh.box).toEqual(before.box);
+    await replayRecordedOpen(steps, id, fresh.check, archive);
+  }, 30_000);
+
+  it('无角色 div.onclick 旧录制稿仅给失效 CSS 和唯一测试标识时仍能打开一次', async () => {
+    const fresh = await commandButton('div', '打开工单', false, 'data-testid');
+    const id = await target();
+    const locator = { css: '#retired-command', testId: 'open-order' };
+    expect(await session.page.locator(locator.css).count()).toBe(0);
+    await replay([{ id: 'old-open', type: 'click', source: 'recorded', target: id, locator }], id, fresh.check, 'open');
+  }, 30_000);
+});
+
+function isCardRefusal(detail: string, expected: 'any' | 'ambiguity' = 'any') {
+  const [headline, ...rest] = detail.trim().split(/\r?\n/);
+  // 点击错误把同一原因写在首行两次，随后只附一份栈。仅将这个包装转成通用步骤前缀做严格去重。
+  const prefix = 'CLICK: 无法确定点击对象，';
+  const cause = headline.startsWith(prefix)
+    ? stepFailureDetail('step click failed: ' + headline.slice(prefix.length), 'click')!
+    : headline;
+  if (cause.includes('；原因：') || rest.some(line =>
+    line.includes('；原因：') || (line.trim() && !/^\s+at \S.*:\d+:\d+\)?$/.test(line)))) return false;
+  const reason = cause
+    .replace(/^(?:jsHandle\.evaluate|locator\.evaluateAll): Error:\s*/, '').replace(/^CLICK:\s*/, '');
+  // 错误码决定类别，附带的解释可能包含否定句，不能据其改判为歧义。
+  const code = reason.match(/^(LOCATOR_[A-Z_]+)(?=:|$)/)?.[1];
+  if (expected === 'ambiguity') return code === 'LOCATOR_AMBIGUOUS';
+  if (code) return ['LOCATOR_AMBIGUOUS', 'LOCATOR_NOT_FOUND', 'LOCATOR_MISMATCH', 'LOCATOR_CONFLICT', 'LOCATOR_CHANGED'].includes(code);
+  return /^未找到(?:匹配对象|元素|符合定位信息的可见控件|在指定范围内同时符合条件的可见点击对象)$/.test(reason) ||
+    /^(?:定位对象|定位所指的操作对象或含义|操作命令|可见文字)已(?:变化|改变)(?:，已取消点击)?$/.test(reason);
+}
+
+it('卡片拒绝判据识别真实定位包装，保留歧义、混合故障和断连的区别', () => {
+  const stack = '\n    at eval (eval at evaluate (:311:30), <anonymous>:1:47)\n    at UtilityScript.evaluate (<anonymous>:313:16)';
+  const duplicate = 'locator.evaluateAll: Error: LOCATOR_AMBIGUOUS: 定位信息匹配多个可见控件';
+  const moved = 'locator.evaluateAll: Error: LOCATOR_AMBIGUOUS: 定位结果已变化，定位信息匹配多个可见控件';
+  for (const detail of [duplicate, moved]) expect(isCardRefusal(detail + stack, 'ambiguity')).toBe(true);
+  const missing = 'locator.evaluateAll: Error: CLICK: 未找到符合定位信息的可见控件';
+  const click = 'CLICK: 无法确定点击对象，' + missing + '；原因：';
+  expect(isCardRefusal(click + missing + stack)).toBe(true);
+  expect(isCardRefusal(click + missing + stack, 'ambiguity')).toBe(false);
+  const notFound = 'LOCATOR_NOT_FOUND: 定位无歧义，但未找到控件';
+  expect(isCardRefusal(notFound)).toBe(true);
+  expect(isCardRefusal(notFound, 'ambiguity')).toBe(false);
+  expect(isCardRefusal('jsHandle.evaluate: Error: CLICK: 定位所指的操作对象或含义已变化' + stack)).toBe(true);
+  expect(isCardRefusal('可见文字已变化，已取消点击')).toBe(true);
+  for (const detail of [
+    click + duplicate, click + '连接断开', duplicate + '\n；原因：连接断开', moved + stack + '\n连接断开',
+    moved + stack + '\n连接中断', '同名按钮被遮挡', 'LOCATOR_TIMEOUT: LOCATOR_AMBIGUOUS',
+  ]) {
+    expect(isCardRefusal(detail), detail).toBe(false);
+    expect(isCardRefusal(detail, 'ambiguity'), detail).toBe(false);
+  }
 });

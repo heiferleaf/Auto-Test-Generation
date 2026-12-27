@@ -2,13 +2,14 @@
 // 主 page 与 webview 内层的注入脚本完全相同（都基于 DOM 事件 + window.__recBuf），
 // 区别仅在于执行上下文（由 CdpTarget.evaluate 的 ctxId 决定）。抽到常量避免重复。
 //
-// 语义化 locator 优先级：aria-label > name > data-testid > textContent(截断)。
+// 操作指令保留完整名称或可见文字。仅对非指令的辅助线索生成短摘要。
 // 多层 DOM 定位（spec §2.2.1）：点击命中的往往是内层 span/i，需向上走到可交互祖先
 // （button/a/input/有 role/有 data-testid），并补 css 祖先链，保证回放能定位到同一元素。
 // TrustedHTML 兼容：仅用 createElement / 属性赋值，不碰 innerHTML。
 
 import type { Locator } from '../types/step';
-import { ELEMENT_NAME_SOURCE, elementOperationSource } from '../cdp/dom-query';
+import { COMMAND_CAPTION_SOURCE, ELEMENT_NAME_SOURCE, elementOperationSource, requiresStructuralIdentity } from '../cdp/dom-query';
+import { RENDERED_TEXT_SOURCE } from '../cdp/rendered-text';
 import { CLICK_HANDLER_SOURCE, SUBMISSION_OWNER_SOURCE, DECLARED_CONTROL_SOURCE } from '../cdp/click-handler';
 
 /** 无障碍/帮助文案不能当 locator.name：过长、或像屏幕阅读器说明。不是某款 App 的词表。 */
@@ -83,6 +84,8 @@ const ATG_LOCATOR_HELPERS = `(() => {
   ${CLICK_HANDLER_SOURCE}
   ${DECLARED_CONTROL_SOURCE}
   ${ELEMENT_NAME_SOURCE}
+  ${RENDERED_TEXT_SOURCE}
+  ${COMMAND_CAPTION_SOURCE}
   // 每次注入都覆盖：旧会话若把任意 role（含 presentation）当成可交互，必须被新规则换掉。
   window.__atgActionable = (el) => {
     if (!el || el.nodeType !== 1) return false;
@@ -223,11 +226,14 @@ const ATG_LOCATOR_HELPERS = `(() => {
     // its children. Tab order does not determine the identity of a button.
     const explicit = Element.prototype.matches.call(node, '[aria-labelledby],[aria-label],[title]');
     const focusable = Number.isInteger(focusIndexOf(node));
+    // An onclick card can keep the same id after its action changes. Record
+    // the complete caption even when it has no role, focus index or label.
+    const handlerCaption = scopeAction && hasHandlerCaption(node);
     if (scopeAction && !fillable && roleLc !== 'presentation' && roleLc !== 'none'
-        && (explicit || nativeButton || roleLc === 'button'
+        && (explicit || nativeButton || handlerCaption || roleLc === 'button'
           || (focusable && (!roleOf(node) || roleLc === 'generic' || actionRoles.has(roleLc))))) {
       const label = nameOf(node);
-      const caption = textOf(node).trim();
+      const caption = handlerCaption ? handlerText(node) : textOf(node).trim();
       if (label || caption) return {
         ...(roleAttr && roleLc !== 'generic' ? { role: roleAttr } : {}),
         css, testId,
@@ -616,12 +622,13 @@ export const RECORD_INJECT = ATG_LOCATOR_HELPERS + `;(() => {
       if (role === 'generic' && !loc.name && !loc.testId) { drop('generic'); return; }
       enqueue(stamp({ type: ev.type, locator: loc }));
       if (ev.type === 'click') {
-        // Only a label that produced its own recorded step will replay this activation itself.
-        if (ev.isTrusted && node.localName === 'label' && node.control) window.__atgLabelClick = { event: ev, control: node.control };
+        // A handler inside a label receives the original click. Replaying that
+        // click also activates the associated control and its form, exactly once.
+        const control = ev.isTrusted && forwardedLabelControl(el);
+        if (control) window.__atgLabelClick = { event: ev, control };
         recordClickFillCause(ev);
-        // A child can own the pointer handler while its outer button submits a
-        // non-ancestor form. Replaying this click already performs that submit.
-        const form = submissionOwner(node)?.form || node.form || node.closest?.('form');
+        const submitter = submissionOwner(control || node);
+        const form = submitter ? submitProperty(submitter, 'form') : node.form || node.closest?.('form');
         if (form) {
           const activation = {};
           submitClicks.set(form, activation);
@@ -1034,6 +1041,7 @@ export const CLICK_HIGHLIGHT_PAINT = `(el) => {
 /** Share the action resolver, including exact CSS captions, native input actions and open roots. */
 export function highlightPaintSource(loc: Locator | undefined | null): string {
   const locator = loc ?? {};
+  const strict = requiresStructuralIdentity(locator);
   const selectors = locatorSelectors(locator);
   const via = locator.xpath ? 'xpath' : locator.css ? 'css' : locator.testId ? 'testId' :
     selectors[0]?.via ?? (locator.name ? 'name' : 'text');
@@ -1080,7 +1088,12 @@ export function highlightPaintSource(loc: Locator | undefined | null): string {
       window.__atgHighlightHit = el;
     }
     return { ok: true, via: ${JSON.stringify(via)}, ...(multiple ? { multiple: true } : {}) };
-  `, { requireUnique: !!(locator.css || locator.xpath), scopedExactText: true });
+  `, {
+    requireUnique: !!(locator.css || locator.xpath),
+    scopedExactText: true,
+    strictIdentity: strict,
+    intersectXPath: strict && !!locator.xpath,
+  });
   return `(() => {
     ${HIGHLIGHT_CLEAR};
     try {

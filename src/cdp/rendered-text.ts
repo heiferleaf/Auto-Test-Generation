@@ -22,7 +22,7 @@ export const RENDERED_TEXT_SOURCE = String.raw`
     // A non-editable island ends the outer editor and can start a new host.
     return !(scope.parentElement instanceof HTMLElement && editable.call(scope.parentElement));
   }
-  function renderedTextOf(scope, omitEditors = false, pass, checkInput = false) {
+  function renderedTextOf(scope, omitEditors = false, pass, checkInput = false, skipChild) {
     const styleOf = el => {
       if (!pass) return getComputedStyle(el);
       if (!pass.styles.has(el)) pass.styles.set(el, getComputedStyle(el));
@@ -73,7 +73,9 @@ export const RENDERED_TEXT_SOURCE = String.raw`
       const style = styleOf(el);
       // This walk follows slots and open shadow roots. DOM contains() alone
       // would miss independent editors projected into the outer draft.
-      if (excludesText(el, style) || (checkInput && el !== scope && isEditingHost(el))) {
+      // A card's instruction may have its own nested actions. Exclude them
+      // only when reading that instruction, never during ordinary page reads.
+      if (excludesText(el, style) || (el !== scope && (skipChild?.(el) || (checkInput && isEditingHost(el))))) {
         projected.set(el, null);
         return style.display !== 'none'; // native innerText already drops display:none descendants
       }

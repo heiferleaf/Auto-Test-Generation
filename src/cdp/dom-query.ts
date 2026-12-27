@@ -231,6 +231,14 @@ export const ELEMENT_NAME_SOURCE = String.raw`
   ${NAME_HELPERS}
 `;
 
+/** A child action may appear on hover. Its caption is not part of its parent's command. */
+export const COMMAND_CAPTION_SOURCE = `
+  const separateCommand = node => declaresControl(node) || hasClickHandler(node)
+    || node.localName === 'label' || attrOf(node, 'data-action') !== null;
+  const hasHandlerCaption = node => !roleOf(node) && hasClickHandler(node);
+  const handlerText = node => renderedTextOf(node, false, undefined, false, separateCommand).trim();
+`;
+
 // Only a synchronous scan may share ancestor styles. A later focus, hover or scroll needs fresh state.
 const VISIBILITY_SOURCE = String.raw`
   const visibleWithStyles = (el, cache, requireRenderedContent = false) => {
@@ -411,6 +419,14 @@ function identityMatcherSource(exact: boolean, observation = false, renderedCont
   return `
     let useFormName = false;
     const matchText = (actual, wanted) => loc.textExact ? actual === wanted : actual.includes(wanted);
+    ${exact ? `
+      const scopedCaption = (() => {
+        ${CLICK_HANDLER_SOURCE}
+        ${DECLARED_CONTROL_SOURCE}
+        ${COMMAND_CAPTION_SOURCE}
+        return node => hasHandlerCaption(node) ? handlerText(node) : renderedTextOf(node);
+      })();
+    ` : ''}
     ${observation ? 'const visibleRegion = visibilityForPass(true), readRegion = observationReader();' : ''}
     ${renderedControl ? 'const visibleControl = visibilityForPass(true), controlLabels = loc.name && indexLabels(roots);' : ''}
     const matchesIdentity = node => matchesClues(node, loc);
@@ -424,7 +440,7 @@ function identityMatcherSource(exact: boolean, observation = false, renderedCont
       }
       ${renderedControl ? 'if (!visibleControl(node)) return false;' : ''}
       ${observation ? 'if (!visibleRegion(node)) return false;' : ''}
-      if (loc.text !== undefined && !matchText(${observation ? 'readRegion(node)' : exact ? 'renderedTextOf(node)' : 'textOf(node)'}, loc.text)) return false;
+      if (loc.text !== undefined && !matchText(${observation ? 'readRegion(node)' : exact ? 'scopedCaption(node)' : 'textOf(node)'}, loc.text)) return false;
       return true;
     };
   `;
@@ -433,6 +449,8 @@ function identityMatcherSource(exact: boolean, observation = false, renderedCont
 // A path can land on an icon inside the command. Use the same action boundaries as pointer hit testing.
 const CHECK_PATH_COMMAND = `
   ${SUBMISSION_OWNER_SOURCE}
+  ${RENDERED_TEXT_SOURCE}
+  ${COMMAND_CAPTION_SOURCE}
   let command = subject;
   for (let node = subject; node; node = composedParent(node)) {
     if (independentAction(node) || attrOf(node, 'data-action') !== null) { command = node; break; }
@@ -440,10 +458,22 @@ const CHECK_PATH_COMMAND = `
   // An input action paints its value even when an ARIA label supplies a different name.
   // Only button values are action metadata. Never sample an editable field's current contents.
   const button = command.localName === 'button' || hasInputButtonCaption(command);
-  const submitter = submissionOwner(command);
-  const form = submitter?.form ?? null;
-  const labelControl = command.localName === 'label' ? command.control : null;
+  const labelControl = forwardedLabelControl(subject);
+  const submitter = submissionOwner(labelControl || command);
+  const form = submitter && submitProperty(submitter, 'form');
+  // The base URL can change while the attribute and button stay the same.
+  // Use the browser's resolved address, even when a named field shadows form.action.
+  const submissionAddress = form && (attrOf(submitter, 'formaction') !== null
+    ? submitProperty(submitter, 'formAction')
+    : Object.getOwnPropertyDescriptor(HTMLFormElement.prototype, 'action').get.call(form));
   const destination = key => attrOf(submitter, 'form' + key) ?? (form && attrOf(form, key));
+  // Only an inherited target depends on the first base[target] in this document.
+  const submissionTarget = () => {
+    const target = destination('target');
+    if (!form || target !== null) return target;
+    const base = Document.prototype.querySelector.call(submitter.ownerDocument, 'base[target]');
+    return base && attrOf(base, 'target');
+  };
   // When an exact child caption identifies a row, adjacent metadata may disappear on hover.
   // Its caption and the owning command's explicit name, destination and identity must still agree.
   const fragment = context.exactCaption && command !== subject;
@@ -451,16 +481,15 @@ const CHECK_PATH_COMMAND = `
   // command must keep both its own visible text and its accessible name.
   // A bare tab stop can still hold this command's caption. It is not
   // evidence of a separate action, even though it can receive focus.
-  const skip = node => declaresControl(node) || hasClickHandler(node)
-    || node.localName === 'label' || attrOf(node, 'data-action') !== null;
-  const text = fragment ? textOf(subject) : contentName(command, { skip, painted: true });
+  const text = fragment ? textOf(subject) : hasHandlerCaption(command)
+    ? handlerText(command) : contentName(command, { skip: separateCommand, painted: true });
   const label = fragment ? [referencedName(command), attrOf(command, 'aria-label'),
-    attrOf(command, 'title'), nameOf(subject)] : nameOf(command, undefined, { skip, text });
+    attrOf(command, 'title'), nameOf(subject)] : nameOf(command, undefined, { skip: separateCommand, text });
   const meaning = JSON.stringify([roleOf(command), label, text,
     attrOf(command, 'type'), attrOf(command, 'href'), attrOf(command, 'data-action'),
     button && attrOf(command, 'value'),
-    submitter && [attrOf(submitter, 'name'), attrOf(submitter, 'value'),
-      destination('action'), destination('method'), destination('target'), destination('enctype'),
+    submitter && [submitProperty(submitter, 'type'), attrOf(submitter, 'name'), attrOf(submitter, 'value'),
+      submissionAddress, destination('method'), submissionTarget(), destination('enctype'),
       attrOf(submitter, 'formnovalidate') !== null || (form && attrOf(form, 'novalidate') !== null)]]);
   if (context.command && (context.command !== command || context.submitter !== submitter
       || context.form !== form || context.labelControl !== labelControl || context.meaning !== meaning)) {
@@ -559,9 +588,9 @@ export function visibleSubjectSource(identity?: Locator, action: 'CLICK' | 'FILL
 
 /** Keep Playwright's actual matches, including selectors that cross a shadow host. */
 export function componentClickSource(locator: Locator): string {
-  return `nodes => {
+  return `(nodes, context) => {
     const loc = ${JSON.stringify(locator)};
-    ${DISCLOSURE_SUMMARY_SOURCE}
+    ${CLICK_SUBJECT_SOURCE}
     ${ELEMENT_NAME_SOURCE}
     ${identityMatcherSource(false)}
     const modal = (${MODAL_SCOPE_SOURCE})(document);
@@ -571,6 +600,8 @@ export function componentClickSource(locator: Locator): string {
     if (matches.length > 1) throw new Error('LOCATOR_AMBIGUOUS: CSS 匹配多个元素');
     const el = matches[0];
     if (!el || attrOf(el, 'aria-hidden') === 'true' || attrOf(el, 'inert') !== null) throw new Error('CLICK: 未找到可操作的元素');
+    const subject = el;
+    ${CHECK_PATH_COMMAND}
     return el;
   }`;
 }
@@ -812,14 +843,17 @@ function renderedRegionSource(locator: Locator | undefined, observe: string): st
   })()`;
 }
 
+/** Reads and pictures must respect every clue, even if a path returns just one element.
+ * Recorded button positions already check identity while allowing a moved sibling. */
+export function requiresStructuralIdentity(locator: Locator): boolean {
+  if (!(locator?.css || locator?.xpath) || hasRecordedButtonPosition(locator)) return false;
+  return ['css', 'xpath', 'testId', 'role', 'name', 'text']
+    .filter(key => locator[key as keyof Locator] !== undefined).length > 1;
+}
+
 /** Return serialized real element state instead of guessing CSS/XPath from snapshot tags. */
 export function readElementSource(locator: Locator): string {
-  // Exact identity remains binding even when a structural selector returns only one candidate.
-  const exactLabel = locator.textExact === true && (locator.name !== undefined || locator.text !== undefined);
-  const structural = !!(locator?.css || locator?.xpath);
-  const compound = structural && (exactLabel || ['css','xpath','testId','role','name','text']
-    .filter(key => locator[key as keyof Locator] !== undefined).length > 1);
-  const strict = compound && !hasRecordedButtonPosition(locator);
+  const strict = requiresStructuralIdentity(locator);
   return elementOperationSource(locator, `
     if (!el || el.nodeType !== 1) return null;
     const visual = visualStateOf(el);

@@ -444,23 +444,19 @@ export type ClickAttempt = {
   release?: () => Promise<void>;
 };
 
-// Label text forwards activation to its control. A nested native action handles its own press.
-const labelActivation = 'label,button,a[href],input,select,textarea,summary,details,audio[controls],video[controls]';
-
 /** Pin the match inside the scan. An index could refer to a different row by the next renderer call. */
 async function pinScopedClick(page: Page | Frame, { scope, match }: ScopedClick) {
-  const holder = await page.evaluateHandle(() => ({} as { subject: Element; node: Element; control?: HTMLElement | null }));
+  const holder = await page.evaluateHandle(() => ({} as { subject: Element; node: Element }));
   const verify = () => scope.evaluateAll((nodes, args) => {
+    // Both matchers check the command and its default activation in this same evaluation.
     const node = (0, eval)(args.match)(nodes, args.holder);
     const subject = (0, eval)(args.owner)(node) || node;
-    // A stable label can start activating another control during hover.
-    const control = node.closest(args.labelActivation)?.control;
     const pin = args.holder;
-    if (!pin.node) Object.assign(pin, { node, subject, control });
-    else if (node !== pin.node || subject !== pin.subject || control !== pin.control) {
+    if (!pin.node) Object.assign(pin, { node, subject });
+    else if (node !== pin.node || subject !== pin.subject) {
       throw new Error('CLICK: 定位所指的操作对象已变化');
     }
-  }, { match, owner: DISCLOSURE_OWNER, holder, labelActivation });
+  }, { match, owner: DISCLOSURE_OWNER, holder });
   try {
     await verify();
     const subject = await holder.evaluateHandle(value => value.subject);

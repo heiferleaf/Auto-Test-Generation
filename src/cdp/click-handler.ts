@@ -12,12 +12,30 @@ export const DISCLOSURE_SUMMARY_SOURCE = `
     && el.parentElement?.namespaceURI === el.namespaceURI && Element.prototype.matches.call(el, 'details > summary:first-of-type');
 `;
 
-/** A handler on a caption and the enclosing button's native submission can both take effect. */
+/** A click handler on a span does not prevent the label's default activation. A nested native action does. */
+const LABEL_CONTROL_SOURCE = `
+  const forwardedLabelControl = node => {
+    const owner = Element.prototype.closest.call(node,
+      'label,button,a[href],input,select,textarea,summary,details,audio[controls],video[controls],img[usemap],iframe,embed');
+    if (!owner || owner.localName !== 'label' || owner.namespaceURI !== 'http://www.w3.org/1999/xhtml') return null;
+    return Object.getOwnPropertyDescriptor(HTMLLabelElement.prototype, 'control').get.call(owner);
+  };
+`;
+
+/** A caption can activate either its enclosing button or an external submitter through a label. */
 export const SUBMISSION_OWNER_SOURCE = `
+  ${LABEL_CONTROL_SOURCE}
+  const submitProperty = (node, key) => {
+    const proto = node.localName === 'button' ? HTMLButtonElement.prototype : HTMLInputElement.prototype;
+    return Object.getOwnPropertyDescriptor(proto, key).get.call(node);
+  };
   const submissionOwner = node => {
     for (; node; node = node.assignedSlot || node.parentElement || node.getRootNode().host) {
-      if (node.localName === 'button') return node.type === 'submit' ? node : null;
-      if (node.localName === 'input') return node.type === 'submit' || node.type === 'image' ? node : null;
+      if (node.namespaceURI !== 'http://www.w3.org/1999/xhtml') continue;
+      if (node.localName === 'button' || node.localName === 'input') {
+        const type = submitProperty(node, 'type');
+        return type === 'submit' || type === 'image' ? node : null;
+      }
     }
     return null;
   };
@@ -88,7 +106,8 @@ function ownedClickPointSource(requireCardHandler: boolean): string {
   const scope = (${MODAL_SCOPE_SOURCE})(el.ownerDocument);
   scope.require(el);
   // The browser forwards a label click to its associated control, even outside the dialog.
-  if (scope.active) scope.require(el.closest('label')?.control);
+  ${LABEL_CONTROL_SOURCE}
+  if (scope.active) scope.require(forwardedLabelControl(el));
   ${CLICK_SUBJECT_SOURCE}
   ${requireCardHandler ? "if (!hasClickHandler(el)) throw new Error('CLICK: 卡片点击处理已失效');" : ''}
   if (!el.isConnected || Element.prototype.matches.call(el, ':disabled')) throw new Error('CLICK: 目标已脱离或已禁用');
