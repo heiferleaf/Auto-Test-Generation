@@ -46,7 +46,8 @@ import { hasExactClickSubject, hasRecordedButtonPosition, readElementSource, SNA
 import { textConditionResult, type TextRequest, type TextObservation } from './text-observation';
 import { nativeClickPointReader, nativeClickSubjectSource } from './native-click';
 import { REQUIRE_VISIBLE_FRAME_HOSTS } from './frame-hit-point';
-import { captureFrameViewport } from './frame-screenshot';
+import { captureFrameViewport, FrameLayerInspectionRequired } from './frame-screenshot';
+import { captureReconnectedFrame } from './reconnected-frame';
 import { bindActionSubject, pinScreenshotDocument, type ActionSubject } from './screenshot-document';
 import { bindGuestOperation, guestScope } from './guest-owner';
 import { nativeFillSource } from './native-fill';
@@ -1389,6 +1390,7 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
       if (entry.frame) await assertEmbeddedAccess(entry.frame, entry.frameDocument);
       await pinned?.verify();
       const scope = guest && await guestScope(entry, paint);
+      const frameDeadline = performance.now() + (purpose === 'requested' ? 10_000 : 4_000);
       const isolated = guest && entry.screenshotFrame &&
         await guest.evaluateInDocument<boolean>(capturedContext!, 'window.top !== window && window.frameElement === null')
         ? await entry.screenshotFrame() : undefined;
@@ -1418,10 +1420,26 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
             retained = true;
           }
         }
-        const surface = isolated?.page() ?? page;
-        const png = surface
-          ? await this.pagePixels(surface, isolated ?? entry.frame, o, purpose !== 'requested', !!isolated)
-          : await guest!.captureViewport(o, capturedContext!);
+        let png: Buffer;
+        if (isolated) {
+          const remaining = Math.ceil(frameDeadline - performance.now());
+          if (remaining <= 0) throw new Error('FRAME_SCREENSHOT: 隔离页面配图超时');
+          if (isolated.frame) {
+            const host = isolated.frame.page();
+            try {
+              png = await this.pagePixels(host, isolated.frame, o, purpose !== 'requested', remaining);
+            } catch (error) {
+              if (!(error instanceof FrameLayerInspectionRequired)) throw error;
+              png = await captureReconnectedFrame([host], entry.info.id, guest!, capturedContext!, o,
+                Math.ceil(frameDeadline - performance.now()));
+            }
+          } else {
+            png = await captureReconnectedFrame(isolated.hosts, entry.info.id, guest!, capturedContext!, o, remaining);
+          }
+        } else {
+          png = page ? await this.pagePixels(page, entry.frame, o, purpose !== 'requested')
+            : await guest!.captureViewport(o, capturedContext!);
+        }
         if (isolated) {
           await guest!.evaluateInDocument(capturedContext!, 'true');
         }
@@ -1485,9 +1503,10 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
     return this.lastHighlight;
   }
 
-  private async pagePixels(page: Page, frame: Frame | undefined, o: ScreenshotOptions, runEvidence: boolean, isolated = false): Promise<Buffer> {
+  private async pagePixels(page: Page, frame: Frame | undefined, o: ScreenshotOptions, runEvidence: boolean, isolatedBudget?: number): Promise<Buffer> {
     // A window may stop painting while still reporting visible. Only automatic evidence is time-limited.
-    const timeout = runEvidence ? 4_000 : undefined;
+    const isolated = isolatedBudget !== undefined;
+    const timeout = isolatedBudget ?? (runEvidence ? 4_000 : undefined);
     if (frame) {
       if (!o.element) return captureFrameViewport(frame, o.fullPage, undefined, timeout, isolated);
       return hasExactClickSubject(o.element)

@@ -65,7 +65,7 @@ export type TargetEntry = {
   /** Document bound to this explicit target. Text-scoped runs keep their own document handle. */
   frameDocument?: string;
   /** Independent frame renderers can report DOM through CDP but draw onto a host Page. */
-  screenshotFrame?: () => Promise<Frame>;
+  screenshotFrame?: () => Promise<{ frame?: Frame; hosts: readonly Page[] }>;
   /** A native guest has a separate renderer. Null means the host could not be proven. */
   guestHost?: Page | null;
 };
@@ -121,7 +121,7 @@ export async function probeIdentity(
 
 // Resolve the frame only when a screenshot needs its host surface. Metadata, frame
 // order and matching dimensions cannot distinguish two copies of the same document.
-async function isolatedFrame(hosts: Page[], id: string): Promise<Frame> {
+async function isolatedFrame(hosts: Page[], id: string): Promise<Frame | undefined> {
   const frames = hosts.flatMap(page => page.isClosed() ? [] :
     page.frames().filter(frame => frame !== page.mainFrame() && !frame.isDetached()));
   const ids = await Promise.all(frames.map(frame => probeIdentity(
@@ -132,7 +132,7 @@ async function isolatedFrame(hosts: Page[], id: string): Promise<Frame> {
     }, 2000,
   )));
   const matches = frames.filter((frame, i) => !frame.isDetached() && ids[i] === id);
-  if (matches.length !== 1) throw new Error('FRAME_SCREENSHOT: 无法确认隔离页面的唯一宿主');
+  if (matches.length > 1) throw new Error('FRAME_SCREENSHOT: 隔离页面对应多个宿主');
   return matches[0];
 }
 
@@ -282,7 +282,8 @@ export async function enumerateTargets(
             isMain: false,
           },
           target,
-          ...(raw.type?.toLowerCase() === 'iframe' ? { screenshotFrame: () => isolatedFrame(hosts, raw.id) } : {}),
+          ...(raw.type?.toLowerCase() === 'iframe'
+            ? { screenshotFrame: async () => ({ frame: await isolatedFrame(hosts, raw.id), hosts }) } : {}),
           ...(raw.type?.toLowerCase() === 'webview' ? {
             guestHost: raw.parentId && rawIdCounts.get(raw.parentId) === 1 ? pagesById.get(raw.parentId) ?? null : null,
           } : {}),

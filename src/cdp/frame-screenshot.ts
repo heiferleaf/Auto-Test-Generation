@@ -1,7 +1,7 @@
-import type { Frame, JSHandle, Locator } from 'playwright';
+import type { Frame, JSHandle, Locator, Page } from 'playwright';
 import { cropViewport, type CssBox } from './viewport-image.js';
 
-type Capture = { doc: Document; controller: AbortController | null };
+type Capture = { doc: Document; controller: AbortController | null; layers?: Element[] };
 type Measurement = {
   fullPage: boolean;
   element: Element | null;
@@ -10,7 +10,9 @@ type Measurement = {
 };
 
 // This function runs in the bound Frame. Walk its same-origin embedders from the inside out.
-export async function measureFrameViewport({ doc, controller }: Capture, { fullPage, element, localOnly, embedded }: Measurement) {
+export async function measureFrameViewport(capture: Capture, { fullPage, element, localOnly, embedded }: Measurement) {
+  const { doc, controller } = capture;
+  const layers: Element[] = [];
   const view = doc.defaultView;
   if (!view || view.document !== doc || (!embedded && view === view.top)) throw new Error('FRAME_SCREENSHOT: 缺少已绑定的子页面');
   let child: Window = view;
@@ -56,22 +58,88 @@ export async function measureFrameViewport({ doc, controller }: Capture, { fullP
     const signal = controller?.signal;
     let observer: IntersectionObserver | undefined;
     let timeout: number | undefined;
-    const entry = await new Promise<IntersectionObserverEntry & { isVisible?: boolean }>((resolve, reject) => {
+    // A non-painting tool layer can make an iframe fail Chromium's conservative
+    // visibility test. Observe only exact-size containers, never arbitrary ancestors.
+    const observed = [host];
+    if (embeddedView && host.localName === 'iframe') {
+      const rect = host.getBoundingClientRect();
+      for (let p = host.parentElement; p && p.localName === 'div' && observed.length < 12; p = p.parentElement) {
+        const r = p.getBoundingClientRect();
+        if (rect.x !== r.x || rect.y !== r.y || rect.width !== r.width || rect.height !== r.height) break;
+        observed.push(p);
+      }
+    }
+    type Sample = IntersectionObserverEntry & { isVisible?: boolean };
+    const samples = await new Promise<Map<Element, Sample>>((resolve, reject) => {
       const error = new Error('FRAME_SCREENSHOT: 等待内嵌页可见性超时');
       if (signal?.aborted) throw error;
       if (signal) signal.onabort = () => reject(error);
       else timeout = window.setTimeout(() => reject(error), 1500);
-      observer = new parent.IntersectionObserver(([result]) => resolve(result),
-        { trackVisibility: true, delay: 100 } as IntersectionObserverInit);
-      observer.observe(host);
+      const entries = new Map<Element, Sample>();
+      observer = new parent.IntersectionObserver(results => {
+        for (const result of results) entries.set(result.target, result);
+        if (entries.size === observed.length) resolve(entries);
+      }, { trackVisibility: true, delay: 100 } as IntersectionObserverInit);
+      for (const node of observed) observer.observe(node);
     }).finally(() => {
       if (signal) signal.onabort = null;
       clearTimeout(timeout);
       observer?.disconnect();
     });
-    if (!entry.isVisible) throw new Error('FRAME_SCREENSHOT: 指定范围不可见、被遮挡或存在不可核对的变换');
-
+    const entry = samples.get(host)!;
     const box = host.getBoundingClientRect();
+    if (!entry.isVisible) {
+      const blocked = new Error('FRAME_SCREENSHOT: 指定范围不可见、被遮挡或存在不可核对的变换');
+      const witness = observed.find(n => samples.get(n)?.isVisible === true);
+      if (!witness || !witness.contains(host) || entry.intersectionRatio !== 1 ||
+          !embedded || embeddedView !== embedded) throw blocked;
+      // The browser proves visibility *outside* the witness. Inside, allow
+      // only simple, empty boxes or subtrees that cannot contribute pixels.
+      // Do not hide a toolbar or assume pointer-events:none means transparent.
+      const stack = [witness];
+      let budget = 128;
+      while (stack.length) {
+        const node = stack.pop()!;
+        const layer = parent.getComputedStyle(node);
+        const onPath = node.contains(host);
+        if (!onPath && (layer.display === 'none' || layer.opacity === '0')) continue;
+        if (node !== host && (node.localName !== 'div' || node.shadowRoot || node.hasAttribute('popover'))) throw blocked;
+        if (onPath) {
+          const rect = node.getBoundingClientRect();
+          const sample = samples.get(node);
+          if (!sample || sample.intersectionRatio !== 1 ||
+              [rect, sample.boundingClientRect].some(b => b.x !== box.x || b.y !== box.y ||
+                b.width !== box.width || b.height !== box.height) ||
+              layer.opacity !== '1' || layer.visibility !== 'visible' || layer.transform !== 'none' ||
+              layer.translate !== 'none' || layer.scale !== 'none' || layer.rotate !== 'none') throw blocked;
+        }
+        if (layer.filter !== 'none' || layer.backdropFilter !== 'none' || layer.mixBlendMode !== 'normal' ||
+            layer.maskImage !== 'none' || layer.clipPath !== 'none' || node.getAnimations().length) throw blocked;
+        if (node === host) continue;
+        if ((layer.content !== 'normal' && layer.content !== 'none') ||
+            layer.backgroundColor !== 'rgba(0, 0, 0, 0)' || layer.backgroundImage !== 'none' ||
+            layer.boxShadow !== 'none' || layer.borderImageSource !== 'none' ||
+            (layer.outlineStyle !== 'none' && layer.outlineWidth !== '0px') ||
+            [layer.borderTopWidth, layer.borderRightWidth, layer.borderBottomWidth, layer.borderLeftWidth].some(w => w !== '0px') ||
+            [layer.overflowX, layer.overflowY].some(v => !['visible', 'hidden', 'clip'].includes(v)) ||
+            !['block', 'inline', 'flex', 'inline-flex', 'grid', 'inline-grid'].includes(layer.display) ||
+            ['::before', '::after'].some(p => parent.getComputedStyle(node, p).content !== 'none')) throw blocked;
+        // A null shadowRoot does not rule out closed shadow trees. Only the
+        // native protocol can confirm these particular nodes are ordinary boxes.
+        layers.push(node);
+        if ((budget -= node.childNodes.length) < 0) throw blocked;
+        for (const childNode of node.childNodes) {
+          if (childNode.nodeType === 1) stack.push(childNode as Element);
+          else if (childNode.nodeType === 3) {
+            // Preserved spaces and NBSP can paint text decorations. Admit
+            // formatting whitespace only when layout produced no text boxes.
+            const range = node.ownerDocument.createRange();
+            range.selectNodeContents(childNode);
+            if (range.getClientRects().length) throw blocked;
+          }
+        }
+      }
+    }
     const visible = entry.intersectionRect;
     if (!embeddedView) {
       if (!host.isConnected || host.ownerDocument !== doc || !box.width || !box.height ||
@@ -112,8 +180,36 @@ export async function measureFrameViewport({ doc, controller }: Capture, { fullP
       throw new Error('FRAME_SCREENSHOT: 内嵌视口被裁切或超出可见范围');
     }
   }
-  return { clip: { x, y, width, height }, offsets, elementBox,
+  if (capture.layers) capture.layers = layers;
+  return { clip: { x, y, width, height }, offsets, elementBox, layerCount: layers.length,
     viewport: { width: child.innerWidth, height: child.innerHeight } };
+}
+
+type FrameViewport = Awaited<ReturnType<typeof measureFrameViewport>>;
+
+/** Raised only before pixels are read. Never retry a changed or failed capture. */
+export class FrameLayerInspectionRequired extends Error {
+  constructor() { super('FRAME_SCREENSHOT: 需要核实宿主浮层是否遮挡内页'); }
+}
+
+/** Both the enumerated and the protocol-bound frame use the same clipping and stability checks. */
+export async function captureMeasuredViewport(page: Page, measure: () => Promise<FrameViewport>,
+  remaining: () => number | undefined, inspectLayers?: (count: number) => Promise<void>): Promise<Buffer> {
+  const before = await measure();
+  if (before.layerCount) {
+    if (!inspectLayers) throw new FrameLayerInspectionRequired();
+    await inspectLayers(before.layerCount);
+  }
+  const png = await page.screenshot({ clip: before.clip, scale: 'css', caret: 'initial', timeout: remaining() });
+  const after = await measure();
+  remaining();
+  if (JSON.stringify(before) !== JSON.stringify(after) ||
+      png.readUInt32BE(16) !== before.clip.width || png.readUInt32BE(20) !== before.clip.height) {
+    throw new Error('FRAME_SCREENSHOT: 截图期间位置、滚动或视口尺寸已改变');
+  }
+  if (after.layerCount) await inspectLayers!(after.layerCount);
+  remaining();
+  return before.elementBox ? cropViewport(png, before.clip, before.elementBox) : png;
 }
 
 /** Return the bound frame's visible content in its local CSS-pixel coordinates. */
@@ -163,15 +259,7 @@ export async function captureFrameViewport(
       });
       return { ...outer, elementBox: local.elementBox, offsets: [...local.offsets, ...outer.offsets] };
     };
-    const before = await measure();
-    const png = await frame.page().screenshot({ clip: before.clip, scale: 'css', caret: 'initial', timeout: remaining() });
-    const after = await measure();
-    remaining();
-    if (JSON.stringify(before) !== JSON.stringify(after) ||
-        png.readUInt32BE(16) !== before.clip.width || png.readUInt32BE(20) !== before.clip.height) {
-      throw new Error('FRAME_SCREENSHOT: 截图期间位置、滚动或视口尺寸已改变');
-    }
-    return before.elementBox ? cropViewport(png, before.clip, before.elementBox) : png;
+    return await captureMeasuredViewport(frame.page(), measure, remaining);
   } finally {
     clearTimeout(timer);
     await Promise.allSettled([capture.dispose(), elementHandle?.dispose(), parent?.dispose(), owner?.dispose()]);

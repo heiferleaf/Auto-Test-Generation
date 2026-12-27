@@ -523,6 +523,11 @@ export class WebviewCdpTarget implements CdpTarget {
     return this.readScreenshotDocument<T>(doc, expression, mode === 'subject');
   }
 
+  /** Cancel on the original handle even when the guest is now hidden. */
+  async cancelScreenshotObservation(doc: GuestScreenshotDocument) {
+    await this.readScreenshotDocument(doc, '(evidence => (evidence.controller ??= new AbortController()).abort())', true);
+  }
+
   private async readScreenshotDocument<T>(doc: GuestScreenshotDocument, expression: string, bindSubject = false): Promise<T> {
     this.screenshotRealm(doc.world);
     const reply = await this.session.send('Runtime.callFunctionOn', {
