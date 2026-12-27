@@ -2,7 +2,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { ElementHandle, JSHandle } from 'playwright';
 import type { Locator } from '../types/step';
 import { DISCLOSURE_SUMMARY_SOURCE } from './click-handler';
-import { cssCandidatesSource, ELEMENT_NAME_SOURCE, elementOperationSource, visibleSubjectSource } from './dom-query';
+import { cssCandidatesSource, ELEMENT_NAME_SOURCE, elementOperationSource, namedSubjects, visibleSubjectSource } from './dom-query';
 import { MODAL_SCOPE_SOURCE } from './modal-scope';
 import { DRAFT_READBACK } from './draft-readback';
 
@@ -24,7 +24,7 @@ function fieldSelectionSource(identity: Locator): string {
     const css = ${cssCandidatesSource(true)};
     const candidates = () => {
       const nodes = identity.css ? css(identity.css) : null;
-      if (!identity.xpath) return nodes || css('[data-testid]');
+      if (!identity.xpath) return nodes || css(identity.testId ? '[data-testid]' : ${JSON.stringify(namedSubjects)});
       const path = identity.xpath.replace(/^xpath=/, '');
       const result = document.evaluate(path, document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
       const filter = nodes && new Set(nodes);

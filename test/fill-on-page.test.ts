@@ -1,8 +1,10 @@
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, onTestFinished, vi } from 'vitest';
 import { isNonActionableName, isNonActionableRole, sanitizeLocator, actionableName } from '../src/recorder/inject';
+import { Recorder } from '../src/recorder/recorder';
+import { ContextFixture } from './helpers/independent-default-operation-context';
 
 describe('isNonActionableName', () => {
   it('过长文案、屏幕阅读器说明、带快捷键的长帮助不当 name', () => {
@@ -48,14 +50,51 @@ describe('fillOnPage 不得绑定某一款 App 的 class', () => {
     expect(src).not.toMatch(/monaco-editor|interactive-input-part|native-edit-context|textarea\.inputarea|view-lines/);
     expect(src).not.toMatch(/fillCandidateCss|VISIBLE_FILL_CSS|isA11yOverlayName/);
   });
+});
 
-  it('clickOnPage 在 name 不可用时把 css 放在 role 前面，且不 getByRole(presentation)', () => {
-    const here = dirname(fileURLToPath(import.meta.url));
-    const src = readFileSync(join(here, '../src/cdp/targets.ts'), 'utf8');
-    const fn = src.slice(src.indexOf('export async function clickOnPage'), src.indexOf('export async function fillOnPage'));
-    expect(fn.indexOf('if (l.css)')).toBeGreaterThan(-1);
-    expect(fn.indexOf('if (l.css)')).toBeLessThan(fn.indexOf('roleOk && text'));
-    expect(fn).toMatch(/isNonActionableRole/);
-    expect(fn).not.toMatch(/getByRole\(\s*['"]presentation['"]/);
+describe('旧录制的点击目标身份', () => {
+  const help = 'The editor is not accessible. To enable screen reader optimized mode, use Shift+Alt+F1';
+  async function buttons() {
+    const desk = new ContextFixture();
+    onTestFinished(async () => {
+      try { await desk.stop(); }
+      finally { vi.restoreAllMocks(); vi.unstubAllGlobals(); }
+    });
+    await desk.start();
+    desk.adapter.selectTarget(desk.mainId);
+    const doc = desk.a.window.document as Document;
+    doc.body.insertAdjacentHTML('afterbegin', `
+      <button id="other" style="position:fixed;left:200px;top:10px;width:160px;height:32px">Archive</button>
+      <span role="presentation" id="icon" style="position:fixed;left:400px;top:10px;width:32px;height:32px">★</span>
+      <span role="none" id="mark" style="position:fixed;left:450px;top:10px;width:32px;height:32px">●</span>`);
+    const actions: string[] = [];
+    for (const type of ['mousedown', 'click']) {
+      doc.addEventListener(type, event => actions.push(type + ':' + (event.target as Element).id), true);
+    }
+    return { desk, doc, actions };
+  }
+
+  it.each(['button', 'presentation', 'none'])('名称是辅助说明且旧角色为 %s 时，仅点击 CSS 指定的第二个按钮', async role => {
+    const { desk, actions } = await buttons();
+    const locator = sanitizeLocator({ css: '#manage', role, name: help });
+    expect(locator?.css).toBe('#manage');
+    expect(locator?.name).toBeUndefined();
+    expect(locator?.role).toBe(role === 'button' ? 'button' : undefined);
+    const recorder = new Recorder();
+    recorder.record({ type: 'click', target: desk.mainId, locator });
+    const draft = recorder.buildScript({ name: 'Actions' });
+    expect(draft.steps).toMatchObject([{ type: 'click', source: 'recorded', locator }]);
+    expect(await desk.session.playback(draft)).toMatchObject({ ok: true });
+    expect(actions).toEqual(['mousedown:manage', 'click:manage']);
+    expect(desk.counts()).toEqual({ A: 1, B: 0 });
+  });
+
+  it.each(['名称冲突', '显式指定了不匹配的辅助说明', '目标消失'])('%s时不得改点相邻的同类按钮', async fault => {
+    const { desk, doc, actions } = await buttons();
+    if (fault === '目标消失') doc.getElementById('manage')!.remove();
+    const name = fault === '名称冲突' ? 'Archive' : fault === '目标消失' ? undefined : help;
+    await expect(desk.adapter.click({ css: '#manage', role: 'button', name })).rejects.toThrow(/点击|目标|匹配|定位|not found|conflict/i);
+    expect(actions).toEqual([]);
+    expect(desk.counts()).toEqual({ A: 0, B: 0 });
   });
 });

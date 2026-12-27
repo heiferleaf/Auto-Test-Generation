@@ -12,6 +12,17 @@ export const DISCLOSURE_SUMMARY_SOURCE = `
     && el.parentElement?.namespaceURI === el.namespaceURI && Element.prototype.matches.call(el, 'details > summary:first-of-type');
 `;
 
+/** A handler on a caption and the enclosing button's native submission can both take effect. */
+export const SUBMISSION_OWNER_SOURCE = `
+  const submissionOwner = node => {
+    for (; node; node = node.assignedSlot || node.parentElement || node.getRootNode().host) {
+      if (node.localName === 'button') return node.type === 'submit' ? node : null;
+      if (node.localName === 'input') return node.type === 'submit' || node.type === 'image' ? node : null;
+    }
+    return null;
+  };
+`;
+
 /** Read native click slots in a renderer without invoking application-defined accessors. */
 export const CLICK_HANDLER_SOURCE = `
   const clickHandlerReaders = [];
@@ -33,17 +44,31 @@ export const CLICK_HANDLER_SOURCE = `
   };
 `;
 
-export const CLICK_SUBJECT_SOURCE = `
-  ${CLICK_HANDLER_SOURCE}
+/** Shared by discovery, hit testing and recording, including same-origin guest documents. */
+export const DECLARED_CONTROL_SOURCE = `
   ${ACTION_ROLES_SOURCE}
   ${DISCLOSURE_SUMMARY_SOURCE}
-  const independent = 'button,a[href],input,select,textarea,label,[contenteditable]:not([contenteditable="false"])';
-  const independentAction = node => {
-    const role = (node.getAttribute('role') || '').toLowerCase();
-    const tabIndex = node.getAttribute('tabindex');
-    return Element.prototype.matches.call(node, independent) || isDisclosureSummary(node) || actionRoles.has(role)
-      || (tabIndex !== null && Number(tabIndex) >= 0) || hasClickHandler(node);
+  const focusIndexOf = node => {
+    const value = Element.prototype.getAttribute.call(node, 'tabindex');
+    return value === null || !value.trim() ? NaN : Number(value);
   };
+  const declaresControl = node => {
+    if (Element.prototype.matches.call(node,
+      'button,a[href],input,select,textarea,[contenteditable=""],[contenteditable=true i],[contenteditable=plaintext-only i]')) return true;
+    const role = Element.prototype.getAttribute.call(node, 'role');
+    if ((role && actionRoles.has(role.toLowerCase())) || isDisclosureSummary(node)) return true;
+    // Roving focus gives non-current entries a negative index. A reading
+    // surface with only a tab stop is not by itself an advertised control.
+    return Number.isInteger(focusIndexOf(node))
+      && Element.prototype.matches.call(node, '[aria-label]:not([aria-label=""]),[aria-labelledby]:not([aria-labelledby=""]),[title]:not([title=""])');
+  };
+`;
+
+export const CLICK_SUBJECT_SOURCE = `
+  ${CLICK_HANDLER_SOURCE}
+  ${DECLARED_CONTROL_SOURCE}
+  const independentAction = node => declaresControl(node) || node.localName === 'label'
+    || focusIndexOf(node) >= 0 || hasClickHandler(node);
   const composedParent = node => node.assignedSlot || node.parentElement || node.getRootNode().host;
 `;
 
@@ -68,7 +93,7 @@ function ownedClickPointSource(requireCardHandler: boolean): string {
   ${requireCardHandler ? "if (!hasClickHandler(el)) throw new Error('CLICK: 卡片点击处理已失效');" : ''}
   if (!el.isConnected || Element.prototype.matches.call(el, ':disabled')) throw new Error('CLICK: 目标已脱离或已禁用');
   for (let node = el; node; node = composedParent(node)) {
-    if (node.hasAttribute('inert') || node.getAttribute('aria-disabled')?.toLowerCase() === 'true') throw new Error('CLICK: 目标已禁用');
+    if (Element.prototype.matches.call(node, '[inert],[aria-disabled="true" i]')) throw new Error('CLICK: 目标已禁用');
     // Transparent elements can still receive real pointer events after hover.
     if (getComputedStyle(node).opacity === '0') throw new Error('CLICK: 目标已不可见');
   }
@@ -89,7 +114,7 @@ function ownedClickPointSource(requireCardHandler: boolean): string {
     for (let node = hit; node; node = composedParent(node)) {
       if (node === el) return true;
       // A list may delegate different operations to separately addressable descendants.
-      if (independentAction(node) || node.hasAttribute('data-testid') || node.hasAttribute('data-action')) return false;
+      if (independentAction(node) || Element.prototype.matches.call(node, '[data-testid],[data-action]')) return false;
     }
     return false;
   };

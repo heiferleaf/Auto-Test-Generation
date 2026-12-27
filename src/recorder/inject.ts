@@ -9,7 +9,7 @@
 
 import type { Locator } from '../types/step';
 import { ELEMENT_NAME_SOURCE, elementOperationSource } from '../cdp/dom-query';
-import { ACTION_ROLES_SOURCE, CLICK_HANDLER_SOURCE, DISCLOSURE_SUMMARY_SOURCE } from '../cdp/click-handler';
+import { CLICK_HANDLER_SOURCE, SUBMISSION_OWNER_SOURCE, DECLARED_CONTROL_SOURCE } from '../cdp/click-handler';
 
 /** 无障碍/帮助文案不能当 locator.name：过长、或像屏幕阅读器说明。不是某款 App 的词表。 */
 export function isNonActionableName(name?: string | null): boolean {
@@ -45,10 +45,13 @@ export function isNonActionableRole(role?: string | null): boolean {
 export function sanitizeLocator(loc?: Locator): Locator | undefined {
   if (!loc) return loc;
   const out: Locator = { ...loc };
-  const cleaned = actionableName(out.name);
+  // Exact clues identify the recorded object. Abbreviating a caption or
+  // stripping its parenthesized suffix can redirect the step after a refresh.
+  const clean = (value?: string) => out.textExact && value?.trim() ? value : actionableName(value);
+  const cleaned = clean(out.name);
   if (cleaned) out.name = cleaned;
   else delete out.name;
-  const cleanedText = actionableName(out.text);
+  const cleanedText = clean(out.text);
   if (cleanedText) out.text = cleanedText;
   else delete out.text;
   // 回放不得走 getByRole('presentation')：有 css/testId 时丢掉装饰 role，让解析走 css。
@@ -78,14 +81,13 @@ export function asPlaywrightExpression(source: string): string {
  */
 const ATG_LOCATOR_HELPERS = `(() => {
   ${CLICK_HANDLER_SOURCE}
-  ${ACTION_ROLES_SOURCE}
-  ${DISCLOSURE_SUMMARY_SOURCE}
+  ${DECLARED_CONTROL_SOURCE}
   ${ELEMENT_NAME_SOURCE}
   // 每次注入都覆盖：旧会话若把任意 role（含 presentation）当成可交互，必须被新规则换掉。
   window.__atgActionable = (el) => {
     if (!el || el.nodeType !== 1) return false;
-    if (el.getAttribute('aria-hidden') === 'true') return false;
-    if (el.hasAttribute('inert')) return false;
+    if (attrOf(el, 'aria-hidden') === 'true') return false;
+    if (attrOf(el, 'inert') !== null) return false;
     try {
       const r = el.getBoundingClientRect();
       if (r && (r.width === 0 || r.height === 0)) return false;
@@ -98,24 +100,17 @@ const ATG_LOCATOR_HELPERS = `(() => {
     if (t === 'INPUT') return !/^(button|submit|reset|image|checkbox|radio|file|range|color|hidden)$/i.test(el.type || 'text');
     if (t === 'TEXTAREA') return true;
     if (el.isContentEditable) return true;
-    const ce = el.getAttribute('contenteditable');
+    const ce = attrOf(el, 'contenteditable');
     if (ce === '' || ce === 'true') return true;
-    const role = (el.getAttribute('role') || '').toLowerCase();
+    const role = (attrOf(el, 'role') || '').toLowerCase();
     return role === 'textbox' || role === 'searchbox' || role === 'combobox';
   };
   window.__atgInteractive = (el, includeClickHandler = true) => {
     if (!el || el.nodeType !== 1) return false;
-    const t = el.tagName;
-    if (t === 'BUTTON' || t === 'A' || t === 'INPUT' || t === 'SELECT' || t === 'TEXTAREA') return true;
-    if (isDisclosureSummary(el)) return true;
-    if (el.isContentEditable) return true;
-    const ce = el.getAttribute('contenteditable');
-    if (ce === '' || ce === 'true') return true;
-    const role = (el.getAttribute('role') || '').toLowerCase();
+    if (el.tagName === 'A' || el.isContentEditable || declaresControl(el)) return true;
+    const role = (Element.prototype.getAttribute.call(el, 'role') || '').toLowerCase();
     if (role === 'presentation' || role === 'none' || role === 'generic') return false;
-    if (actionRoles.has(role)) return true;
-    const ti = el.getAttribute('tabindex');
-    if (ti !== null && Number(ti) >= 0) return true;
+    if (focusIndexOf(el) >= 0) return true;
     return includeClickHandler && hasClickHandler(el) && window.__atgActionable(el);
   };
   window.__atgCssPath = (el, scopeAction) => {
@@ -183,9 +178,9 @@ const ATG_LOCATOR_HELPERS = `(() => {
       if (!t || window.__atgIsHelpName(t)) return undefined;
       return t;
     };
-    const own = clean(node.getAttribute('aria-label') || node.getAttribute('name') || node.getAttribute('data-testid'));
+    const own = clean(attrOf(node, 'aria-label') || attrOf(node, 'name') || attrOf(node, 'data-testid'));
     if (own) return own;
-    const ownTitle = clean(node.getAttribute('title'));
+    const ownTitle = clean(attrOf(node, 'title'));
     // 可填充节点不向下取文本：输入框里的文本是数据不是名字，跟着内容取名会让
     // 同一框的连续输入拿不到同一个 locator，宿主侧的连续 fill 合并因此失效。
     // 菜单项/图标按钮等不可填充节点仍要向下取，那才是 label 挂错位置的主战场。
@@ -193,11 +188,11 @@ const ATG_LOCATOR_HELPERS = `(() => {
       const kids = node.children || [];
       for (let i = 0; i < kids.length; i++) {
         const k = kids[i];
-        if (k.getAttribute('aria-hidden') === 'true') continue;
+        if (attrOf(k, 'aria-hidden') === 'true') continue;
         let t = '';
         try { t = (k.innerText || k.textContent || '').trim(); } catch (_) { t = (k.textContent || '').trim(); }
         // 确定性：多个子元素时取第一个非空可见文本。
-        const kid = clean(t) || clean(k.getAttribute('aria-label') || k.getAttribute('title'));
+        const kid = clean(t) || clean(attrOf(k, 'aria-label') || attrOf(k, 'title'));
         if (kid) return kid.slice(0, 40);
       }
     }
@@ -210,21 +205,44 @@ const ATG_LOCATOR_HELPERS = `(() => {
     if (node.localName === 'select') {
       return {
         name: nameOf(node)?.trim() || undefined,
-        testId: node.getAttribute('data-testid') || undefined,
+        testId: attrOf(node, 'data-testid') || undefined,
         css: window.__atgCssPath(node, scopeAction) || undefined,
       };
     }
     // A labelled toolbar or tablist describes the group. A native button owns its own action.
     const inputButton = hasInputButtonCaption(node);
     const nativeButton = scopeAction && inheritName && (node.localName === 'button' || inputButton);
+    // An indexed input can be a submit button one day and a text field the next. Preserve action identity.
+    const roleAttr = attrOf(node, 'role') || (nativeButton && inputButton ? 'button' : undefined);
+    const roleLc = (roleAttr || '').toLowerCase();
+    const fillable = window.__atgFillable(node);
+    const path = window.__atgCssPath(node, scopeAction);
+    const css = path && nativeButton && inputButton ? path + '[type="' + node.type + '" i]' : path || undefined;
+    const testId = attrOf(node, 'data-testid') || undefined;
+    // A command's own label takes precedence over abbreviated text from
+    // its children. Tab order does not determine the identity of a button.
+    const explicit = Element.prototype.matches.call(node, '[aria-labelledby],[aria-label],[title]');
+    const focusable = Number.isInteger(focusIndexOf(node));
+    if (scopeAction && !fillable && roleLc !== 'presentation' && roleLc !== 'none'
+        && (explicit || nativeButton || roleLc === 'button'
+          || (focusable && (!roleOf(node) || roleLc === 'generic' || actionRoles.has(roleLc))))) {
+      const label = nameOf(node);
+      const caption = textOf(node).trim();
+      if (label || caption) return {
+        ...(roleAttr && roleLc !== 'generic' ? { role: roleAttr } : {}),
+        css, testId,
+        ...(label ? { name: label } : { text: caption }),
+        textExact: true,
+      };
+    }
     let named = inheritName && !nativeButton ? window.__atgNameFromBelow(node) : undefined;
     let cur = node, depth = 0;
     while (!named && cur && cur.nodeType === 1 && depth < 8) {
-      if (cur.getAttribute('aria-hidden') === 'true' || cur.hasAttribute('inert')) {
+      if (attrOf(cur, 'aria-hidden') === 'true' || attrOf(cur, 'inert') !== null) {
         cur = cur.parentElement; depth++; continue;
       }
       const cand = nativeButton ? nameOf(node) :
-        cur.getAttribute('aria-label') || cur.getAttribute('name') || (inheritName ? cur.getAttribute('data-testid') : undefined);
+        attrOf(cur, 'aria-label') || attrOf(cur, 'name') || (inheritName ? attrOf(cur, 'data-testid') : undefined);
       if (cand && !window.__atgIsHelpName(cand.split(/\\r?\\n/)[0].trim())) {
         named = cand.split(/\\r?\\n/)[0].trim().replace(/\\s*\\((?:Ctrl|Control|Shift|Alt|Cmd|Meta)[^)]*\\)\\s*$/i, '').trim() || cand.split(/\\r?\\n/)[0].trim();
         break;
@@ -232,18 +250,10 @@ const ATG_LOCATOR_HELPERS = `(() => {
       if (!inheritName || nativeButton) break;
       cur = cur.parentElement; depth++;
     }
-    // An indexed input can be a submit button one day and a text field the next. Preserve action identity.
-    const roleAttr = node.getAttribute('role') || (nativeButton && inputButton ? 'button' : undefined);
-    const roleLc = (roleAttr || '').toLowerCase();
-    const fillable = window.__atgFillable(node);
     const name = named || (!inheritName || fillable || nativeButton ? undefined : ((node.textContent || '').trim().slice(0, 40) || undefined));
-    const css = window.__atgCssPath(node, scopeAction);
     const loc = {
       role: (roleLc === 'presentation' || roleLc === 'none') ? undefined : roleAttr,
-      name,
-      testId: node.getAttribute('data-testid') || undefined,
-      // Two identically named form actions can submit or reset. Preserve the native action in ordinary CSS.
-      css: css && nativeButton && inputButton ? css + '[type="' + node.type + '" i]' : css || undefined,
+      name, testId, css,
     };
     if (!inheritName && !name && !loc.testId && !fillable) {
       const caption = scopeAction ? (node.innerText || node.textContent) : node.textContent;

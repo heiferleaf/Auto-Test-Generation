@@ -4,7 +4,7 @@ import type { Locator } from '../types/step';
 import { EDIT_CONTEXT_VISUAL_OWNER_SOURCE } from './edit-context-visual-owner';
 import { TEXT_LIMIT } from './text-observation';
 import { NATIVE_OBSERVATION_TEXT, RENDERED_TEXT_SOURCE } from './rendered-text';
-import { CLICK_HANDLER_SOURCE, CLICK_SUBJECT_SOURCE, DISCLOSURE_SUMMARY_SOURCE } from './click-handler';
+import { CLICK_HANDLER_SOURCE, SUBMISSION_OWNER_SOURCE, CLICK_SUBJECT_SOURCE, DECLARED_CONTROL_SOURCE, DISCLOSURE_SUMMARY_SOURCE } from './click-handler';
 
 /** Follow only the recorder's tag-and-index child paths when native CSS stops at a shadow host. */
 export const RECORDED_SHADOW_PATH_SOURCE = `
@@ -115,6 +115,9 @@ export function cssCandidatesSource(collectRoots: boolean): string {
 
 // Recording and observation run in separate renderer calls and must agree on a button's own name.
 const NAME_HELPERS = String.raw`
+  // A named field can shadow form.getAttribute. Custom elements may also
+  // implement accessors that a read-only scan must not invoke.
+  const attrOf = (node, key) => Element.prototype.getAttribute.call(node, key);
   const indexLabels = roots => {
     // Resolve each native label once instead of searching all labels for every control.
     const labelsByControl = new Map();
@@ -128,13 +131,13 @@ const NAME_HELPERS = String.raw`
   };
   const hasInputButtonCaption = el => el.localName === 'input' && /^(button|submit|reset)$/.test(el.type);
   const roleOf = (el) => {
-    const explicit = el.getAttribute('role');
+    const explicit = attrOf(el, 'role');
     if (explicit) return explicit;
     const tag = el.tagName.toLowerCase();
     if (tag === 'button') return 'button';
-    if (tag === 'a' && el.hasAttribute('href')) return 'link';
+    if (tag === 'a' && attrOf(el, 'href') !== null) return 'link';
     if (tag === 'textarea') return 'textbox';
-    if (tag === 'select') return el.hasAttribute('multiple') ? 'listbox' : 'combobox';
+    if (tag === 'select') return attrOf(el, 'multiple') !== null ? 'listbox' : 'combobox';
     if (tag === 'option') return 'option';
     if (tag === 'input') {
       const type = (el.type || 'text').toLowerCase();
@@ -153,10 +156,10 @@ const NAME_HELPERS = String.raw`
   const labelText = (el, label) => {
     if (el.localName !== 'select') return textOf(label);
     if (label.closest('select, option, optgroup')) return '';
-    return label.querySelector('select') ? contentName(label, true) : textOf(label);
+    return label.querySelector('select') ? contentName(label, { omitSelects: true }) : textOf(label);
   };
   const referencedName = el => {
-    const labelled = el.getAttribute('aria-labelledby');
+    const labelled = attrOf(el, 'aria-labelledby');
     if (!labelled) return '';
     const scope = el.getRootNode();
     return labelled.split(/\s+/).map(id => {
@@ -166,36 +169,38 @@ const NAME_HELPERS = String.raw`
   };
   // A button's contents contribute text alternatives: a decorative icon can have visible text,
   // and an image can contribute its name without painting any text. Keep visible text independent.
-  const contentName = (control, omitSelects = false) => {
+  const contentName = (control, { omitSelects, skip, painted } = {}) => {
     const parts = [];
     const collect = node => {
       if (node.nodeType === Node.TEXT_NODE) { parts.push(node.data); return; }
-      if (node.nodeType !== Node.ELEMENT_NODE || Element.prototype.matches.call(node, '[aria-hidden="true"],[inert],script,style')) return;
+      if (node.nodeType !== Node.ELEMENT_NODE || skip?.(node)) return;
+      if (Element.prototype.matches.call(node, painted ? 'script,style' : '[aria-hidden="true"],[inert],script,style')) return;
       if (omitSelects && node.localName === 'select') return;
       const style = getComputedStyle(node);
       if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') return;
+      if (painted && style.opacity === '0') return;
       const spaced = style.display !== 'inline' || node.localName === 'br';
       if (spaced) parts.push(' ');
-      const authored = referencedName(node) || node.getAttribute('aria-label')?.trim();
+      const authored = !painted && (referencedName(node) || attrOf(node, 'aria-label')?.trim());
       if (authored) parts.push(authored);
-      else if (node.localName === 'img') parts.push(node.getAttribute('alt') ?? node.getAttribute('title') ?? '');
-      else if (node.localName === 'svg') parts.push(node.querySelector(':scope > title')?.textContent || '');
+      else if (!painted && node.localName === 'img') parts.push(attrOf(node, 'alt') ?? attrOf(node, 'title') ?? '');
+      else if (!painted && node.localName === 'svg') parts.push(node.querySelector(':scope > title')?.textContent || '');
       else {
         const before = parts.length;
         let children = node.shadowRoot?.childNodes || node.childNodes;
         if (node.localName === 'slot' && node.assignedNodes().length) children = node.assignedNodes();
         for (const child of children) collect(child);
-        if (parts.length === before) parts.push(node.getAttribute('title') || '');
+        if (!painted && parts.length === before) parts.push(attrOf(node, 'title') || '');
       }
       if (spaced) parts.push(' ');
     };
-    for (const child of control.childNodes) collect(child);
+    for (const child of control.shadowRoot?.childNodes || control.childNodes) collect(child);
     return parts.join('').replace(/\s+/g, ' ').trim();
   };
-  const nameOf = (el, labelsByControl) => {
+  const nameOf = (el, labelsByControl, ownContent) => {
     const referenced = referencedName(el);
     if (referenced) return referenced;
-    const label = el.getAttribute('aria-label');
+    const label = attrOf(el, 'aria-label');
     const namedByContents = el.localName === 'button' || isDisclosureSummary(el);
     const inputButton = hasInputButtonCaption(el);
     if (label !== null && ((!namedByContents && !inputButton) || label.trim())) return label;
@@ -205,19 +210,19 @@ const NAME_HELPERS = String.raw`
       if (fromLabels || (!inputButton && el.localName !== 'select')) return fromLabels;
     }
     // An input action paints its explicit value as a caption. Editable fields can contain private data.
-    if (inputButton && el.hasAttribute('value')) return el.getAttribute('value').replace(/\s+/g, ' ').trim();
+    if (inputButton && attrOf(el, 'value') !== null) return attrOf(el, 'value').replace(/\s+/g, ' ').trim();
     // Native buttons and disclosure captions take their names from contents before the fallback title.
-    if (namedByContents) return contentName(el) || el.getAttribute('title') || '';
-    const explicit = el.getAttribute('alt') || el.getAttribute('title');
+    if (namedByContents) return contentName(el, ownContent) || attrOf(el, 'title') || '';
+    const explicit = attrOf(el, 'alt') || attrOf(el, 'title');
     if (explicit) return explicit;
     // A select's option list is not its name. Retain the form key used by older recordings
     // only when the control has no label, title or other accessible name.
     if (el.localName === 'select') {
-      const key = el.getAttribute('name') || el.getAttribute('data-testid');
+      const key = attrOf(el, 'name') || attrOf(el, 'data-testid');
       return key || '';
     }
     // Text on html/body/container ancestors is not their accessible name.
-    return roleOf(el) ? textOf(el).trim() : '';
+    return roleOf(el) ? (ownContent?.text ?? textOf(el)).trim() : '';
   };
 `;
 
@@ -243,9 +248,9 @@ const VISIBILITY_SOURCE = String.raw`
       const known = cache?.get(node);
       if (known !== undefined) { visible = known; break; }
       visited?.push(node);
-      const hidden = requireRenderedContent ? node.hasAttribute('hidden') : node.hidden;
-      const ariaHidden = node.getAttribute('aria-hidden');
-      if (hidden || node.hasAttribute('inert') || (requireRenderedContent ? ariaHidden?.toLowerCase() : ariaHidden) === 'true') {
+      const hidden = requireRenderedContent ? attrOf(node, 'hidden') !== null : node.hidden;
+      const ariaHidden = attrOf(node, 'aria-hidden');
+      if (hidden || attrOf(node, 'inert') !== null || (requireRenderedContent ? ariaHidden?.toLowerCase() : ariaHidden) === 'true') {
         visible = false;
         break;
       }
@@ -272,8 +277,21 @@ const READ_HELPERS = String.raw`
   ${ELEMENT_NAME_SOURCE}
   const modal = (${MODAL_SCOPE_SOURCE})(document);
   // Native matching includes inherited fieldset state and the first legend exception.
-  const enabledOf = (el) => modal.allows(el) && !Element.prototype.matches.call(el, ':disabled')
-    && el.getAttribute('aria-disabled')?.toLowerCase() !== 'true';
+  const disabledByContainer = new Map();
+  const enabledOf = el => {
+    if (!modal.allows(el) || Element.prototype.matches.call(el, ':disabled')) return false;
+    // Native fieldset and legend exceptions are covered by :disabled above.
+    // Inert and ARIA-disabled can also belong to an ancestor across a slot.
+    const visited = [];
+    let disabled = false;
+    for (let node = el; node; node = node.assignedSlot || node.parentElement || node.getRootNode().host) {
+      if (disabledByContainer.has(node)) { disabled = disabledByContainer.get(node); break; }
+      visited.push(node);
+      if (Element.prototype.matches.call(node, '[inert],[aria-disabled="true" i]')) { disabled = true; break; }
+    }
+    for (const node of visited) disabledByContainer.set(node, disabled);
+    return !disabled;
+  };
   ${VISIBILITY_SOURCE}
 `;
 
@@ -317,24 +335,25 @@ function recordedButtonCandidatesSource(locator: Locator, visibleOnly: boolean):
   const areaPath = indexed > 0 && (locator.name || locator.testId) ? parts.slice(0, indexed).join(' > ') : '';
   if (indexed >= 0) parts[indexed] = parts[indexed].split(':')[0];
   return `() => {
-    // Recording keeps the first line and drops a trailing keyboard shortcut. Keep that exact short name here too.
+    // Older recordings kept just the first line and dropped a trailing shortcut.
     const shortName = raw => {
       const line = (raw || '').split(/\\r?\\n/)[0].trim();
       return line.replace(/\\s*\\((?:Ctrl|Control|Shift|Alt|Cmd|Meta|⌘)[^)]*\\)\\s*$/i, '').trim() || line;
     };
     const matchesName = node => {
       if (!loc.name) return true;
+      if (loc.textExact) return nameOf(node) === loc.name;
       const name = shortName(nameOf(node));
       if (!name) {
         // Old recordings could carry only a form key or the test id as their name.
-        return shortName(node.getAttribute('name')) === loc.name || (loc.testId && loc.name === loc.testId);
+        return shortName(attrOf(node, 'name')) === loc.name || (loc.testId && loc.name === loc.testId);
       }
       if (name === loc.name) return true;
       // A legacy contents-based name was capped at 40 characters. Never truncate an explicit label to match.
-      if (node.hasAttribute('aria-labelledby') || node.hasAttribute('aria-label') || node.labels?.length) return false;
+      if (attrOf(node, 'aria-labelledby') !== null || attrOf(node, 'aria-label') !== null || node.labels?.length) return false;
       return name.length > 40 && shortName(name.slice(0, 40)) === loc.name;
     };
-    const matchesButton = node => roleOf(node) === 'button' && (!loc.testId || node.getAttribute('data-testid') === loc.testId)
+    const matchesButton = node => roleOf(node) === 'button' && (!loc.testId || attrOf(node, 'data-testid') === loc.testId)
       && ${inputType ? `(node.localName === 'input' && node.type === ${JSON.stringify(inputType)})` : 'true'}
       && matchesName(node);
     const positioned = cssCandidates(${JSON.stringify(path)}).filter(matchesButton);
@@ -396,12 +415,12 @@ function identityMatcherSource(exact: boolean, observation = false, renderedCont
     ${renderedControl ? 'const visibleControl = visibilityForPass(true), controlLabels = loc.name && indexLabels(roots);' : ''}
     const matchesIdentity = node => matchesClues(node, loc);
     const matchesClues = (node, loc) => {
-      if (loc.testId !== undefined && node.getAttribute('data-testid') !== loc.testId) return false;
+      if (loc.testId !== undefined && attrOf(node, 'data-testid') !== loc.testId) return false;
       if (loc.role !== undefined && roleOf(node) !== loc.role) return false;
       if (loc.name !== undefined) {
         const name = nameOf(node${renderedControl ? ', controlLabels' : ''});
         if (useFormName && name) return false;
-        if (!matchText(useFormName ? node.getAttribute('name') || '' : name, loc.name)) return false;
+        if (!matchText(useFormName ? attrOf(node, 'name') || '' : name, loc.name)) return false;
       }
       ${renderedControl ? 'if (!visibleControl(node)) return false;' : ''}
       ${observation ? 'if (!visibleRegion(node)) return false;' : ''}
@@ -413,30 +432,41 @@ function identityMatcherSource(exact: boolean, observation = false, renderedCont
 
 // A path can land on an icon inside the command. Use the same action boundaries as pointer hit testing.
 const CHECK_PATH_COMMAND = `
+  ${SUBMISSION_OWNER_SOURCE}
   let command = subject;
   for (let node = subject; node; node = composedParent(node)) {
-    if (independentAction(node) || node.hasAttribute('data-action')) { command = node; break; }
+    if (independentAction(node) || attrOf(node, 'data-action') !== null) { command = node; break; }
   }
   // An input action paints its value even when an ARIA label supplies a different name.
   // Only button values are action metadata. Never sample an editable field's current contents.
   const button = command.localName === 'button' || hasInputButtonCaption(command);
-  const submit = (button && command.type === 'submit') || (command.localName === 'input' && command.type === 'image');
-  const form = submit ? command.form : null;
+  const submitter = submissionOwner(command);
+  const form = submitter?.form ?? null;
   const labelControl = command.localName === 'label' ? command.control : null;
-  const destination = key => command.getAttribute('form' + key) ?? (form && Element.prototype.getAttribute.call(form, key));
+  const destination = key => attrOf(submitter, 'form' + key) ?? (form && attrOf(form, key));
   // When an exact child caption identifies a row, adjacent metadata may disappear on hover.
   // Its caption and the owning command's explicit name, destination and identity must still agree.
   const fragment = context.exactCaption && command !== subject;
-  const label = fragment ? [referencedName(command), command.getAttribute('aria-label'),
-    command.getAttribute('title'), nameOf(subject)] : nameOf(command);
-  const meaning = JSON.stringify([roleOf(command), label, textOf(fragment ? subject : command),
-    command.getAttribute('type'), command.getAttribute('href'), command.getAttribute('data-action'),
-    button && command.getAttribute('value'),
-    submit && [command.getAttribute('name'), destination('action'), destination('method'), destination('target')]]);
-  if (context.command && (context.command !== command || context.form !== form || context.labelControl !== labelControl || context.meaning !== meaning)) {
+  // A newly revealed child action owns its caption and its hit area. The parent
+  // command must keep both its own visible text and its accessible name.
+  // A bare tab stop can still hold this command's caption. It is not
+  // evidence of a separate action, even though it can receive focus.
+  const skip = node => declaresControl(node) || hasClickHandler(node)
+    || node.localName === 'label' || attrOf(node, 'data-action') !== null;
+  const text = fragment ? textOf(subject) : contentName(command, { skip, painted: true });
+  const label = fragment ? [referencedName(command), attrOf(command, 'aria-label'),
+    attrOf(command, 'title'), nameOf(subject)] : nameOf(command, undefined, { skip, text });
+  const meaning = JSON.stringify([roleOf(command), label, text,
+    attrOf(command, 'type'), attrOf(command, 'href'), attrOf(command, 'data-action'),
+    button && attrOf(command, 'value'),
+    submitter && [attrOf(submitter, 'name'), attrOf(submitter, 'value'),
+      destination('action'), destination('method'), destination('target'), destination('enctype'),
+      attrOf(submitter, 'formnovalidate') !== null || (form && attrOf(form, 'novalidate') !== null)]]);
+  if (context.command && (context.command !== command || context.submitter !== submitter
+      || context.form !== form || context.labelControl !== labelControl || context.meaning !== meaning)) {
     throw new Error('CLICK: 定位所指的操作对象或含义已变化');
   }
-  Object.assign(context, { command, form, labelControl, meaning });
+  Object.assign(context, { command, submitter, form, labelControl, meaning });
 `;
 
 /** Body shared by pointer operations that resolve a structural path in the renderer. */
@@ -471,6 +501,10 @@ export function hoverSubjectReader(locator: Locator): string {
   return `(() => { const context = {}; return () => ${lookup}; })()`;
 }
 
+// Superset of the subjects that roleOf/nameOf can identify. All sources of
+// a name must compete in one scan, including after hover and before input.
+export const namedSubjects = 'button,a[href],input,select,textarea,option,summary,[role],[aria-label],[aria-labelledby],[title],[alt]';
+
 /** Playwright supplies a structural candidate set. Recheck all business clues even after it shrinks to one. */
 export function visibleSubjectSource(identity?: Locator, action: 'CLICK' | 'FILL' = 'CLICK'): string {
   const checkCommand = action === 'CLICK';
@@ -485,7 +519,7 @@ export function visibleSubjectSource(identity?: Locator, action: 'CLICK' | 'FILL
       const otherClues = { ...loc, name: undefined };
       const matchesRecordedName = node => {
         if (!matchesClues(node, otherClues) || nameOf(node)) return false;
-        const key = node.getAttribute('name') || loc.testId;
+        const key = attrOf(node, 'name') || loc.testId;
         if (key) return key === loc.name;
         return ${action === 'CLICK' ? 'hasClickHandler(node) && textOf(node).trim().startsWith(loc.name)' : 'false'};
       };
@@ -536,7 +570,7 @@ export function componentClickSource(locator: Locator): string {
     if (!matches.length) modal.require(candidates[0]);
     if (matches.length > 1) throw new Error('LOCATOR_AMBIGUOUS: CSS 匹配多个元素');
     const el = matches[0];
-    if (!el || el.getAttribute('aria-hidden') === 'true' || el.hasAttribute('inert')) throw new Error('CLICK: 未找到可操作的元素');
+    if (!el || attrOf(el, 'aria-hidden') === 'true' || attrOf(el, 'inert') !== null) throw new Error('CLICK: 未找到可操作的元素');
     return el;
   }`;
 }
@@ -792,7 +826,7 @@ export function readElementSource(locator: Locator): string {
     const rect = visual.rect;
     return {
       role: roleOf(el), name: nameOf(el), text: textOf(el), tag: el.tagName.toLowerCase(),
-      testId: el.getAttribute('data-testid') || undefined,
+      testId: attrOf(el, 'data-testid') || undefined,
       enabled: enabledOf(el), visible: visual.visible,
       rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height }
     };
@@ -817,13 +851,13 @@ export const SNAPSHOT_COLLECT = `(() => {
     const end = text.codePointAt(limit - 1) > 0xffff ? limit - 1 : limit;
     return text.slice(0, end);
   };
-  const selector = 'a,button,input,select,textarea,[role],[data-testid],[contenteditable="true"],[contenteditable=""]';
   ${CLICK_HANDLER_SOURCE}
-  ${DISCLOSURE_SUMMARY_SOURCE}
+  ${DECLARED_CONTROL_SOURCE}
   const candidatesByRoot = new Map();
   ${collectRootsSource(`
-    // A callable DOM handler identifies a candidate, without inventing a semantic role or probing its action.
-    if (Element.prototype.matches.call(el, selector) || isDisclosureSummary(el) || hasClickHandler(el)) {
+    // Retain observation anchors even if they are read-only. A delegated
+    // control need not have its own handler or a fabricated button role.
+    if (Element.prototype.matches.call(el, 'a,[role],[data-testid]') || declaresControl(el) || hasClickHandler(el)) {
       if (!candidatesByRoot.has(roots[i])) candidatesByRoot.set(roots[i], []);
       candidatesByRoot.get(roots[i]).push(el);
     }
@@ -841,7 +875,7 @@ export const SNAPSHOT_COLLECT = `(() => {
         role: roleOf(el), name: nameOf(el, labelsByControl) || undefined,
         // Empty rendered text can be intentional. textContent would expose scripts and hidden drafts.
         text: textPreview(textOf(el).trim()),
-        tag: el.tagName.toLowerCase(), testId: el.getAttribute('data-testid') || undefined,
+        tag: el.tagName.toLowerCase(), testId: attrOf(el, 'data-testid') || undefined,
         enabled: enabledOf(el), visible: !!owner || snapshotVisible(el, rect),
         rect: { x: box.left, y: box.top, width: box.width, height: box.height },
       });
@@ -851,7 +885,7 @@ export const SNAPSHOT_COLLECT = `(() => {
 
   function snapshotVisible(el, rect) {
     if (rect.width <= 0 || rect.height <= 0) return false;
-    if (el.getAttribute('aria-hidden') === 'true' || el.hasAttribute('inert')) return false;
+    if (attrOf(el, 'aria-hidden') === 'true' || attrOf(el, 'inert') !== null) return false;
     if (typeof el.checkVisibility === 'function') {
       try { return el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }); }
       catch (_) { return true; }

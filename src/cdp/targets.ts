@@ -9,7 +9,7 @@ import type { WebSocket as WsType } from 'ws';
 import type { Locator } from '../types/step';
 import { isNonActionableName, isNonActionableRole } from '../recorder/inject';
 import { acquireClickSubject, CARD_CLICK_POINT_SOURCE, CLICK_HANDLER_SOURCE, DISCLOSURE_OWNER, ELEMENT_CLICK_POINT_SOURCE, hoverOwnedPoint, UnconfirmedClickError, type ClickPoint } from './click-handler';
-import { COMMAND_GUARD, hasScopedExactText, visibleSubjectSource, componentClickSource, elementOperationSource, exactClickOperationSource, hasExactClickSubject, hasRecordedButtonPosition, hoverSubjectReader } from './dom-query';
+import { COMMAND_GUARD, hasScopedExactText, visibleSubjectSource, componentClickSource, elementOperationSource, exactClickOperationSource, hasExactClickSubject, hasRecordedButtonPosition, hoverSubjectReader, namedSubjects } from './dom-query';
 import { discoverEmbeddedFrames } from './embedded-frames';
 import { editContextSelectionSource, fillPinnedDraft, fillPinnedField, type EditContextSelection } from './draft-fill';
 import { topLevelHitPoint } from './frame-hit-point';
@@ -563,11 +563,19 @@ async function resolveClickOnPage(page: Page | Frame, loc: Locator): Promise<{ l
     const clues = { ...l, role: l.role || undefined, name: l.name || undefined };
     return { scope: actionScope(page, l), kind: 'named', match: visibleSubjectSource(clues) };
   }
+  if (l.name && l.textExact && !l.text && !isNonActionableRole(l.role)) {
+    return { scope: page.locator(namedSubjects), kind: 'named', match: visibleSubjectSource(l) };
+  }
   if (roleOk && !l.css) {
     // The visible caption need not be the accessible name. Never replace a requested button
     // with a same-caption link, nor discard its text when an accessible name matches.
     const scope = resolveLocator(page, { role: l.role, name: l.name || undefined, textExact: l.textExact });
     return { scope, kind: 'named', match: visibleSubjectSource({ ...l, name: l.name || undefined }) };
+  }
+  // A focusable card can expose a title while its child only says "Open".
+  // The snapshot's explicit generic role is not a Playwright action role.
+  if (!l.css && l.name && l.role?.toLowerCase() === 'generic') {
+    return { scope: page.locator('[role="generic" i]'), kind: 'named', match: visibleSubjectSource(l) };
   }
   if (l.name && l.text && !l.css) {
     return { scope: page.getByText(l.text, { exact: l.textExact ?? false }), kind: 'named', match: visibleSubjectSource(l) };
@@ -728,7 +736,8 @@ export async function fillOnPage(page: Page | Frame, loc: Locator, value: string
   const namedEditor = (l.role === 'textbox' || l.role === 'searchbox' || l.role === 'combobox')
     && !!l.name && !l.css && !l.xpath && !l.testId && !l.text;
   // A name copied from a draft may be long. Dropping it here would allow a different field to receive the edit.
-  const nameOk = !!l.name && (namedEditor || !isNonActionableName(l.name));
+  const exactNameOnly = !l.role && !!l.name && l.textExact && !l.css && !l.xpath && !l.testId && !l.text;
+  const nameOk = !!l.name && !exactNameOnly && (namedEditor || !isNonActionableName(l.name));
   if (roleOk) {
     identities.push(page.getByRole(l.role as Parameters<Page['getByRole']>[0], {
       ...(nameOk ? { name: l.name, exact: l.textExact ?? false } : {}),
@@ -736,10 +745,10 @@ export async function fillOnPage(page: Page | Frame, loc: Locator, value: string
   } else if (nameOk) identities.push(page.getByLabel(l.name!, { exact: l.textExact ?? false }));
   if (l.text) identities.push(page.getByText(l.text, { exact: l.textExact ?? false }));
   const structural = l.css || l.xpath;
-  const constrained = l.testId || (structural && (roleOk || l.name || l.text || (l.css && l.xpath)));
+  const constrained = exactNameOnly || l.testId || (structural && (roleOk || l.name || l.text || (l.css && l.xpath)));
   // Only an unconstrained selector may resolve several descendants to one editing host.
   // Once a business identity is supplied there is no page-wide fallback.
-  const scope = structural || l.testId ? actionScope(page, l) : undefined;
+  const scope = exactNameOnly ? page.locator(namedSubjects) : structural || l.testId ? actionScope(page, l) : undefined;
   const match = constrained ? visibleSubjectSource({ ...l, role: l.role || undefined, name: l.name || undefined }, 'FILL') : undefined;
   // Visible text and the field's name describe the same editing host, never alternatives.
   const candidates = scope ? [scope] : identities.length > 1

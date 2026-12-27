@@ -18,7 +18,7 @@ export const RENDERED_TEXT_SOURCE = String.raw`
   // child also reports isContentEditable, and must not gain this exception.
   function isEditingHost(scope) {
     const editable = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'isContentEditable')?.get;
-    if (!(scope instanceof HTMLElement && scope.hasAttribute('contenteditable') && editable?.call(scope))) return false;
+    if (!(scope instanceof HTMLElement && Element.prototype.hasAttribute.call(scope, 'contenteditable') && editable?.call(scope))) return false;
     // A non-editable island ends the outer editor and can start a new host.
     return !(scope.parentElement instanceof HTMLElement && editable.call(scope.parentElement));
   }
@@ -31,8 +31,9 @@ export const RENDERED_TEXT_SOURCE = String.raw`
     // Read native editor state without invoking a custom element's editContext getter.
     const editContext = omitEditors && Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'editContext')?.get;
     const editable = omitEditors && Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'isContentEditable')?.get;
-    const excludedFromObservation = el => el.hasAttribute('hidden') || el.getAttribute('aria-hidden')?.toLowerCase() === 'true' ||
-      el.hasAttribute('inert') || ['input', 'textarea', 'select', 'option'].includes(el.localName) ||
+    const excludedFromObservation = el => Element.prototype.hasAttribute.call(el, 'hidden') ||
+      Element.prototype.getAttribute.call(el, 'aria-hidden')?.toLowerCase() === 'true' ||
+      Element.prototype.hasAttribute.call(el, 'inert') || ['input', 'textarea', 'select', 'option'].includes(el.localName) ||
       (el instanceof HTMLElement && (editContext?.call(el) ||
         (!checkInput && editable?.call(el))));
     const excludesText = (el, style) => el.localName === 'style' || el.localName === 'script' ||

@@ -1,6 +1,7 @@
 // A debugger target may expose several JavaScript worlds for the outer page
 // and for each of its same-origin frames. World creation order is not UI identity.
 import { parentPoint } from './frame-hit-point';
+import { DECLARED_CONTROL_SOURCE } from './click-handler';
 import { MODAL_SCOPE_SOURCE } from './modal-scope';
 
 // Do not follow window.parent: an embedding host may expose a message proxy there.
@@ -25,7 +26,7 @@ export const GUEST_FRAME_SOURCE = `(() => {
     const box = e.getBoundingClientRect();
     return box.width > 0 && box.height > 0;
   };
-  const controls = 'a[href],button,input,textarea,select,summary,[role=button],[role=textbox],[contenteditable=true]';
+  ${DECLARED_CONTROL_SOURCE}
   // The containing page and the child frames can both render their only controls in open roots.
   const hasContent = (doc, frames) => {
     if (!doc.documentElement) return false;
@@ -35,8 +36,8 @@ export const GUEST_FRAME_SOURCE = `(() => {
       for (let node; (node = walk.nextNode());) {
         if (node.nodeType === Node.ELEMENT_NODE) {
           if (node.shadowRoot) scopes.push(node.shadowRoot);
-          if (node.matches('iframe,frame')) frames.push(node);
-          else if (node.matches(controls) && visible(node)) return true;
+          if (Element.prototype.matches.call(node, 'iframe,frame')) frames.push(node);
+          else if (declaresControl(node) && visible(node)) return true;
         } else if (node.data.trim()) {
           const host = node.parentElement || node.getRootNode().host;
           if (host && !host.closest('script,style,noscript,template') && visible(host)) return true;
