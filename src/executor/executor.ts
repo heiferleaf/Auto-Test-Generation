@@ -7,6 +7,7 @@ import type { Assertion, Script, Step, Locator } from '../types/step';
 import { isLeafStep, isPureTimer } from '../types/step';
 import { runAssertion, runControlCondition, AssertionError } from './assert';
 import { invokeAction } from './actions';
+import { StepExecutionError } from './error-report';
 import { prepareScriptFiles } from './script-files';
 import type { AssertionContext } from '../vision/judge';
 import { currentRunTarget, withRootRun, withStepAttempt, withStepTarget } from '../session/run-context';
@@ -291,9 +292,7 @@ function recordFailure(state: ExecutionState, step: Step, phase: FailureSubject[
 function withStepContext(error: unknown, stepId: string): Error {
   if (error instanceof Error && typeof (error as { stepId?: unknown }).stepId === 'string') return error;
   const message = error instanceof Error ? error.message : String(error);
-  const wrapped = new Error(`step ${stepId} failed: ${message}`, { cause: error });
-  (wrapped as Error & { stepId: string }).stepId = stepId;
-  return wrapped;
+  return new StepExecutionError(stepId, message, error);
 }
 
 export { AssertionError };

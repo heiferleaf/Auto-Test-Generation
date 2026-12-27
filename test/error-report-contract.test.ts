@@ -19,6 +19,37 @@ describe('failure reasons survive without resubmitting an action', () => {
     expect(result).toMatchObject({ ok: false, failedStepId: 'save', error: expect.stringContaining('Save rejected') });
     expect(result.error).toContain('Backend quota exhausted'); expect(effects).toBe(1);
   });
+  it('keeps a long action failure once and leaves room for its underlying reason', async () => {
+    const adapter = new PlaywrightCdpAdapter(); prepareTransportConnection();
+    const heading = '订单 A17 保存回执未确认';
+    const detail = `${heading}\n${'等待结果区更新。'.repeat(560)}最后状态为处理中`;
+    const reason = '回执通道在响应前已关闭';
+    const click = vi.spyOn(adapter, 'click').mockRejectedValue(new Error(detail, { cause: new Error(reason) }));
+    const result = await runCli({ adapter, script });
+
+    expect(click).toHaveBeenCalledTimes(1);
+    expect(click.mock.calls[0][0]).toMatchObject({ testId: 'save' });
+    expect(result).toMatchObject({ ok: false, failedStepId: 'save', error: expect.any(String) });
+    const report = result.error!;
+    expect(report.length).toBeLessThanOrEqual(8000);
+    expect(report.includes(detail)).toBe(true);
+    // A truncated second copy still consumes the space needed for the root cause.
+    expect.soft(report.split(heading).length - 1).toBe(1);
+    expect(report.includes(reason)).toBe(true);
+  });
+  it('preserves distinct short reasons even when only the record identifier changes', async () => {
+    const adapter = new PlaywrightCdpAdapter(); prepareTransportConnection();
+    const outer = '保存冲突，无法更新记录 A17';
+    const inner = '保存冲突，无法更新记录 A1';
+    const click = vi.spyOn(adapter, 'click').mockRejectedValue(new Error(outer, { cause: new Error(inner) }));
+    const result = await runCli({ adapter, script });
+
+    expect(click).toHaveBeenCalledTimes(1);
+    expect(result).toMatchObject({ ok: false, failedStepId: 'save' });
+    expect(result.error).toContain(outer);
+    // A1 is a different record, even though its whole message is a prefix of the A17 one.
+    expect(result.error).toMatch(/保存冲突，无法更新记录 A1(?!\d)/);
+  });
   it('a circular cause chain is bounded and does not mask the original failure', async () => {
     const adapter = new PlaywrightCdpAdapter(); prepareTransportConnection();
     const error = new Error('Original failure'); error.cause = error;
