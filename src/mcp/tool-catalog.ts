@@ -225,7 +225,7 @@ export const TOOL_DEFS: ToolDef[] = [
   },
   {
     name: 'script.import',
-    description: '校验并解析 Script JSON（文件路径或字符串）。不推进工作台；推进用 script.open。' + SCRIPT_JSON_RULES,
+    description: '用 path 读取脚本文件，或用 json 传入文件原文。返回校验后的 Script 对象。要在工作台展示，另调用 script.open。' + SCRIPT_JSON_RULES,
     inputSchema: obj({
       json: { type: 'string' },
       path: { type: 'string' },
@@ -233,7 +233,7 @@ export const TOOL_DEFS: ToolDef[] = [
   },
   {
     name: 'script.export',
-    description: '把 Script 对象序列化为 JSON 字符串。' + SCRIPT_JSON_RULES,
+    description: '把返回的 json 字段原样写入 UTF-8 脚本文件。报告另存，勿包装响应或再次编码。用 script.import({path}) 读回刚保存的文件并核对 steps。' + SCRIPT_JSON_RULES,
     inputSchema: obj({
       script: { description: 'Script 对象' },
     }),
