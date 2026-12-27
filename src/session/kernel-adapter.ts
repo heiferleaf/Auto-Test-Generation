@@ -12,7 +12,7 @@ export type KernelAdapter = CdpAdapter & {
   screenshot(opts?: unknown): Promise<Buffer>;
   /** Internal run evidence only; this method is not exposed through the public bridge. */
   captureClickScene?(locator: Locator, target?: string): Promise<Buffer>;
-  captureRunScene?(opts?: RunSceneOptions): Promise<Buffer>;
+  captureRunScene?(opts?: RunSceneOptions, framing?: 'required' | 'editor'): Promise<Buffer>;
   locateVisual(locator: Locator): Promise<VisualRect>;
   startRecording(onEvent?: (event: InteractionEvent) => void): void | Promise<void>;
   stopRecording(): Promise<InteractionEvent[]>;

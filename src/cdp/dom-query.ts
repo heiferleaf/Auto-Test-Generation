@@ -782,7 +782,7 @@ export function elementOperationSource(locator: Locator, operation: string, opti
       }
       const unique = new Set(candidates);
       if (unique.size !== 1 || !unique.has(node)) return { rect, visible: false };
-      return { rect: owner.getBoundingClientRect(), visible: true };
+      return { rect: owner.getBoundingClientRect(), visible: true, region: owner };
     };
     ${operation}
   })()`;

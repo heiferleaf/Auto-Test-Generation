@@ -1,8 +1,8 @@
 /** The browser makes the background inert without adding a disabled or inert attribute. */
 export const MODAL_BLOCKED = '当前目标被模态对话框遮挡，请先核对弹窗内容并恢复操作界面';
 
-/** Renderer-only code. Resolve the live modal once per synchronous observation, never across actions. */
-export const MODAL_SCOPE_SOURCE = String.raw`doc => {
+/** Follow slots and shadow hosts as well as normal parent elements. */
+export const MODAL_ANCESTORS = String.raw`
   const parent = node => node.assignedSlot || node.parentElement || node.getRootNode().host;
   const owner = node => {
     for (; node; node = parent(node)) {
@@ -10,6 +10,11 @@ export const MODAL_SCOPE_SOURCE = String.raw`doc => {
     }
     return null;
   };
+`;
+
+/** Renderer-only code. Resolve the live modal once per synchronous observation, never across actions. */
+export const MODAL_SCOPE_SOURCE = String.raw`doc => {
+  ${MODAL_ANCESTORS}
   const within = (node, dialog) => {
     for (; node; node = parent(node)) if (node === dialog) return true;
     return false;

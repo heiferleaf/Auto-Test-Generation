@@ -8,6 +8,8 @@
 // TrustedHTML 兼容：仅用 createElement / 属性赋值，不碰 innerHTML。
 
 import type { Locator } from '../types/step';
+import { EDITING_HOST_SOURCE } from '../cdp/editing-host';
+import { MODAL_ANCESTORS } from '../cdp/modal-scope';
 import { COMMAND_CAPTION_SOURCE, ELEMENT_NAME_SOURCE, elementOperationSource, requiresStructuralIdentity } from '../cdp/dom-query';
 import { RENDERED_TEXT_SOURCE } from '../cdp/rendered-text';
 import { CLICK_HANDLER_SOURCE, SUBMISSION_OWNER_SOURCE, DECLARED_CONTROL_SOURCE } from '../cdp/click-handler';
@@ -980,16 +982,32 @@ export function normalizeHighlightResult(raw: unknown): HighlightPaintResult {
 
 /** 拍摄前在靶机 DOM 上画定位框，随后截图，高亮成为 PNG 像素。舞台缩放不再需要坐标映射。 */
 export const HIGHLIGHT_CLEAR = `(() => {
-  const n = document.getElementById('__atgHl');
+  // Keep a direct frame reference: an open shadow tree may contain the modal itself.
+  const state = window.__atgHighlightHit;
+  const n = state?.frame;
   if (n && n.getAttribute('data-atg-highlight') === 'true') n.remove();
   // Clear only the marker we placed, including a hit inside nested ShadowRoots.
-  const hit = window.__atgHighlightHit;
+  const hit = state?.marked;
   if (hit?.getAttribute('data-atg-hl-hit') === '1') hit.removeAttribute('data-atg-hl-hit');
   window.__atgHighlightHit = null;
   return true;
 })()`;
 
-function paintRegionSource(confirmClick = false): string {
+const FRAME_COVERS = `(frame, rect) => {
+  if (!frame?.isConnected) return false;
+  const box = frame.getBoundingClientRect();
+  const style = getComputedStyle(frame);
+  return style.visibility === 'visible' && Number(style.opacity) > 0 && box.width > 0 && box.height > 0
+    && ['left', 'top', 'right', 'bottom'].every(edge => Math.abs(box[edge] - rect[edge]) <= 1);
+}`;
+
+/** Recheck after capture, before clearing. A layout shift can move a still-valid control out of the frame. */
+export const HIGHLIGHT_ALIGNED = `(() => {
+  const state = window.__atgHighlightHit;
+  return state?.region?.isConnected === true && (${FRAME_COVERS})(state.frame, state.region.getBoundingClientRect());
+})()`;
+
+function paintRegionSource(confirmFrame = false): string {
   return `
     if (!visual.visible) return false;
     const r = visual.rect;
@@ -1013,17 +1031,16 @@ function paintRegionSource(confirmClick = false): string {
     d.style.borderRadius = '4px';
     d.style.pointerEvents = 'none';
     d.style.zIndex = '2147483646';
-    ${confirmClick ? `
+    ${confirmFrame ? `
       // A root overlay is behind a modal's top layer. Keep this frame inside that visible dialog.
-      const modal = Element.prototype.closest.call(el, 'dialog:modal');
-      if (modal && modal.getRootNode() !== document) return false;
+      ${MODAL_ANCESTORS}
+      const modal = owner(el);
       (modal || document.documentElement).appendChild(d);
-      const drawn = d.getBoundingClientRect();
-      if (Math.abs(drawn.left - r.left) > 1 || Math.abs(drawn.top - r.top) > 1
-        || Math.abs(drawn.width - r.width) > 1 || Math.abs(drawn.height - r.height) > 1) {
+      if (!(${FRAME_COVERS})(d, r)) {
         d.remove(); return false;
       }
     ` : 'document.documentElement.appendChild(d);'}
+    window.__atgHighlightHit = { frame: d, region: visual.region || el };
     return true;
   `;
 }
@@ -1039,7 +1056,9 @@ export const CLICK_HIGHLIGHT_PAINT = `(el) => {
 }`;
 
 /** Share the action resolver, including exact CSS captions, native input actions and open roots. */
-export function highlightPaintSource(loc: Locator | undefined | null): string {
+/** Only the live adapter calls pin/check. Their receiver is a document handle, never the page's window. */
+export function highlightPaintSource(loc: Locator | undefined | null,
+  mode: 'ordinary' | 'strict' | 'pin' | 'check' = 'ordinary', editing = false): string {
   const locator = loc ?? {};
   const strict = requiresStructuralIdentity(locator);
   const selectors = locatorSelectors(locator);
@@ -1080,12 +1099,21 @@ export function highlightPaintSource(loc: Locator | undefined | null): string {
       }
     }
     if (!el?.isConnected) return { ok: false, reason: 'detached' };
+    ${editing ? `
+      const field = ${EDITING_HOST_SOURCE}(el, 0);
+      if (!field || !field.host.isConnected) return { ok: false, reason: 'no-match' };
+      el = field.host;
+    ` : ''}
+    ${mode === 'check' ? `return el === evidence.subject${editing
+      ? ' && field.context === evidence.context && field.owner === evidence.owner' : ''};` : ''}
     const visual = visualStateOf(el);
-    const painted = (() => { ${paintRegionSource()} })();
+    const painted = (() => { ${paintRegionSource(mode !== 'ordinary')} })();
     if (!painted) return { ok: false, reason: 'not-visible' };
+    ${mode === 'pin' ? `evidence.subject = el;${editing
+      ? ' evidence.context = field.context; evidence.owner = field.owner;' : ''}` : ''}
     if (!el.hasAttribute('data-atg-hl-hit')) {
       el.setAttribute('data-atg-hl-hit', '1');
-      window.__atgHighlightHit = el;
+      window.__atgHighlightHit.marked = el;
     }
     return { ok: true, via: ${JSON.stringify(via)}, ...(multiple ? { multiple: true } : {}) };
   `, {
@@ -1094,7 +1122,8 @@ export function highlightPaintSource(loc: Locator | undefined | null): string {
     strictIdentity: strict,
     intersectXPath: strict && !!locator.xpath,
   });
-  return `(() => {
+  if (mode === 'check') return `evidence => evidence.subject?.isConnected === true && (${paint}) === true`;
+  return `${mode === 'pin' ? 'evidence => ' : ''}(() => {
     ${HIGHLIGHT_CLEAR};
     try {
       return window.__atgHighlight = (${paint});

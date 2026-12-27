@@ -17,7 +17,7 @@ import type { InteractionEvent, RecordingUpdate } from '../recorder/recorder';
 import { appendRecordingEvent, emitRecordingEvent, isCapturedInteraction } from '../recorder/recorder';
 import {
   timedRecordDrain, REC_STATS_DRAIN,
-  REC_ACTIVE_OFF, highlightPaintSource, CLICK_HIGHLIGHT_PAINT, HIGHLIGHT_CLEAR, sanitizeLocator,
+  REC_ACTIVE_OFF, highlightPaintSource, CLICK_HIGHLIGHT_PAINT, HIGHLIGHT_CLEAR, HIGHLIGHT_ALIGNED, sanitizeLocator,
   normalizeHighlightResult, type HighlightPaintResult,
 } from '../recorder/inject';
 import { buildCoverage, normalizeStats, type RecordingCoverage, type TargetCoverage } from '../recorder/coverage';
@@ -47,7 +47,7 @@ import { textConditionResult, type TextRequest, type TextObservation } from './t
 import { nativeClickPointReader, nativeClickSubjectSource } from './native-click';
 import { REQUIRE_VISIBLE_FRAME_HOSTS } from './frame-hit-point';
 import { captureFrameViewport } from './frame-screenshot';
-import { pinScreenshotDocument } from './screenshot-document';
+import { bindActionSubject, pinScreenshotDocument, type ActionSubject } from './screenshot-document';
 import { bindGuestOperation, guestScope } from './guest-owner';
 import { nativeFillSource } from './native-fill';
 import { nativeSelectSource, nativeOptionsSource } from './native-select';
@@ -644,10 +644,12 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
   private actionVerifier(entry: TargetEntry) {
     const verify = stepTargetVerifier(this);
     const frame = entry.frame;
-    if (!frame) return verify;
+    const check = currentStepResources<ActionSubject>(this)?.verifySubject;
+    if (!frame && !check) return verify;
     return async () => {
       await verify?.();
-      await assertEmbeddedAccess(frame, entry.frameDocument);
+      if (frame) await assertEmbeddedAccess(frame, entry.frameDocument);
+      await check?.(entry.target);
     };
   }
 
@@ -689,7 +691,8 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
   private async evaluateAction(source: string, entry = this.operationEntry()): Promise<void> {
     const verifyTarget = stepTargetVerifier(this);
     if (verifyTarget) await verifyTarget();
-    await actionReceipt(entry.target.evaluate(source));
+    const check = currentStepResources<ActionSubject>(this)?.verifySubject;
+    await actionReceipt(check ? check(entry.target, source) : entry.target.evaluate(source));
   }
 
   async select(loc: Locator, option: string, options?: SelectOptions): Promise<void> {
@@ -702,7 +705,12 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
     const entry = this.operationEntry();
     if (entry.frame) await assertEmbeddedAccess(entry.frame, entry.frameDocument);
     if (entry.page) return selectFileOnPage(entry.frame ?? entry.page, locator, files, this.actionVerifier(entry));
-    if (entry.target instanceof WebviewCdpTarget) return entry.target.selectFile(locator, files, await guestScope(entry));
+    if (entry.target instanceof WebviewCdpTarget) {
+      const scope = await guestScope(entry);
+      const attempt = currentStepResources<ActionSubject>(this);
+      await attempt?.verifySubject?.(entry.target);
+      return entry.target.selectFile(locator, files, scope, attempt?.originalGuest);
+    }
     throw new CdpError('SELECT_FILE', '该界面不支持直接选择文件');
   }
 
@@ -712,7 +720,12 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
       if (entry.frame) await assertEmbeddedAccess(entry.frame, entry.frameDocument);
       return hoverOnPage(entry.frame ?? entry.page, loc, this.actionVerifier(entry));
     }
-    if (entry.target instanceof WebviewCdpTarget) return entry.target.hover(loc, await guestScope(entry));
+    if (entry.target instanceof WebviewCdpTarget) {
+      const scope = await guestScope(entry);
+      const attempt = currentStepResources<ActionSubject>(this);
+      await attempt?.verifySubject?.(entry.target);
+      return entry.target.hover(loc, scope, attempt?.originalGuest);
+    }
     throw new CdpError('HOVER', '该界面不支持真实鼠标悬停');
   }
 
@@ -1336,8 +1349,8 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
   }
 
   /** Bound automatic step and failure evidence separately from an explicitly requested screenshot. */
-  async captureRunScene(opts?: Pick<ScreenshotOptions, 'target' | 'highlight'>): Promise<Buffer> {
-    return this.captureScreenshot(opts ?? {}, 'step');
+  async captureRunScene(opts?: Pick<ScreenshotOptions, 'target' | 'highlight'>, framing?: 'required' | 'editor'): Promise<Buffer> {
+    return this.captureScreenshot(opts ?? {}, framing ?? 'step');
   }
 
   /** Server-local evidence capability; ordinary screenshot callers retain best-effort highlighting. */
@@ -1345,8 +1358,9 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
     return this.captureScreenshot({ target, highlight: locator }, 'click');
   }
 
-  private async captureScreenshot(o: ScreenshotOptions, purpose: 'requested' | 'step' | 'click'): Promise<Buffer> {
-    const requireHighlight = purpose === 'click';
+  private async captureScreenshot(o: ScreenshotOptions, purpose: 'requested' | 'step' | 'required' | 'editor' | 'click'): Promise<Buffer> {
+    const isClick = purpose === 'click';
+    const strict = purpose === 'required' || purpose === 'editor';
     if (!o.target) this.requireBrowser();
     const entry = this.operationEntry(o.target);
     if (entry.frame) await assertEmbeddedAccess(entry.frame, entry.frameDocument);
@@ -1364,6 +1378,12 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
     const paint = <T>(source: string) => guest && capturedContext
       ? guest.evaluateInDocument<T>(capturedContext, source)
       : pinned ? pinned.evaluate<T>(source) : entry.target.evaluate<T>(source);
+    const document = pinned ?? capturedContext;
+    const attempt = strict && document ? currentStepResources<ActionSubject>(this) : undefined;
+    const bound = (source: string) => guest && capturedContext
+      ? guest.evaluateInDocument(capturedContext, source, 'subject')
+      : pinned!.evaluate(source, true);
+    let retained = false;
     return this.withScreenshotTransaction(async () => {
       // An older request can be waiting for another screenshot while this Frame navigates.
       if (entry.frame) await assertEmbeddedAccess(entry.frame, entry.frameDocument);
@@ -1375,8 +1395,8 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
       try {
         if (o.highlight) {
           const loc = o.highlight;
-          const clickSubject = requireHighlight || hasLongExactCaption(loc) || hasRecordedButtonPosition(loc);
-          const painted = await this.paintHighlight(paint, loc, clickSubject ? async () => {
+          const clickSubject = isClick || (!attempt && (hasLongExactCaption(loc) || hasRecordedButtonPosition(loc)));
+          const painted = await this.paintHighlight(attempt ? bound : paint, loc, clickSubject ? async () => {
             if (page) {
               return withClickOnPage(entry.frame ?? page, loc, el => el.evaluate(
                 (element, { source, owner }) => {
@@ -1385,12 +1405,17 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
                   }
                   return (0, eval)(source)(element);
                 }, { source: CLICK_HIGHLIGHT_PAINT, owner: pinned?.world },
-              ), requireHighlight ? 'preview' : 'inspect', requireHighlight ? currentStepResources<ClickAttempt>(this) : undefined);
+              ), isClick ? 'preview' : 'inspect', isClick ? currentStepResources<ClickAttempt>(this) : undefined);
             }
             return paint<boolean>(nativeClickSubjectSource(loc, `return (${CLICK_HIGHLIGHT_PAINT})(el);`));
-          } : undefined);
-          if (requireHighlight && painted !== true) {
-            throw new CdpError('CDP_SCREENSHOT_HIGHLIGHT_MISSING', '点击对象未能确认绘框，未采集本步配图');
+          } : undefined, attempt ? 'pin' : strict ? 'strict' : 'ordinary', purpose === 'editor');
+          if ((isClick || strict) && !painted) {
+            throw new CdpError('CDP_SCREENSHOT_HIGHLIGHT_MISSING', `${isClick ? '点击' : '步骤'}对象未能确认绘框，未采集本步配图`);
+          }
+          if (attempt && document) {
+            Object.assign(attempt, bindActionSubject(entry.target, loc, bound, document.release, purpose === 'editor'));
+            if (capturedContext) attempt.originalGuest = capturedContext;
+            retained = true;
           }
         }
         const surface = isolated?.page() ?? page;
@@ -1405,6 +1430,10 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
         const verifyTarget = this.actionVerifier(entry);
         if (verifyTarget) await verifyTarget();
         await pinned?.verify();
+        if ((strict || isClick) && document && o.highlight && !await paint<boolean>(HIGHLIGHT_ALIGNED)) {
+          this.noteHighlight({ ok: false, reason: 'not-visible' });
+          throw new CdpError('CDP_SCREENSHOT_HIGHLIGHT_MISSING', '截图期间高亮框与目标位置不再一致，未保存本步配图');
+        }
         if (o.savePath) {
           mkdirSync(dirname(o.savePath), { recursive: true });
           writeFileSync(o.savePath, png);
@@ -1418,20 +1447,21 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
           await clear.catch(() => undefined);
         }
       }
-    }).finally(() => (pinned ?? capturedContext)?.release());
+    }).finally(() => retained ? undefined : document?.release());
   }
 
   /**
    * 画高亮框并记住结果。原来这里是 `.catch(() => false)`：evaluate 的异常与「没找到元素」
    * 被吞成同一个 false，宿主侧既不知道画没画上，也不知道为什么。
    */
-  private async paintHighlight(evaluate: (source: string) => Promise<unknown>, loc: Locator, paintClick?: () => Promise<boolean>): Promise<boolean> {
+  private async paintHighlight(evaluate: (source: string) => Promise<unknown>, loc: Locator,
+    paintClick?: () => Promise<boolean>, mode: 'ordinary' | 'strict' | 'pin' = 'ordinary', editing = false): Promise<boolean> {
     let res: HighlightPaintResult;
     try {
       if (paintClick) {
         res = await paintClick() === true ? { ok: true, via: 'click' } : { ok: false, reason: 'no-match' };
       } else {
-        res = normalizeHighlightResult(await evaluate(highlightPaintSource(loc)));
+        res = normalizeHighlightResult(await evaluate(highlightPaintSource(loc, mode, editing)));
       }
     } catch (err) {
       res = { ok: false, reason: 'evaluate-failed', detail: errMsg(err) };

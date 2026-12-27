@@ -4,7 +4,7 @@
 import type { CdpAdapter } from '../cdp/adapter';
 import { ClickTargetError, UnconfirmedActionError } from '../cdp/action-outcome';
 import type { Assertion, Script, Step, Locator } from '../types/step';
-import { isLeafStep, isPureTimer } from '../types/step';
+import { isLeafStep, isPureTimer, needsOriginalScene } from '../types/step';
 import { runAssertion, runControlCondition, AssertionError } from './assert';
 import { invokeAction } from './actions';
 import { StepExecutionError } from './error-report';
@@ -135,7 +135,7 @@ async function runNode(adapter: CdpAdapter, node: Step, onStep: StepProgress, st
         throw withStepContext(err, node.id);
       }
     };
-    return node.type === 'click' ? withStepAttempt(adapter, runLeaf) : runLeaf();
+    return needsOriginalScene(node) ? withStepAttempt(adapter, runLeaf) : runLeaf();
   }
   if (!ctrl) return;
   switch (ctrl.kind) {

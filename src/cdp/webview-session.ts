@@ -46,7 +46,7 @@ export type ExecContext = {
   auxData?: { isDefault?: boolean; frameId?: string };
 };
 
-type GuestScreenshotDocument = {
+export type GuestScreenshotDocument = {
   world: ExecContext;
   objectId: string;
   release(): Promise<void>;
@@ -515,21 +515,21 @@ export class WebviewCdpTarget implements CdpTarget {
   }
 
   /** A hidden original document can still need cleanup. Its replacement must never be touched. */
-  async evaluateInDocument<T>(doc: GuestScreenshotDocument, source: string, mode: 'visible' | 'cleanup' = 'visible'): Promise<T> {
-    if (mode === 'visible' && await this.screenshotContext() !== doc.world) {
+  async evaluateInDocument<T>(doc: GuestScreenshotDocument, source: string, mode: 'visible' | 'cleanup' | 'subject' = 'visible'): Promise<T> {
+    if (mode !== 'cleanup' && await this.screenshotContext() !== doc.world) {
       throw new Error('CDP_SCREENSHOT_FAILED: 绘制高亮前内嵌文档已变化');
     }
-    const expression = mode === 'visible' ? this.scopedExpression(doc.world.id, source) : source;
-    return this.readScreenshotDocument<T>(doc, expression);
+    const expression = mode === 'cleanup' ? source : this.scopedExpression(doc.world.id, source);
+    return this.readScreenshotDocument<T>(doc, expression, mode === 'subject');
   }
 
-  private async readScreenshotDocument<T>(doc: GuestScreenshotDocument, expression: string): Promise<T> {
+  private async readScreenshotDocument<T>(doc: GuestScreenshotDocument, expression: string, bindSubject = false): Promise<T> {
     this.screenshotRealm(doc.world);
     const reply = await this.session.send('Runtime.callFunctionOn', {
       objectId: doc.objectId, returnByValue: true, awaitPromise: true,
       functionDeclaration: `function () {
         if (this.doc !== document || this.root !== document.documentElement) throw new Error('截图文档已变化');
-        return ${asPlaywrightExpression(expression)};
+        return ${asPlaywrightExpression(expression)}${bindSubject ? '(this)' : ''};
       }`,
     }).catch(error => {
       this.screenshotRealm(doc.world);
@@ -599,13 +599,16 @@ export class WebviewCdpTarget implements CdpTarget {
     }
   }
 
-  async hover(loc: Locator, scope?: GuestScope): Promise<void> {
-    const source = `(() => {
+  async hover(loc: Locator, scope?: GuestScope, original?: GuestScreenshotDocument): Promise<void> {
+    const reader = `(expected => {
       const read = ${hoverSubjectReader(loc)};
-      read().scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+      const node = read();
+      if (expected && node !== expected) throw new Error('预拍后悬停对象已变化，未执行操作');
+      node.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
       return () => (${ELEMENT_CLICK_POINT_SOURCE})(read());
-    })()`;
-    await this.withPointReader(scope?.bind(source) ?? source, false, scope?.verify);
+    })`;
+    const source = original ? reader : reader + '()';
+    await this.withPointReader(scope?.bind(source) ?? source, false, scope?.verify, undefined, original);
   }
 
   async clickWithPointReader(source: string, waitForAppearance = false, verifyOwner?: () => Promise<void>): Promise<void> {
@@ -616,16 +619,14 @@ export class WebviewCdpTarget implements CdpTarget {
   private async withPointReader(
     source: string, waitForAppearance: boolean, verifyOwner?: () => Promise<void>,
     press?: (point: Pick<ClickPoint, 'x' | 'y'>) => Promise<void>,
+    original?: GuestScreenshotDocument,
   ): Promise<void> {
     const ctx = await this.resolveContext();
     const objectGroup = 'atg-click-' + randomUUID();
     let releaseGroup = true;
     try {
       const result = await acquireClickSubject(async () => {
-        const value = rendererResult(await this.session.send('Runtime.evaluate', {
-          expression: this.scopedExpression(ctx, source), contextId: ctx, objectGroup, returnByValue: false,
-          ...(this.uiContextId === ctx ? {} : { timeout: 3_000 }),
-        }));
+        const value = await this.retainLookup(ctx, objectGroup, source, original);
         return value.value === null ? null : value;
       }, waitForAppearance);
       // A primitive crosses CDP by value even with returnByValue:false, without allocating a handle.
@@ -764,17 +765,43 @@ export class WebviewCdpTarget implements CdpTarget {
     await actionReceipt(this.evaluate(nativeFillSource(target, value)));
   }
 
-  async selectFile(locator: Locator, files: readonly string[], scope?: GuestScope): Promise<void> {
+  /** A retained lookup runs synchronously against the pinned document. Resolving
+   * a fresh handle after a separate identity check could select its replacement. */
+  private async retainLookup(contextId: number, objectGroup: string, source: string, original?: GuestScreenshotDocument) {
+    const expression = this.scopedExpression(contextId, source);
+    const options = { objectGroup, returnByValue: false };
+    if (!original) {
+      return rendererResult(await this.session.send('Runtime.evaluate', {
+        contextId, expression, ...options, ...(this.uiContextId === contextId ? {} : { timeout: 3_000 }),
+      }));
+    }
+    this.screenshotRealm(original.world);
+    if (contextId !== original.world.id) throw new Error('预拍后操作界面已变化，未执行操作');
+    const result = await this.session.send('Runtime.callFunctionOn', {
+      objectId: original.objectId, ...options,
+      functionDeclaration: `function () {
+        if (this.doc !== document || this.root !== document.documentElement || !this.subject?.isConnected)
+          throw new Error('预拍后操作对象已变化，未执行操作');
+        return ${asPlaywrightExpression(expression)}(this.subject);
+      }`,
+    });
+    this.screenshotRealm(original.world);
+    return rendererResult(result);
+  }
+
+  async selectFile(locator: Locator, files: readonly string[], scope?: GuestScope, original?: GuestScreenshotDocument): Promise<void> {
     const { expression: lookup, paths } = prepareFileSelection(locator, files);
     const expression = scope?.bind(lookup) ?? lookup;
     const contextId = await this.resolveContext();
     const objectGroup = 'atg-file-' + randomUUID();
     try {
       // Keep the object in this UI context. Only the browser command receives the host paths.
-      const { objectId } = rendererResult(await this.session.send('Runtime.evaluate', {
-        contextId, objectGroup, expression: this.scopedExpression(contextId, expression), returnByValue: false,
-        ...(this.uiContextId === contextId ? {} : { timeout: 3_000 }),
-      }));
+      const source = original ? `expected => {
+        const input = (${expression});
+        if (input !== expected) throw new Error('预拍后文件输入控件已变化，未执行操作');
+        return input;
+      }` : expression;
+      const { objectId } = await this.retainLookup(contextId, objectGroup, source, original);
       if (!objectId) throw new Error('SELECT_FILE: 无法保留文件输入控件');
       if (scope) await scope.verify();
       await dispatchFileSelection(async () => {

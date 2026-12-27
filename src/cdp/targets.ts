@@ -3,6 +3,7 @@
 
 import { randomUUID } from 'node:crypto';
 import { MODAL_BLOCKED, MODAL_SCOPE_SOURCE } from './modal-scope';
+import { EDITING_HOST_SOURCE, type editingHost } from './editing-host';
 import { ClickTargetError, UnconfirmedActionError } from './action-outcome';
 import type { Browser, CDPSession, Frame, Locator as PwLocator, Mouse, Page } from 'playwright';
 import type { WebSocket as WsType } from 'ws';
@@ -962,51 +963,16 @@ function checkFillEditContext(subject: Element | FillReference, options: {
 
 /** Resolve and deduplicate editing hosts in one read; several matching child spans can share one editor. */
 async function resolveFillTargets(candidate: PwLocator, references: import('playwright').JSHandle<FillReferences>, match?: string): Promise<FillResolution> {
-  const resolved = await candidate.evaluateAll((nodes, { state, scope, match }) => {
+  const resolved = await candidate.evaluateAll((nodes, { state, scope, match, resolver }) => {
     state.subject = match ? (0, eval)(match)(nodes) : undefined;
     state.targets = [];
     state.fields = [];
     const modal = (0, eval)(scope)(document);
     let blockedByModal = false;
-    // Unnamed callbacks stay self-contained when tsx serializes this function for the renderer.
-    // A named local arrow would reference esbuild's Node-side __name helper in browser code.
-    const editor = {
-      resolve(node: Element, index: number) {
-        let current: HTMLElement | null = node as HTMLElement;
-        const blocked = !!current.closest('[aria-hidden="true"], [inert]');
-        let depth = 0;
-        while (current) {
-          const context = (current as HTMLElement & { editContext?: { text: string; updateSelection?: unknown } }).editContext;
-          if (context && typeof context.text === 'string' && typeof context.updateSelection === 'function') {
-            return { host: current, context, index, depth, kind: 'edit-context' as const, blocked, zeroWidth: current.getBoundingClientRect().width === 0 };
-          }
-          const tag = current.tagName;
-          if (tag === 'INPUT' || tag === 'TEXTAREA') return { host: current, index, depth, kind: 'native' as const, blocked, zeroWidth: false };
-          // Playwright fills an associated input when the locator names its label.
-          const control = tag === 'LABEL' ? (current as HTMLLabelElement).control : null;
-          if (control?.tagName === 'INPUT' || control?.tagName === 'TEXTAREA') return { host: control, index, depth, kind: 'native' as const, blocked, zeroWidth: false };
-          if (current.isContentEditable) {
-            while (current.parentElement?.isContentEditable) {
-              current = current.parentElement;
-              depth++;
-              const parentContext = (current as HTMLElement & { editContext?: { text: string; updateSelection?: unknown } }).editContext;
-              if (parentContext && typeof parentContext.text === 'string' && typeof parentContext.updateSelection === 'function') {
-                return { host: current, context: parentContext, index, depth, kind: 'edit-context' as const, blocked, zeroWidth: current.getBoundingClientRect().width === 0 };
-              }
-            }
-            return { host: current, index, depth, kind: 'native' as const, blocked, zeroWidth: false };
-          }
-          current = current.parentElement;
-          depth++;
-        }
-        return null;
-      },
-    };
-    // The selected label or descendant can survive while its actual editing host changes.
-    // Retain this exact resolver with the short-lived renderer references for the focus check.
-    state.hostOf = node => editor.resolve(node, 0)?.host;
+    const resolve = (0, eval)(resolver) as typeof editingHost;
+    state.hostOf = node => resolve(node, 0)?.host;
     const matches = nodes.map((node, index) =>
-      match && node !== state.subject ? null : editor.resolve(node, index));
+      match && node !== state.subject ? null : resolve(node, index));
     const hosts = new Set<Element>();
     let refusedZeroEditContext = false;
     const unique: Array<{ index: number; depth: number; kind: 'native' | 'edit-context'; zeroWidth: boolean; referenceIndex?: number }> = [];
@@ -1024,10 +990,8 @@ async function resolveFillTargets(candidate: PwLocator, references: import('play
       hosts.add(target.host);
       let referenceIndex: number | undefined;
       if (target.kind === 'edit-context') {
-        let owner: HTMLElement | null = target.host.parentElement;
-        while (owner && (owner.getAttribute('role') || '').toLowerCase() !== 'code') owner = owner.parentElement;
         referenceIndex = state.targets.length;
-        state.targets.push({ host: target.host, context: target.context as EditContextBuffer, owner, document: target.host.ownerDocument });
+        state.targets.push({ host: target.host, context: target.context as EditContextBuffer, owner: target.owner, document: target.host.ownerDocument });
       } else {
         referenceIndex = state.fields.length;
         state.fields.push(target.host as HTMLElement);
@@ -1035,7 +999,7 @@ async function resolveFillTargets(candidate: PwLocator, references: import('play
       unique.push({ index: target.index, depth: target.depth, kind: target.kind, zeroWidth: target.zeroWidth, referenceIndex });
     }
     return { unique, refusedZeroEditContext, blockedByModal };
-  }, { state: references, scope: MODAL_SCOPE_SOURCE, match });
+  }, { state: references, scope: MODAL_SCOPE_SOURCE, match, resolver: EDITING_HOST_SOURCE });
   const targets: FillTarget[] = [];
   let refusedZeroEditContext = resolved.refusedZeroEditContext;
   for (const match of resolved.unique) {

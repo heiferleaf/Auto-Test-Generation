@@ -5,7 +5,7 @@ import { CdpError } from '../cdp/adapter';
 import type { Script, Step, StepTarget } from '../types/step';
 import type { SessionSnapshot, SharedRun } from './shared-state';
 import { assertIdle, SessionBusyError } from './activity';
-import { isLeafStep, isPureTimer, stepAssertion, stepLocator } from '../types/step';
+import { isLeafStep, isPureTimer, needsOriginalScene, stepAssertion, stepLocator } from '../types/step';
 import { withRootRun, withStepTarget } from './run-context';
 import { validateRunnableScript } from '../script/validate';
 import { assertionFailureLocator, failureSubjectOf, type FailureSubject } from '../executor/failure-context';
@@ -63,7 +63,7 @@ export class KernelSession {
       const shots: Script['shots'] = kind === 'script' ? Object.assign(Object.create(null), script.shots ?? {}) : undefined;
       if (shots) this.state.script = { ...script, shots };
       const index = new Map<string, Step>();
-      const pendingClickShots = new Map<string, { shot?: string; error?: string }>();
+      const pendingActions = new Map<string, { shot?: string; error?: string }>();
       const stack = [...script.steps];
       while (stack.length) { const step = stack.pop()!; index.set(step.id, step); stack.push(...(step.children ?? [])); }
       this.publish();
@@ -81,30 +81,30 @@ export class KernelSession {
           // This attempt owns the executed leaf's evidence. Skipped leaves keep their historical images.
           delete shots[stepId];
           if (status === 'running') {
-            // 先拍再放行动作。真实点击复用一次严格定位的预拍，避免截图之间控件消失或错位。
-            // Older workbenches include timers in the plan, but a delay has no page to capture.
+            // A change handler can immediately replace the form with another record
+            // using the same locator. Keep the original scene until the action succeeds.
             const preview = isPureTimer(step) ? undefined : plan?.get(stepId);
             let shot: string | undefined;
-            if (step.type === 'click') {
-              const capture = await this.preClickScene(step);
-              pendingClickShots.set(stepId, capture);
+            if (needsOriginalScene(step)) {
+              const capture = await this.preActionScene(step);
+              pendingActions.set(stepId, capture);
               if (preview) shot = capture.shot;
             }
             // 旧适配器的普通截图可给工作台预览，不能作为已确认点击对象的历史证据。
-            if (preview && (step.type !== 'click' || !this.adapter.captureClickScene)) {
+            if (preview && (!pendingActions.has(stepId) || (step.type === 'click' && !this.adapter.captureClickScene))) {
               shot = await this.previewScene(step, preview);
             }
             this.emit('step-progress', shot ? { ...progress, shot } : progress);
             return;
           }
           this.emit('step-progress', progress);
-          if (step.type === 'click') {
-            const capture = pendingClickShots.get(stepId);
+          if (needsOriginalScene(step)) {
+            const capture = pendingActions.get(stepId);
             if (status === 'pass') {
               if (capture?.shot) shots[stepId] = 'data:image/png;base64,' + capture.shot;
-              else if (capture?.error) run.error ??= capture.error;
+              else run.error ??= capture?.error ?? `步骤 ${stepId} 缺少操作前截图`;
             }
-            pendingClickShots.delete(stepId);
+            pendingActions.delete(stepId);
             return;
           }
           if (status === 'pass' && !isPureTimer(step)) {
@@ -136,13 +136,19 @@ export class KernelSession {
     });
   }
 
-  private async preClickScene(step: Step): Promise<{ shot?: string; error?: string }> {
+  private async preActionScene(step: Step): Promise<{ shot?: string; error?: string }> {
     try {
-      const capture = this.adapter.captureClickScene;
-      const locator = step.locator;
-      if (!capture || !locator) throw new Error('适配器无法确认本轮点击对象配图');
-      const png = await withStepTarget(this.adapter, step.target, true,
-        () => capture.call(this.adapter, locator, exactId(step.target)));
+      const { locator } = step;
+      if (!locator) throw new Error('无法确认操作对象');
+      const target = exactId(step.target);
+      const png = await withStepTarget(this.adapter, step.target, true, () => {
+        if (step.type === 'fill' && this.adapter.captureRunScene) {
+          return this.adapter.captureRunScene({ target, highlight: locator }, 'editor');
+        }
+        if (step.type !== 'click') return this.captureRunScene({ target, highlight: locator });
+        if (!this.adapter.captureClickScene) throw new Error('适配器无法确认本轮点击对象配图');
+        return this.adapter.captureClickScene(locator, target);
+      });
       return { shot: png.toString('base64') };
     } catch (error) {
       return { error: `步骤 ${step.id} 截图缺失：${error instanceof Error ? error.message : String(error)}` };
@@ -162,7 +168,8 @@ export class KernelSession {
   }
 
   private captureRunScene(opts?: RunSceneOptions): Promise<Buffer> {
-    return this.adapter.captureRunScene ? this.adapter.captureRunScene(opts) : this.adapter.screenshot(opts);
+    if (!this.adapter.captureRunScene) return this.adapter.screenshot(opts);
+    return opts?.highlight ? this.adapter.captureRunScene(opts, 'required') : this.adapter.captureRunScene(opts);
   }
 
   private async failureScene(script: Script, stepId: string, subject?: FailureSubject): Promise<NonNullable<SharedRun['failure']>> {
