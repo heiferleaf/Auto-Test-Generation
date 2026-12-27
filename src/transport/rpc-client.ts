@@ -12,6 +12,7 @@ export type RpcOptions = {
   requestTimeoutMs?: number;
   playbackTimeoutMs?: number;
   createSocket?: (url: string) => RpcSocket;
+  validateRequest?: (method: string, payload: string) => void;
 };
 export class RpcTransportError extends Error {
   constructor(public readonly code: string, public readonly delivery: 'not-sent' | 'unknown', public readonly method?: string) {
@@ -30,11 +31,13 @@ export class RpcClient {
   private pending = new Map<number, Pending>();
   private listeners = new Map<string, Set<(data: unknown) => void>>();
   private requestTimeout: number;
+  private readonly validateRequest?: RpcOptions['validateRequest'];
   private terminate?: (code: string) => void;
   get isClosed(): boolean { return this.closed !== undefined; }
 
   constructor(url: string, options: RpcOptions = {}) {
     const opts = options ?? {};
+    this.validateRequest = opts.validateRequest;
     this.requestTimeout = opts.requestTimeoutMs ?? 30_000;
     let resolveReady!: () => void, rejectReady!: (error: Error) => void;
     this.ready = new Promise<void>((resolve, reject) => { resolveReady = resolve; rejectReady = reject; });
@@ -87,14 +90,16 @@ export class RpcClient {
   async call<T>(method: string, args: unknown[] = [], timeoutMs = this.requestTimeout): Promise<T> {
     await this.ready;
     if (this.closed) throw new RpcTransportError(this.closed, 'not-sent', method);
+    const id = ++this.seq;
+    const payload = JSON.stringify({ id, method, args: args ?? [] });
+    this.validateRequest?.(method, payload);
     return new Promise<T>((resolve, reject) => {
-      const id = ++this.seq;
       const timer = setTimeout(() => {
         if (!this.pending.delete(id)) return;
         reject(new RpcTransportError('RPC_TIMEOUT', 'unknown', method));
       }, timeoutMs);
       this.pending.set(id, { resolve: value => resolve(value as T), reject, timer, method });
-      try { this.socket.send(JSON.stringify({ id, method, args: args ?? [] })); }
+      try { this.socket.send(payload); }
       catch {
         clearTimeout(timer); this.pending.delete(id);
         reject(new RpcTransportError('SEND_FAILED', 'unknown', method));

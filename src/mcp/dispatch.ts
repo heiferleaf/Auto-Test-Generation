@@ -1,7 +1,6 @@
 // MCP Tool 分发：全部 1:1 调内核，不重写 CDP。
 // 每个 case 入口 `args = args ?? {}`；targetId 的 null 当缺省。
 
-import { readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import type { CdpAdapter, ScreenshotOptions, TargetInfo } from '../cdp/adapter';
 import { appName, type AppMatches } from './app-discovery';
@@ -15,9 +14,8 @@ import { StepTrace } from '../session/step-trace';
 import { DEFAULT_WAIT_UNTIL_TIMEOUT_MS, SCRIPT_SCHEMA } from '../types/step';
 import { runCli } from '../cli';
 import { runAssertion } from '../executor/assert';
-import { importScript, exportScript } from '../script/io';
 import { validateRunnableAssertion } from '../script/validate';
-import { parseLoadScriptArg } from '../ui/bridge-server';
+import { exportDraft, importDraft, previewDraft, readExecutionDraft, type ScriptDelivery } from './script-delivery';
 import { Recorder, type InteractionEvent } from '../recorder/recorder';
 import { checkedRecording, isIncompleteRecording } from '../session/recording-status';
 import { resolveHostJudge } from '../vision/host';
@@ -38,7 +36,7 @@ export type LaunchTargetFn = (opts: { name?: string; port?: number }) => Promise
   label?: string;
 }>;
 
-export type McpDeps = {
+export type McpDeps = ScriptDelivery & {
   adapter: McpAdapter;
   /** Pin the first workbench connection for the duration of a composite tool call. */
   withWorkbenchRequest?: (call: () => Promise<ToolResult>) => Promise<ToolResult>;
@@ -134,17 +132,6 @@ async function executeSteps(deps: McpDeps, script: Script, fromStepId: string | 
     },
   });
   return { ...result, runId, progress, ...(trace ? { trace: trace.snapshot() } : {}) };
-}
-
-function readScriptArg(args: Record<string, unknown>): Script {
-  const wrapped = args.script;
-  if (!omitted(wrapped)) {
-    return typeof wrapped === 'string' ? importScript(wrapped) : parseLoadScriptArg(wrapped);
-  }
-  if (typeof args.schema === 'string' || Array.isArray(args.steps)) {
-    return parseLoadScriptArg(args);
-  }
-  throw new Error('需要 script 对象或 JSON 字符串');
 }
 
 function asAssertion(args: Record<string, unknown>): Assertion {
@@ -322,19 +309,15 @@ async function dispatchRequest(name: string, rawArgs: unknown, deps: McpDeps): P
         }
         if (includeProgress !== undefined && typeof includeProgress !== 'boolean') return fail('includeProgress 必须为布尔值');
         if (includeTrace !== undefined && typeof includeTrace !== 'boolean') return fail('includeTrace 必须为布尔值');
-        return ok(await executeSteps(deps, readScriptArg(scriptArgs), fromStepId, includeProgress === true, includeTrace === true));
+        const script = await readExecutionDraft(scriptArgs, deps);
+        return ok(await executeSteps(deps, script, fromStepId, includeProgress === true, includeTrace === true));
       }
-      case 'script.import': {
-        const json = asOptionalString(args.json);
-        const path = asOptionalString(args.path);
-        if (!json && !path) return fail('script.import 需要 json 或 path');
-        const text = json ?? readFileSync(path!, 'utf8');
-        return ok(importScript(text));
-      }
-      case 'script.export': {
-        const script = readScriptArg(args);
-        return ok({ json: exportScript(script) });
-      }
+      case 'script.import':
+        return ok(await importDraft(args));
+      case 'script.preview':
+        return ok(await previewDraft(args, deps));
+      case 'script.export':
+        return ok(await exportDraft(args, deps));
       case 'script.open': {
         const hasWrapped = !omitted(args.script);
         const looksLikeScript = typeof args.schema === 'string' || Array.isArray(args.steps);

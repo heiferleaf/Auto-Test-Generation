@@ -6,6 +6,7 @@
 // 真机能力由桥内的 PlaywrightCdpAdapter 提供）。
 
 import { WebSocketServer, type WebSocket } from 'ws';
+import { randomUUID } from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
 import { CdpError, PlaywrightCdpAdapter, readTargetSnapshot } from '../cdp/adapter';
 import { runAssertion } from '../executor/assert';
@@ -14,15 +15,17 @@ import { restoreTargetWindow } from '../cdp/window-restore';
 import { readTargetOptions } from '../cdp/option-observation';
 import { readTargetText } from '../cdp/text-observation';
 import type { UiKernel } from './shell';
-import type { SharedRun } from '../session/shared-state';
+import type { SessionSnapshot, SharedRun } from '../session/shared-state';
+import { WORKBENCH_MESSAGE_BYTES } from '../session/transfer-limit';
 import type { Script, Locator } from '../types/step';
 import { validateScript, validateRunnableScript } from '../script/validate';
 import { importScript as loadScriptJson } from '../script/io';
 import { KernelSession } from '../session/kernel-session';
+import { exportRun } from '../session/run-export';
 import { RecordingBridge } from './recording-bridge';
 import type { KernelAdapter, RunSceneOptions } from '../session/kernel-adapter';
 
-type RpcReq = { id: number; method: keyof UiKernel | 'loadScript' | 'script.capabilities' | 'session.state' | 'refreshTargets' | 'snapshotTarget' | 'readText' | 'readOptions' | 'restoreWindow' | 'playbackTrace'; args: unknown[] };
+type RpcReq = { id: number; method: keyof UiKernel | 'loadScript' | 'previewScript' | 'exportRun' | 'script.capabilities' | 'session.state' | 'refreshTargets' | 'snapshotTarget' | 'readText' | 'readOptions' | 'restoreWindow' | 'playbackTrace'; args: unknown[] };
 type RpcRes = { id: number; ok: true; result?: unknown } | { id: number; ok: false; error: string };
 /** 服务端主动推送消息（非请求/响应），用于录制增量事件、运行进度等。 */
 type WsEvent = { type: 'event'; event: string; data: unknown };
@@ -33,7 +36,7 @@ export function serializeBuffers(v: unknown): unknown {
   if (Buffer.isBuffer(v)) return { __base64: v.toString('base64') };
   if (Array.isArray(v)) return v.map(serializeBuffers);
   if (typeof v === 'object') {
-    const out: Record<string, unknown> = {};
+    const out: Record<string, unknown> = Object.create(null);
     for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
       out[k] = serializeBuffers(val);
     }
@@ -114,8 +117,21 @@ export function attachKernelBridge(
   // 直接赋值（不用 as unknown as 强转）：若将来 BridgeAdapter 收窄而
   // PlaywrightCdpAdapter 未跟上，此处会**编译期报错**，而非被强转静默掩盖。
   adapter: BridgeAdapter = new PlaywrightCdpAdapter(),
-): { close: () => Promise<void>; loadScript: (raw: unknown) => Script; getState: () => import('../session/shared-state').SessionSnapshot } {
+): {
+  close: () => Promise<void>;
+  loadScript: (raw: unknown) => Script;
+  getState: () => import('../session/shared-state').SessionSnapshot;
+  getPreview: (id: string) => string | undefined;
+} {
   const clients = new Set<WebSocket>();
+  const connectionOnly = new WeakSet<WebSocket>();
+  // Count actual destination changes, not script revisions or ordinary refreshes.
+  let previous: number | undefined | false = false;
+  let connectionGeneration = 0;
+  const connectionView = ({ sessionId, connected, connectedPort, targets }: SessionSnapshot) =>
+    ({ sessionId, connected, connectedPort, targets, connectionGeneration });
+  // 只保留独立的序列化快照。刷新预览不改变登记顺序，也不触碰在线会话。
+  const previews = new Map<string, string>();
 
   const wss = new WebSocketServer({ noServer: true });
   let pickingOwner: WebSocket | undefined;
@@ -123,20 +139,28 @@ export function attachKernelBridge(
 
   /** 向所有已连接客户端广播服务端事件（录制增量 / 运行进度）。 */
   const pushEvent = (event: string, data: unknown, only?: WebSocket, except?: WebSocket) => {
+    if (event === 'session-state') {
+      const state = data as SessionSnapshot;
+      const destination = state.connected ? state.connectedPort : false;
+      if (destination !== previous) connectionGeneration++;
+      previous = destination;
+    }
     if (event === 'session-state' && (data as { connected?: boolean }).connected === false) {
       // The adapter has ended capture on CDP loss; retired clients no longer own a later session.
       recording.disconnected();
       pickingOwner = undefined;
       captureEpoch += 1;
     }
-    const msg: WsEvent = { type: 'event', event, data };
-    const payload = JSON.stringify(msg);
-    if (only) {
-      if (only !== except && only.readyState === only.OPEN) only.send(payload);
-      return;
-    }
-    for (const c of clients) {
-      if (c !== except && c.readyState === c.OPEN) c.send(payload);
+    // Do not serialize a whole image history when the only listener is an MCP client.
+    let full: string | undefined, compact: string | undefined;
+    const message = (body: unknown) => JSON.stringify({ type: 'event', event, data: body } satisfies WsEvent);
+    for (const c of only ? [only] : clients) {
+      if (c === except || c.readyState !== c.OPEN) continue;
+      if (connectionOnly.has(c)) {
+        if (event === 'session-state') c.send(compact ??= message(connectionView(data as SessionSnapshot)));
+      } else {
+        c.send(full ??= message(data));
+      }
     }
   };
   const session = new KernelSession(adapter, pushEvent);
@@ -153,9 +177,11 @@ export function attachKernelBridge(
     }
   });
 
-  wss.on('connection', (ws: WebSocket) => {
+  wss.on('connection', (ws: WebSocket, request: IncomingMessage) => {
     clients.add(ws);
-    ws.send(JSON.stringify({ type: 'event', event: 'session-state', data: session.state }));
+    if (request.headers['x-atg-session-view'] === 'connection') connectionOnly.add(ws);
+    const visibleState = () => connectionOnly.has(ws) ? connectionView(session.state) : session.state;
+    ws.send(JSON.stringify({ type: 'event', event: 'session-state', data: visibleState() }));
     recording.joined(ws);
     ws.on('error', () => { /* 单连接错误不应影响 server 进程 */ });
     ws.on('close', () => {
@@ -174,7 +200,13 @@ export function attachKernelBridge(
         return;
       }
       const send = (r: RpcRes) => {
-        if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(r));
+        if (ws.readyState !== ws.OPEN) return;
+        const payload = JSON.stringify(r);
+        if (req.method === 'exportRun' && Buffer.byteLength(payload) > WORKBENCH_MESSAGE_BYTES) {
+          ws.send(JSON.stringify({ id: req.id, ok: false, error: '配图超过传输上限，请在工作台下载当前脚本。无需重跑。' }));
+        } else {
+          ws.send(payload);
+        }
       };
       try {
         const method = req.method;
@@ -183,7 +215,7 @@ export function attachKernelBridge(
           send({ id: req.id, ok: true, result: features });
           return;
         }
-        if (method === 'session.state') { send({ id: req.id, ok: true, result: session.state }); return; }
+        if (method === 'session.state') { send({ id: req.id, ok: true, result: visibleState() }); return; }
         if (method === 'refreshTargets') {
           const list = session.state.connected && session.state.mode === 'idle' && adapter.refreshTargets ? await adapter.refreshTargets() : adapter.listTargets();
           if (JSON.stringify(session.state.targets) !== JSON.stringify(list)) { session.state.targets = list; session.publish(); }
@@ -268,6 +300,22 @@ export function attachKernelBridge(
           send({ id: req.id, ok: true, result: undefined });
           return;
         }
+        if (method === 'previewScript') {
+          if (!Array.isArray(req.args) || req.args.length !== 1) throw new Error('previewScript 需要一份脚本');
+          const json = JSON.stringify(validateScript(req.args[0]));
+          const id = randomUUID();
+          previews.set(id, json);
+          if (previews.size > 4) previews.delete(previews.keys().next().value!);
+          send({ id: req.id, ok: true, result: { id } });
+          return;
+        }
+        if (method === 'exportRun') {
+          if (!Array.isArray(req.args) || req.args.length !== 1 || typeof req.args[0] !== 'string' || !req.args[0].trim()) {
+            throw new Error('exportRun 需要一个非空运行标识 runId');
+          }
+          send({ id: req.id, ok: true, result: exportRun(session.state, req.args[0]) });
+          return;
+        }
         if (method === 'loadScript') {
           session.assertIdle();
           // 把 Script JSON 推进当前工作台会话（将来 MCP script.open 一行调这里）。
@@ -292,6 +340,12 @@ export function attachKernelBridge(
             throw new Error('fromStepId 必须是脚本中存在的非空步骤 ID');
           }
           const { kind, includeProgress, plan } = playbackOptions(args[2]);
+          // A client can still be parsing a large file while a connection change is in flight.
+          // Compare on the server immediately before the runner acquires the session.
+          const generation = isObject(args[2]) ? args[2].connectionGeneration : undefined;
+          if (kind && generation !== undefined && generation !== connectionGeneration) {
+            throw new Error('读取脚本后软件连接已变化，未执行操作');
+          }
           const res = method === 'playbackTrace'
             ? await session.playback(script, fromStepId, 'script', 'trace')
             : await session.playback(script, fromStepId, kind, includeProgress, plan);
@@ -362,7 +416,9 @@ export function attachKernelBridge(
 
   return {
     getState: () => session.state,
+    getPreview: id => previews.get(id),
     close: () => new Promise<void>((resolve) => {
+      previews.clear();
       session.dispose();
       for (const client of clients) client.terminate();
       wss.close(() => resolve());

@@ -40,6 +40,18 @@ const server = createServer(async (req, res) => {
     // 否则浏览器会缓存旧版 app.js（尤其 UI 高频迭代时），表现为「代码已改、测试已绿，
     // 但浏览器里交互依旧坏的」——正是用户撞到的「点开始录制没反应」最可能的诱因之一。
     const noCache = { 'Cache-Control': 'no-cache, no-store, must-revalidate' };
+    if (url.startsWith('/preview/')) {
+      const headers = { 'Content-Type': 'application/json; charset=utf-8', ...noCache };
+      if (req.method !== 'GET') {
+        res.writeHead(405, { ...headers, Allow: 'GET' });
+        res.end();
+        return;
+      }
+      const json = bridge.getPreview(url.slice('/preview/'.length));
+      res.writeHead(json === undefined ? 404 : 200, headers);
+      res.end(json ?? JSON.stringify({ error: '预览不存在或已过期，请重新导入脚本' }));
+      return;
+    }
     if (url === '/health') {
       res.writeHead(200, { 'Content-Type': 'application/json', ...noCache });
       res.end(JSON.stringify({ service: 'electron-auto-test', protocol: 1, sessionId: bridge.getState().sessionId }));

@@ -10,6 +10,7 @@ export type JsonSchema = {
   properties?: Record<string, unknown>;
   additionalProperties?: boolean;
   required?: string[];
+  oneOf?: { required: string[] }[];
 };
 
 export type ToolDef = {
@@ -215,9 +216,10 @@ export const TOOL_DEFS: ToolDef[] = [
   },
   {
     name: 'actions.execute_steps',
-    description: '执行整份 Script，遵守步骤的 target，可按需返回本次运行的步骤状态。' + SCRIPT_JSON_RULES,
+    description: '执行脚本，传 path 或 script 其中一项。遵守步骤的 target，可按需返回本次运行的步骤状态。' + SCRIPT_JSON_RULES,
     inputSchema: obj({
       script: { description: 'Script 对象或 JSON 字符串' },
+      path: { type: 'string', pattern: '\\S', description: 'MCP 所在主机上的脚本文件。执行调用时读取的内容，不传输历史配图，不修改文件。' },
       fromStepId: { type: ['string', 'null'], description: '按精确步骤 ID 指定起点，后续组仍会执行。只复验一组时，传入仅含该组的独立 Script。省略或 null 表示从头执行。循环内起点只在首轮跳过前序步骤，后续轮仍可能写入。' },
       includeTrace: { type: 'boolean', description: '传 true 会运行脚本并返回 runId、progress 和 trace。counts 按 ID 统计结束次数，events 按序列出最近最多 100 次结束及条件判断 decision，omitted 为省略条数。求值成功也可能为 false。实际写入请另查软件回执。' },
       includeProgress: { type: 'boolean', description: '为 true 时另返回 runId 和 progress。progress 按步骤 ID 记录本次最后实际报告的 running、pass 或 fail。' },
@@ -225,17 +227,35 @@ export const TOOL_DEFS: ToolDef[] = [
   },
   {
     name: 'script.import',
-    description: '用 path 读取脚本文件，或用 json 传入文件原文。返回校验后的 Script 对象。要在工作台展示，另调用 script.open。' + SCRIPT_JSON_RULES,
+    description: '用 path 读取脚本文件，或用 json 传入文件原文。返回校验后的 Script 对象。只看稿件用 script.preview，需要在线编辑时用 script.open。' + SCRIPT_JSON_RULES,
     inputSchema: obj({
       json: { type: 'string' },
       path: { type: 'string' },
+      includeShots: { type: 'boolean', description: '默认保留配图。分析或修改带图脚本时传 false，仅从本次返回的脚本去掉 shots。' },
     }),
   },
   {
+    name: 'script.preview',
+    description: '传 path 或 script 其中一项，返回本机只读查看链接 url 和顶级步骤数 steps。无需连接软件，不替换在线稿或执行脚本。工作台只保留最近四份预览，关闭后链接失效。' + SCRIPT_JSON_RULES,
+    inputSchema: {
+      type: 'object', additionalProperties: false,
+      properties: {
+        path: { type: 'string', pattern: '\\S', description: 'MCP 所在主机上的脚本文件路径' },
+        script: { type: ['object', 'string'], description: 'Script 对象或 JSON 字符串' },
+      },
+      oneOf: [{ required: ['path'] }, { required: ['script'] }],
+    },
+  },
+  {
     name: 'script.export',
-    description: '把返回的 json 字段原样写入 UTF-8 脚本文件。报告另存，勿包装响应或再次编码。用 script.import({path}) 读回刚保存的文件并核对 steps。' + SCRIPT_JSON_RULES,
+    description: '按用户指定位置保存新的 UTF-8 脚本文件，不覆盖已有文件。传 {script,path} 保存手中稿并返回绝对路径 path。'
+      + '传 {runId,path} 保存当前已结束的整稿及本轮配图，另返回 runId、capturedStepIds、missingStepIds、notRunStepIds 和 noTargetStepIds。'
+      + '用 actions.execute_steps 开启 includeProgress 取得 runId。勿为配图重跑。'
+      + '只传 {script} 时，把返回的 json 字段原样写入 UTF-8 脚本文件。报告另存，勿包装响应或再次编码。用 script.import({path}) 读回刚保存的文件并核对 steps。' + SCRIPT_JSON_RULES,
     inputSchema: obj({
-      script: { description: 'Script 对象' },
+      script: { type: ['object', 'string'], description: 'Script 对象或 JSON 字符串，与 runId 互斥' },
+      runId: { type: 'string', pattern: '\\S', description: '当前整稿的运行标识，必须同时提供 path' },
+      path: { type: 'string', pattern: '\\S', description: 'MCP 所在主机上的新文件路径，包含文件名' },
     }),
   },
   {

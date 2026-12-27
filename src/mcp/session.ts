@@ -10,6 +10,7 @@ import { discoverWindowsApps } from './windows-discovery';
 import { PendingWorkbenchCleanup, WorkbenchExitedDuringStart, startWorkbench, stopWorkbench, type WorkbenchHandle } from './workbench';
 import WebSocket from 'ws';
 import { RpcClient, type RpcSocket } from '../transport/rpc-client';
+import { WORKBENCH_MESSAGE_BYTES } from '../session/transfer-limit';
 import { WorkbenchAdapter } from './workbench-adapter';
 import { httpToKernelWs } from './bridge-rpc';
 import { parseLoadScriptArg } from '../ui/bridge-server';
@@ -37,6 +38,9 @@ export function createLiveSession(root = PROJECT_ROOT, options: { workbenchUrl?:
     openingSocket = undefined;
   };
   let starting: Promise<WorkbenchHandle> | undefined;
+  // Concurrent implicit calls may share the default startup. An explicit selection
+  // must not adopt a request that was still reading a file with no destination.
+  let selectionRevision = 0;
   let disposal: Promise<void> | undefined;
   let stoppingWorkbench: ReturnType<typeof stopWorkbench> | undefined;
   let cleanupOnly = false;
@@ -107,6 +111,7 @@ export function createLiveSession(root = PROJECT_ROOT, options: { workbenchUrl?:
       const port = requested ?? (workbench ? portOf(workbench) : undefined);
       const sameBorrowedPort = recheck && workbench && !conflicts(workbench);
       // Explicit starts and the first RPC must not race to replace the same owned handle.
+      if (opts) selectionRevision++;
       starting = openWorkbench({ root, port, cdpPort: opts?.cdpPort ?? lastPort })
         .catch(error => {
           if (error instanceof PendingWorkbenchCleanup) {
@@ -141,7 +146,15 @@ export function createLiveSession(root = PROJECT_ROOT, options: { workbenchUrl?:
       throw new Error('旧工作台连接已断开，无法核实原会话，请通过 workbench.start 重新选择');
     }
     assertCurrent(handle);
-    const candidate = new RpcClient(httpToKernelWs(handle.url), { createSocket: url => new WebSocket(url) as unknown as RpcSocket });
+    const candidate = new RpcClient(httpToKernelWs(handle.url), {
+      createSocket: url => new WebSocket(url, { headers: { 'x-atg-session-view': 'connection' } }) as unknown as RpcSocket,
+      validateRequest(method, payload) {
+        if (Buffer.byteLength(payload) <= WORKBENCH_MESSAGE_BYTES) return;
+        throw new Error(method === 'previewScript'
+          ? '预览脚本超过传输上限，请从工作台离线查看页打开本地文件'
+          : '请求超过工作台传输上限，未发送。执行带图稿请直接传文件 path');
+      },
+    });
     openingSocket = candidate;
     try {
       // A server may hand its port to another process between /health and the WS upgrade.
@@ -158,8 +171,30 @@ export function createLiveSession(root = PROJECT_ROOT, options: { workbenchUrl?:
       if (openingSocket === candidate) openingSocket = undefined;
     }
   };
+  // Reading a script from disk may yield to a concurrent workbench.start. A request
+  // that began on A must never send the document to B, even before its first RPC.
+  const requests = new AsyncLocalStorage<{
+    initial?: WorkbenchHandle | Promise<WorkbenchHandle>;
+    revision: number;
+    connection: object;
+    connectionGeneration?: number;
+    selected?: Promise<WorkbenchHandle>;
+    client?: Promise<RpcClient>;
+  }>();
+  const requestWorkbench = () => {
+    const scope = requests.getStore();
+    if (!scope) return ensureWorkbench();
+    return scope.selected ??= (async () => {
+      if (!scope.initial && scope.revision !== selectionRevision) throw new Error('工作台已切换，未发送请求');
+      const initial = scope.initial && await scope.initial;
+      if (initial) assertCurrent(initial);
+      const handle = await ensureWorkbench();
+      if (initial && initial !== handle) throw new Error('工作台已切换，未发送请求');
+      return handle;
+    })();
+  };
   const resolveRpc = async () => {
-    const handle = await ensureWorkbench();
+    const handle = await requestWorkbench();
     assertCurrent(handle);
     if (rpc && !rpc.isClosed) return rpc;
     let pending = connecting.get(handle);
@@ -171,17 +206,33 @@ export function createLiveSession(root = PROJECT_ROOT, options: { workbenchUrl?:
   };
   // A tool may read state, wait for a port, then write. Never reacquire a
   // replacement endpoint halfway through that sequence, even after a stop.
-  const requests = new AsyncLocalStorage<{ client?: Promise<RpcClient> }>();
   const getRpc = () => {
     const request = requests.getStore();
     if (!request) return resolveRpc();
     return request.client ??= resolveRpc();
   };
-  const inner = new WorkbenchAdapter(getRpc, () => lastPort);
+  const inner = new WorkbenchAdapter(getRpc, () => lastPort, () => requests.getStore());
 
   const deps: McpDeps & { dispose: () => Promise<void> } = {
     adapter: inner,
-    withWorkbenchRequest: call => requests.run({}, call),
+    withWorkbenchRequest: call => requests.run({
+      initial: workbench ?? starting, revision: selectionRevision, connection: inner.currentConnection,
+    }, call),
+    async observeFileDestination() {
+      // A borrowed workbench may already be connected by another client. Subscribe
+      // before yielding to file I/O, without launching anything for a missing file.
+      const request = requests.getStore();
+      if (!request || starting || (!workbench && !options.workbenchUrl)) return false;
+      const generation = await inner.observeConnection();
+      // An older workbench cannot reject a stale file when its connection
+      // notification is still in flight. Only file playback needs this protocol.
+      if (typeof generation !== 'number' || !Number.isSafeInteger(generation) || generation < 0) {
+        throw new Error('无法核实被测软件连接，未执行操作。请更新并重启工作台后再按文件运行');
+      }
+      request.connectionGeneration = generation;
+      request.connection = inner.currentConnection;
+      return true;
+    },
     discoverApp: name => discoverWindowsApps(root, name),
     executeWithTrace: (script, fromStepId) => inner.executeWithTrace(script, fromStepId),
     executeScript: (script, fromStepId, kind, includeProgress) => inner.execute(script, fromStepId, kind, includeProgress),
@@ -235,6 +286,25 @@ export function createLiveSession(root = PROJECT_ROOT, options: { workbenchUrl?:
       const script = parseLoadScriptArg(raw);
       await inner.loadScript(script);
       return script;
+    },
+    async previewScript(script) {
+      const selected = await requestWorkbench();
+      assertCurrent(selected);
+      const url = new URL('/?preview=1', selected.url);
+      if (url.protocol !== 'http:' || !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname) || url.username || url.password) {
+        throw new Error('离线预览需要本机工作台地址');
+      }
+      url.hash = await inner.previewScript(script);
+      // The original WebSocket can outlive the HTTP listener serving the preview.
+      if (selected.check && !await selected.check()) throw new Error('预览工作台已失联或更换，请重新选择工作台');
+      assertCurrent(selected);
+      return url.href;
+    },
+    async exportRun(runId) {
+      if (!workbench && !starting && !options.workbenchUrl) {
+        throw new Error('尚未选择工作台，请在完成这次运行的工作台导出');
+      }
+      return inner.exportRun(runId);
     },
     dispose() {
       if (disposal) return disposal;
