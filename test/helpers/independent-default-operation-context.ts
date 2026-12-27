@@ -40,7 +40,13 @@ export async function bounded<T>(promise: Promise<T>, label: string): Promise<T>
   } finally { clearTimeout(timer); }
 }
 
-type Trace = { object: string; operation: string; detail?: string; count?: number };
+type Trace = {
+  object: string; operation: string; detail?: string; count?: number;
+  evaluation?: {
+    throwOnSideEffect?: boolean; returnByValue?: boolean; awaitPromise?: boolean; timeout?: number;
+    contextId?: number; uniqueContextId?: string;
+  };
+};
 type DomFixture = ReturnType<typeof makeDom>;
 
 function makeDom(object: string, trace: Trace[]) {
@@ -238,6 +244,12 @@ export class ContextFixture {
             socket.send(JSON.stringify({ method: 'Runtime.executionContextCreated', params: { context: { id: 7, auxData: { isDefault: false } } } }));
           } else if (request.method === 'Runtime.evaluate') {
             try {
+              const { expression, throwOnSideEffect, returnByValue, awaitPromise, timeout, contextId, uniqueContextId } = request.params;
+              this.trace.push({
+                object: 'B', operation: throwOnSideEffect ? 'read-expression' : 'guest-expression',
+                detail: expression, count: this.counts().B,
+                evaluation: { throwOnSideEffect, returnByValue, awaitPromise, timeout, contextId, uniqueContextId },
+              });
               const value = await this.evaluate(this.b, 'B', request.params.expression);
               if (request.params.returnByValue === false && value !== null && ['function', 'object'].includes(typeof value)) {
                 const objectId = String(++nextObject);
@@ -267,8 +279,22 @@ export class ContextFixture {
       });
     });
     const port = (this.server.address() as { port: number }).port;
-    const page = {
-      url: () => 'https://a.fixture.invalid/', title: async () => 'A', isClosed: () => false,
+    // Keep the main frame and its default execution world stable across independent CDP sessions.
+    const frame = {
+      id: this.mainId, url: this.a.window.location.href, securityOrigin: this.a.window.location.origin,
+      loaderId: 'document-A', mimeType: 'text/html',
+    };
+    const world = {
+      id: 1, uniqueId: '101.102', name: '', origin: frame.securityOrigin,
+      auxData: { frameId: frame.id, isDefault: true, type: 'default' },
+    };
+    const mainFrame = {
+      page: (): unknown => page, isDetached: () => this.closed, url: () => frame.url,
+      parentFrame: () => null, childFrames: () => [],
+    };
+    const page = Object.assign(new EventEmitter(), {
+      url: mainFrame.url, title: async () => 'A', isClosed: () => this.closed,
+      mainFrame: () => mainFrame, frames: () => [mainFrame],
       evaluate: (expression: unknown, argument?: unknown) => this.evaluate(this.a, 'A', expression, this.hostArgument(argument)),
       evaluateHandle: async (expression: unknown, argument?: unknown) =>
         this.hostHandle(await this.evaluate(this.a, 'A', expression, this.hostArgument(argument))),
@@ -288,22 +314,31 @@ export class ContextFixture {
         // Deliberately marked synthetic capture bytes identify the boundary actually photographed.
         return Buffer.from(`capture:A:count=${this.counts().A}`);
       },
-      context: () => context,
-    };
+      context: (): unknown => context,
+    });
     const context = {
       pages: () => options.noMain ? [] : [page],
       newCDPSession: async (candidate: unknown) => {
-        if (candidate !== page) throw new Error('Wrong Page identity probe');
-        return { send: async (method: string, params?: Record<string, unknown>) => {
+        if (candidate !== page && candidate !== mainFrame) throw new Error('Wrong Page identity probe');
+        const session = new EventEmitter();
+        return Object.assign(session, { send: async (method: string, params?: Record<string, unknown>) => {
+          if (method === 'Page.getFrameTree') return { frameTree: { frame } };
+          if (method === 'Runtime.enable') {
+            session.emit('Runtime.executionContextCreated', { context: world });
+            return {};
+          }
           // Check the requested CDP mode here. Real Chromium enforces the side-effect guard in the live suites.
           if (method === 'Runtime.evaluate') {
+            if (params?.uniqueContextId !== world.uniqueId || params.contextId !== undefined) {
+              throw new Error('Expected the current default execution context');
+            }
             if (typeof params?.expression !== 'string' || params.throwOnSideEffect !== true ||
                 params.returnByValue !== true || params.awaitPromise === true ||
                 typeof params.timeout !== 'number' || !Number.isFinite(params.timeout) || params.timeout <= 0) {
               throw new Error('Expected bounded, synchronous, side-effect-checked evaluation');
             }
             try {
-              this.trace.push({ object: 'A', operation: 'read-expression', detail: params.expression });
+              this.trace.push({ object: 'A', operation: 'read-expression', detail: params.expression, count: this.counts().A });
               const value = await this.evaluate(this.a, 'A', params.expression);
               const stop = this.readExpressionGate;
               this.readExpressionGate = undefined;
@@ -314,7 +349,10 @@ export class ContextFixture {
           if (method !== 'Target.getTargetInfo') throw new Error(`Unexpected Page CDP method ${method}`);
           this.trace.push({ object: 'A', operation: 'native-identity' });
           return { targetInfo: { targetId: 'A', type: 'page' } };
-        }, detach: async () => { this.trace.push({ object: 'A', operation: 'identity-detach' }); } };
+        }, detach: async () => {
+          session.removeAllListeners();
+          this.trace.push({ object: 'A', operation: 'identity-detach' });
+        } });
       },
     };
     const browser = Object.assign(new EventEmitter(), {
@@ -326,7 +364,7 @@ export class ContextFixture {
         },
         detach: async () => {},
       }),
-      close: async () => { this.closed = true; browser.emit('disconnected'); },
+      close: async () => { this.closed = true; page.emit('close', page); browser.emit('disconnected'); },
     });
     vi.spyOn(chromium, 'connectOverCDP').mockResolvedValue(browser as unknown as Browser);
     const raw = [
