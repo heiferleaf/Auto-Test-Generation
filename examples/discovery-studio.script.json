@@ -1,0 +1,142 @@
+{
+  "schema": "electron-auto-test/step/v2",
+  "app": {"name":"筹备室 · 春日读书会"},
+  "steps": [
+    {
+      "id":"assistant-create-or-review-materials","type":"wait","source":"agent","control":{"kind":"sequence","name":"核对项目资料，只补缺少的作品"},
+      "children": [
+        {"id":"check-drafts","type":"assert","source":"agent","expect":{"kind":"expr","value":"[...document.querySelectorAll('#reader #comment')].every(field => field.value === '')"},"meta":{"note":"打开其他资料前，保留尚未提交的批注"}},
+        {"id":"materials-home","type":"click","source":"agent","locator":{"role":"button","name":"项目主页","textExact":true}},
+        {"id":"project-ready","type":"waitUntil","source":"agent","params":{"assertion":{"kind":"textContains","locator":{"css":"#overview h1"},"value":"春日读书会"},"timeoutMs":5000}},
+        {"id":"check-files","type":"assert","source":"agent","expect":{"kind":"expr","value":"(() => {\n  const expected = [\"活动网页 W1\",\"现场演示 P1\",\"筹备文档 D1\"];\n  const names = [...document.querySelectorAll('#files > button')].map(button => button.innerText.trim());\n  if (!names.length) return document.querySelector('#files')?.innerText.trim() === '暂无资料';\n  return names.every((name, i) => expected.includes(name) && names.indexOf(name) === i);\n})()"},"meta":{"note":"每类资料最多一份，重复或未知文件需先核实"}},
+        {
+          "id":"materials-create","type":"assert","source":"agent","control":{"kind":"if","name":"空项目一次制作三种资料","condition":{"kind":"expr","value":"document.querySelector('#files')?.innerText.trim() === '暂无资料'"}},
+          "children": [
+            {
+              "id":"materials-create-steps","type":"wait","source":"agent","control":{"kind":"sequence","name":"空项目一次制作三种资料"},
+              "children": [
+                {"id":"materials-assistant","type":"click","source":"agent","locator":{"role":"button","name":"筹备助手","textExact":true}},
+                {"id":"materials-empty","type":"assert","source":"agent","expect":{"kind":"expr","value":"document.querySelector('#request')?.value === ''"},"meta":{"note":"保留已有草稿"}},
+                {"id":"materials-request","type":"fill","source":"agent","locator":{"role":"textbox","name":"需要哪些资料？我会做网页、演示和文档，也可以一起制作。","textExact":true},"params":{"value":"请为春日读书会制作活动网页、演示和文档，主题是社区花园交换最近读过的一本书。"}},
+                {"id":"materials-submit","type":"click","source":"agent","locator":{"role":"button","name":"生成资料","textExact":true}},
+                {"id":"materials-receipt","type":"waitUntil","source":"agent","params":{"assertion":{"kind":"expr","value":"(() => {\n  const expected = [\"活动网页 W1\",\"现场演示 P1\",\"筹备文档 D1\"];\n  const names = [...document.querySelectorAll('#files > button')].map(button => button.innerText.trim());\n  return names.length === expected.length && expected.every(name => names.includes(name));\n})()"},"timeoutMs":5000}}
+              ]
+            }
+          ]
+        },
+        {
+          "id":"add-web","type":"assert","source":"agent","control":{"kind":"if","name":"缺少活动网页时补一份","condition":{"kind":"expr","value":"![...document.querySelectorAll('#files > button')].map(button => button.innerText.trim()).includes('活动网页 W1')"}},
+          "children": [
+            {
+              "id":"add-web-steps","type":"wait","source":"agent","control":{"kind":"sequence","name":"缺少活动网页时补一份"},
+              "children": [
+                {"id":"add-web-assistant","type":"click","source":"agent","locator":{"role":"button","name":"筹备助手","textExact":true}},
+                {"id":"add-web-empty","type":"assert","source":"agent","expect":{"kind":"expr","value":"document.querySelector('#request')?.value === ''"},"meta":{"note":"保留已有草稿"}},
+                {"id":"add-web-request","type":"fill","source":"agent","locator":{"role":"textbox","name":"需要哪些资料？我会做网页、演示和文档，也可以一起制作。","textExact":true},"params":{"value":"为春日读书会补充一份活动网页。"}},
+                {"id":"add-web-submit","type":"click","source":"agent","locator":{"role":"button","name":"生成资料","textExact":true}},
+                {"id":"added-web","type":"waitUntil","source":"agent","params":{"assertion":{"kind":"visible","locator":{"role":"button","name":"活动网页 W1","textExact":true}},"timeoutMs":5000}}
+              ]
+            }
+          ]
+        },
+        {
+          "id":"add-presentation","type":"assert","source":"agent","control":{"kind":"if","name":"缺少现场演示时补一份","condition":{"kind":"expr","value":"![...document.querySelectorAll('#files > button')].map(button => button.innerText.trim()).includes('现场演示 P1')"}},
+          "children": [
+            {
+              "id":"add-presentation-steps","type":"wait","source":"agent","control":{"kind":"sequence","name":"缺少现场演示时补一份"},
+              "children": [
+                {"id":"add-presentation-assistant","type":"click","source":"agent","locator":{"role":"button","name":"筹备助手","textExact":true}},
+                {"id":"add-presentation-empty","type":"assert","source":"agent","expect":{"kind":"expr","value":"document.querySelector('#request')?.value === ''"},"meta":{"note":"保留已有草稿"}},
+                {"id":"add-presentation-request","type":"fill","source":"agent","locator":{"role":"textbox","name":"需要哪些资料？我会做网页、演示和文档，也可以一起制作。","textExact":true},"params":{"value":"为春日读书会补充一份现场演示。"}},
+                {"id":"add-presentation-submit","type":"click","source":"agent","locator":{"role":"button","name":"生成资料","textExact":true}},
+                {"id":"added-presentation","type":"waitUntil","source":"agent","params":{"assertion":{"kind":"visible","locator":{"role":"button","name":"现场演示 P1","textExact":true}},"timeoutMs":5000}}
+              ]
+            }
+          ]
+        },
+        {
+          "id":"add-document","type":"assert","source":"agent","control":{"kind":"if","name":"缺少筹备文档时补一份","condition":{"kind":"expr","value":"![...document.querySelectorAll('#files > button')].map(button => button.innerText.trim()).includes('筹备文档 D1')"}},
+          "children": [
+            {
+              "id":"add-document-steps","type":"wait","source":"agent","control":{"kind":"sequence","name":"缺少筹备文档时补一份"},
+              "children": [
+                {"id":"add-document-assistant","type":"click","source":"agent","locator":{"role":"button","name":"筹备助手","textExact":true}},
+                {"id":"add-document-empty","type":"assert","source":"agent","expect":{"kind":"expr","value":"document.querySelector('#request')?.value === ''"},"meta":{"note":"保留已有草稿"}},
+                {"id":"add-document-request","type":"fill","source":"agent","locator":{"role":"textbox","name":"需要哪些资料？我会做网页、演示和文档，也可以一起制作。","textExact":true},"params":{"value":"为春日读书会补充一份筹备文档。"}},
+                {"id":"add-document-submit","type":"click","source":"agent","locator":{"role":"button","name":"生成资料","textExact":true}},
+                {"id":"added-document","type":"waitUntil","source":"agent","params":{"assertion":{"kind":"visible","locator":{"role":"button","name":"筹备文档 D1","textExact":true}},"timeoutMs":5000}}
+              ]
+            }
+          ]
+        },
+        {"id":"materials-complete","type":"assert","source":"agent","expect":{"kind":"expr","value":"(() => {\n  const expected = [\"活动网页 W1\",\"现场演示 P1\",\"筹备文档 D1\"];\n  const names = [...document.querySelectorAll('#files > button')].map(button => button.innerText.trim());\n  return names.length === expected.length && expected.every(name => names.includes(name));\n})()"},"meta":{"note":"项目资料中三类作品各一份"}}
+      ]
+    },
+    {
+      "id":"inspect-web-and-mobile","type":"wait","source":"agent","control":{"kind":"sequence","name":"检查网页的电脑和手机预览"},
+      "children": [
+        {"id":"web-open","type":"click","source":"agent","locator":{"role":"button","name":"活动网页 W1","textExact":true}},
+        {"id":"web-desktop-content","type":"waitUntil","source":"agent","params":{"assertion":{"kind":"textContains","locator":{"css":"#reader article"},"value":"电脑端 · 双列布局"},"timeoutMs":5000}},
+        {"id":"web-content","type":"assert","source":"agent","expect":{"kind":"textContains","locator":{"css":"#reader article"},"value":"签到处在银杏树下"}},
+        {"id":"mobile-preview-open","type":"click","source":"agent","locator":{"role":"button","name":"手机预览","textExact":true}},
+        {"id":"mobile-layout-result","type":"waitUntil","source":"agent","params":{"assertion":{"kind":"textContains","locator":{"css":"#reader article"},"value":"手机端 · 单列布局"},"timeoutMs":5000}},
+        {"id":"mobile-content-result","type":"assert","source":"agent","expect":{"kind":"textContains","locator":{"css":"#reader article"},"value":"签到处在银杏树下"}}
+      ]
+    },
+    {
+      "id":"inspect-presentation","type":"wait","source":"agent","control":{"kind":"sequence","name":"核对演示首页并翻到第二页"},
+      "children": [
+        {"id":"presentation-open","type":"click","source":"agent","locator":{"role":"button","name":"现场演示 P1","textExact":true}},
+        {"id":"presentation-page-one","type":"waitUntil","source":"agent","params":{"assertion":{"kind":"textContains","locator":{"css":"#reader article"},"value":"主讲人 林青"},"timeoutMs":5000}},
+        {"id":"presentation-at-first","type":"assert","source":"agent","expect":{"kind":"textContains","locator":{"css":"#reader article"},"value":"1 / 2"}},
+        {"id":"presentation-next","type":"click","source":"agent","locator":{"role":"button","name":"下一页","textExact":true}},
+        {"id":"presentation-page-two","type":"waitUntil","source":"agent","params":{"assertion":{"kind":"textContains","locator":{"css":"#reader article"},"value":"圆桌讨论 15:20"},"timeoutMs":5000}},
+        {"id":"presentation-at-second","type":"assert","source":"agent","expect":{"kind":"textContains","locator":{"css":"#reader article"},"value":"2 / 2"}}
+      ]
+    },
+    {
+      "id":"comment-doc-if-needed","type":"wait","source":"agent","control":{"kind":"sequence","name":"核对文档并按需批注"},
+      "children": [
+        {"id":"doc-open","type":"click","source":"agent","locator":{"role":"button","name":"筹备文档 D1","textExact":true}},
+        {"id":"doc-content","type":"waitUntil","source":"agent","params":{"assertion":{"kind":"textContains","locator":{"css":"#reader article"},"value":"联络点 北门书亭"},"timeoutMs":5000}},
+        {"id":"check-comments","type":"assert","source":"agent","expect":{"kind":"expr","value":"!!document.querySelector('section:not([hidden]) > #comments') && [...document.querySelectorAll('#comments > li')].filter(row => row.innerText.trim() === '请在布置前确认备用桌椅数量。').length <= 1"},"meta":{"note":"同一条批注不能重复出现"}},
+        {
+          "id":"comment-create","type":"assert","source":"agent","control":{"kind":"if","name":"缺少时保存批注","condition":{"kind":"expr","value":"[...document.querySelectorAll('#comments > li')].filter(row => row.innerText.trim() === '请在布置前确认备用桌椅数量。').length === 0"}},
+          "children": [
+            {
+              "id":"comment-create-steps","type":"wait","source":"agent","control":{"kind":"sequence","name":"缺少时保存批注"},
+              "children": [
+                {"id":"comment-empty","type":"assert","source":"agent","expect":{"kind":"expr","value":"document.querySelector('#comment')?.value === ''"},"meta":{"note":"保护尚未提交的内容"}},
+                {"id":"comment-fill","type":"fill","source":"agent","locator":{"role":"textbox","name":"批注","textExact":true},"params":{"value":"请在布置前确认备用桌椅数量。"}},
+                {"id":"comment-save","type":"click","source":"agent","locator":{"role":"button","name":"保存批注","textExact":true}}
+              ]
+            }
+          ]
+        },
+        {"id":"comment-receipt","type":"waitUntil","source":"agent","params":{"assertion":{"kind":"expr","value":"[...document.querySelectorAll('#comments > li')].filter(row => row.innerText.trim() === '请在布置前确认备用桌椅数量。').length === 1"},"timeoutMs":5000}}
+      ]
+    },
+    {
+      "id":"save-private-note-if-needed","type":"wait","source":"agent","control":{"kind":"sequence","name":"核对并保存个人便签"},
+      "children": [
+        {"id":"notes-open","type":"click","source":"agent","locator":{"role":"button","name":"我的便签","textExact":true}},
+        {"id":"notes-ready","type":"waitUntil","source":"agent","params":{"assertion":{"kind":"textContains","locator":{"css":"#notebook h1"},"value":"我的便签"},"timeoutMs":5000}},
+        {"id":"check-notes","type":"assert","source":"agent","expect":{"kind":"expr","value":"!!document.querySelector('section:not([hidden]) > #notes') && [...document.querySelectorAll('#notes > li')].filter(row => row.innerText.trim() === '周六带一本可交换的书，提前到银杏树下签到。').length <= 1"},"meta":{"note":"同一条便签不能重复出现"}},
+        {
+          "id":"note-create","type":"assert","source":"agent","control":{"kind":"if","name":"缺少时保存便签","condition":{"kind":"expr","value":"[...document.querySelectorAll('#notes > li')].filter(row => row.innerText.trim() === '周六带一本可交换的书，提前到银杏树下签到。').length === 0"}},
+          "children": [
+            {
+              "id":"note-create-steps","type":"wait","source":"agent","control":{"kind":"sequence","name":"缺少时保存便签"},
+              "children": [
+                {"id":"note-empty","type":"assert","source":"agent","expect":{"kind":"expr","value":"document.querySelector('#note')?.value === ''"},"meta":{"note":"保护尚未提交的内容"}},
+                {"id":"note-fill","type":"fill","source":"agent","locator":{"role":"textbox","name":"仅自己可见","textExact":true},"params":{"value":"周六带一本可交换的书，提前到银杏树下签到。"}},
+                {"id":"note-save","type":"click","source":"agent","locator":{"role":"button","name":"保存便签","textExact":true}}
+              ]
+            }
+          ]
+        },
+        {"id":"note-receipt","type":"waitUntil","source":"agent","params":{"assertion":{"kind":"expr","value":"[...document.querySelectorAll('#notes > li')].filter(row => row.innerText.trim() === '周六带一本可交换的书，提前到银杏树下签到。').length === 1"},"timeoutMs":5000}}
+      ]
+    }
+  ]
+}

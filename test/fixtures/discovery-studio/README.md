@@ -34,3 +34,14 @@ const readEvents = page => page.evaluate(() => JSON.parse(sessionStorage.getItem
 每项含 action 和 id。请求 R1、R2 等、批注及便签另带 text。委托后要在项目资料区对比前后变化。每次点击在对应对象详情核实正文，再执行后续动作。事件能证明动作发生，不能代替受试 Agent 在公开 MCP 中读到本次业务结果。独立回放前关闭探索实例，用新 profile 打开空项目。在该回放窗口原状态再跑一次，确认没有新增请求或写入。刷新同窗保留记录。关闭自建实例后仅清理自建目录。
 
 仓库根目录运行 `npm.cmd test -- test/discovery-studio.test.ts --no-cache` 检查本地控件、作用对象和记录。此检查使用 jsdom，实际 Electron、公开 MCP、轻量 Agent 和调用预算需在独立实验中核实。
+
+## 独立回放已有示例
+
+[回归示例](../../../examples/discovery-studio.script.json)供复核者使用。不要向独立发现任务的受试 Agent 提供本页或示例。它能从八种不同资料组合开始，补足缺项，核对现有批注和便签，遇到同类型重复项或未提交批注会停止。Windows 下先把 `ATG_RENDERED_TEXT_ELECTRON` 设为本机 Electron 测试运行时的绝对路径，再在仓库根目录执行以下命令。
+
+```powershell
+$env:GENERIC_OBSERVATION_LIVE = '1'
+npm.cmd run test:desktop -- test/discovery-studio-replay.browser.test.ts --no-cache --maxWorkers=1 --minWorkers=1
+```
+
+结果须包含 20 项通过。仅运行默认套件时这些图形测试会跳过。各场景使用独立本地数据和公开 MCP，另由观察者对照实际操作与新增记录。
