@@ -1,13 +1,31 @@
 import { randomUUID } from 'node:crypto';
-import type { Frame, Page } from 'playwright';
+import type { Frame, JSHandle, Page } from 'playwright';
 import type { TargetEntry } from './targets';
 import { PlaywrightFrameTarget } from './webview-session';
 
 /** The browser exposes frameElement only across an accessible parent boundary.
  * A URL comparison would incorrectly accept sandboxed frames or reject srcdoc.
  */
-type EmbeddedTitle = string | null | undefined; // title, confirmed inaccessible, or no reliable response
-async function readEmbeddedTitle(frame: Frame, signal: AbortSignal): Promise<EmbeddedTitle> {
+type ObservedDocument = { title: string; identity: string; recordingToken?: string };
+type Observation = ObservedDocument | null | undefined; // observed, inaccessible, or no reliable response
+
+// One private handle per parent realm. Old documents are weak keys. Nothing is installed in
+// the application's globals or DOM and an anchor change keeps the same Document object.
+type DocumentMap = JSHandle<WeakMap<Document, string>>;
+const registries = new WeakMap<Frame, Promise<DocumentMap>>();
+function documentMap(parent: Frame): Promise<DocumentMap> {
+  const existing = registries.get(parent);
+  if (existing) return existing;
+  const pending = parent.evaluateHandle(() => new WeakMap<Document, string>());
+  registries.set(parent, pending);
+  void pending.catch(() => { if (registries.get(parent) === pending) registries.delete(parent); });
+  return pending;
+}
+
+async function readDocument(frame: Frame, signal: AbortSignal, retry = true): Promise<Observation> {
+  const parent = frame.parentFrame();
+  if (!parent) return null;
+  let registry: Promise<DocumentMap> | undefined;
   try {
     // A native guest may leave an empty Frame even after removal. Its host knows immediately
     // whether there is a readable document, without waiting for a guest renderer to respond.
@@ -15,7 +33,10 @@ async function readEmbeddedTitle(frame: Frame, signal: AbortSignal): Promise<Emb
     const release = () => { void owner.dispose().catch(() => undefined); };
     if (signal.aborted) { release(); return; }
     signal.addEventListener('abort', release, { once: true });
-    return await owner.evaluate(element => {
+    registry = documentMap(parent);
+    const documents = await registry;
+    if (signal.aborted) return;
+    return await owner.evaluate((element, { documents, next }) => {
       const doc = (element as HTMLIFrameElement).contentDocument;
       let current: Window | null = doc?.defaultView ?? null;
       if (!doc || !current || current === current.top) return null;
@@ -24,9 +45,21 @@ async function readEmbeddedTitle(frame: Frame, signal: AbortSignal): Promise<Emb
         if (!parentView || parentView !== current.parent) return null;
         current = parentView;
       }
-      return doc.title;
-    });
+      const identity = documents.get(doc) ?? next;
+      documents.set(doc, identity);
+      const recordingToken = Object.getOwnPropertyDescriptor(doc.defaultView!, '__atgFrameToken')?.value;
+      return { title: doc.title, identity, recordingToken };
+    }, { documents, next: randomUUID() });
   } catch {
+    // Reloading a parent keeps its Frame but destroys its execution realm. Refresh only
+    // a dead registry. A single detached child must not invalidate the IDs of its siblings.
+    if (registry && retry && !signal.aborted && !frame.isDetached()) {
+      const alive = await registry.then(map => map.evaluate(() => true)).catch(() => false);
+      if (!alive && !signal.aborted) {
+        if (registries.get(parent) === registry) registries.delete(parent);
+        return readDocument(frame, signal, false);
+      }
+    }
     // A navigation or a lost reply does not prove the frame is cross-origin.
     return;
   }
@@ -34,21 +67,21 @@ async function readEmbeddedTitle(frame: Frame, signal: AbortSignal): Promise<Emb
 
 // Release even when the remote evaluation never returns. Late handles are released on arrival.
 // Keep at most one outstanding read per Frame. Its expired result cannot repopulate a later list.
-const probing = new WeakMap<Frame, Promise<EmbeddedTitle>>();
-function embeddedTitle(frame: Frame): Promise<EmbeddedTitle> {
+const probing = new WeakMap<Frame, Promise<Observation>>();
+function observe(frame: Frame): Promise<Observation> {
   const pending = probing.get(frame);
   if (pending) return pending;
-  const result = new Promise<EmbeddedTitle>(resolve => {
+  const result = new Promise<Observation>(resolve => {
     const controller = new AbortController();
     const deadline = setTimeout(() => {
       controller.abort();
       resolve(undefined);
     }, 1000);
-    void readEmbeddedTitle(frame, controller.signal).then(title => {
+    void readDocument(frame, controller.signal).then(doc => {
       clearTimeout(deadline);
       controller.abort();
       probing.delete(frame);
-      resolve(title);
+      resolve(doc);
     });
   });
   probing.set(frame, result);
@@ -56,20 +89,22 @@ function embeddedTitle(frame: Frame): Promise<EmbeddedTitle> {
 }
 
 /** A Frame object can outlive the document it contained during discovery. */
-export async function assertEmbeddedAccess(frame: Frame): Promise<void> {
-  if (frame.isDetached() || await embeddedTitle(frame) == null || frame.isDetached()) {
-    throw new Error('CDP_TARGET_UNAVAILABLE: 无法确认子页面仍属于同源宿主，请重新读取界面列表');
+export async function assertEmbeddedAccess(frame: Frame, identity?: string): Promise<ObservedDocument> {
+  const doc = frame.isDetached() ? null : await observe(frame);
+  if (!doc || frame.isDetached() || (identity !== undefined && doc.identity !== identity)) {
+    throw new Error('CDP_TARGET_UNAVAILABLE: 子页面已更换或无法确认同源归属，请重新读取界面列表');
   }
+  return doc;
 }
 
 /** Discovery and recording share the identity of a still accessible Frame. */
-export function embeddedFrameEntry(frame: Frame, title: string, prior?: TargetEntry): TargetEntry {
-  const existing = prior?.info.id.startsWith('frame-') ? prior : undefined;
+export function embeddedFrameEntry(frame: Frame, title: string, identity?: string, prior?: TargetEntry): TargetEntry {
+  const existing = prior?.info.id.startsWith('frame-') && prior.frameDocument === identity ? prior : undefined;
   const id = existing?.info.id ?? 'frame-' + randomUUID();
   return {
     info: { id, type: 'webview', title: title || frame.name() || 'iframe', isMain: false },
-    target: existing?.target ?? new PlaywrightFrameTarget(id, frame, () => assertEmbeddedAccess(frame)),
-    page: frame.page(), frame,
+    target: existing?.target ?? new PlaywrightFrameTarget(id, frame, async () => { await assertEmbeddedAccess(frame, identity); }),
+    page: frame.page(), frame, frameDocument: identity,
   };
 }
 
@@ -84,15 +119,15 @@ export async function discoverEmbeddedFrames(
   });
   if (!candidates.length) return [];
   const prior = new Map(previous.flatMap(entry => entry.frame ? [[entry.frame, entry] as const] : []));
-  const titles = await Promise.all(candidates.map(embeddedTitle));
+  const documents = await Promise.all(candidates.map(observe));
   const entries: TargetEntry[] = [];
   for (const [index, frame] of candidates.entries()) {
     const page = frame.page();
-    const title = titles[index];
+    const doc = documents[index];
     if (frame.isDetached() || page.isClosed()) continue;
-    if (title === undefined && requireComplete) throw new Error('点选前未能确认子页面是否可用，请重新点选');
-    if (title == null) continue;
-    const entry = embeddedFrameEntry(frame, title, prior.get(frame));
+    if (doc === undefined && requireComplete) throw new Error('点选前未能确认子页面是否可用，请重新点选');
+    if (doc == null) continue;
+    const entry = embeddedFrameEntry(frame, doc.title, doc.identity, prior.get(frame));
     if (!nativeIds.has(entry.info.id)) entries.push(entry);
   }
   return entries;

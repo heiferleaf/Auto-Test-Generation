@@ -65,11 +65,13 @@ async function verifyOwner(host: Page, id: string): Promise<void> {
 export type GuestScope = { bind(source: string): string; verify(): Promise<void> };
 
 /** Confirm this exact guest and recheck navigation in the same turn as the operation. */
-export async function guestScope(entry: TargetEntry): Promise<GuestScope | undefined> {
+export async function guestScope(
+  entry: TargetEntry, read: (source: string) => Promise<unknown> = source => entry.target.evaluate(source),
+): Promise<GuestScope | undefined> {
   const host = entry.guestHost;
   if (host === undefined) return;
   if (!host || host.isClosed()) throw new Error(unavailable);
-  const id = await entry.target.evaluate<unknown>(navigationId);
+  const id = await read(navigationId);
   if (typeof id !== 'string' || !id) throw new Error(unavailable);
   await verifyOwner(host, id);
   const bind = (source: string) => `(() => {

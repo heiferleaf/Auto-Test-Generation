@@ -13,6 +13,8 @@ import { exportScript, importScript } from '../src/script/io';
 import { KernelSession } from '../src/session/kernel-session';
 import type { Script } from '../src/types/step';
 import { prepareTransportConnection } from './helpers/independent-default-operation-context-transport';
+import { independentDom } from './helpers/independent-dom';
+import { independentFrameRealm } from './helpers/independent-frame-realm';
 
 const reference = 'docs/sample.txt';
 const attach = {
@@ -128,6 +130,9 @@ describe('selectFile preflight on unselected branches', () => {
 
   it('keeps a lost file acknowledgement unknown after one delivery through KernelSession', async () => {
     const browser = await vi.mocked(chromium.connectOverCDP).mock.results[0].value;
+    const page = browser.contexts()[0].pages()[0];
+    const { window } = independentDom('<input type="file" id="proof">', page.url());
+    const { parent } = independentFrameRealm(window);
     const delivered: string[] = [];
     // Keep session, executor and adapter real. Only the Playwright element accepts the synthetic file and loses its reply.
     const input = {
@@ -135,9 +140,21 @@ describe('selectFile preflight on unselected branches', () => {
         delivered.push(await readFile(paths[0], 'utf8'));
         throw new Error('Missing reply for ' + paths[0]);
       },
-      dispose: vi.fn(async () => undefined),
+      dispose: vi.fn(async (release: () => Promise<void>) => release()),
     };
-    Object.assign(browser.contexts()[0].pages()[0], { evaluateHandle: async () => input });
+    Object.assign(page, {
+      ...parent,
+      async evaluateHandle(...args: Parameters<typeof parent.evaluateHandle>) {
+        const handle = await parent.evaluateHandle(...args);
+        // Resolve the actual renderer object. A document handle used to capture
+        // the failure scene must never count as an attachment or its release.
+        if (await handle.evaluate(value => value === document.querySelector('input[type=file]#proof'))) {
+          const release = handle.dispose;
+          Object.assign(handle, { setInputFiles: input.setInputFiles, dispose: () => input.dispose(release) });
+        }
+        return handle;
+      },
+    });
     const session = new KernelSession(adapter, () => undefined);
     try {
       const body = conditional([reference]);
@@ -151,7 +168,7 @@ describe('selectFile preflight on unselected branches', () => {
       expect(JSON.stringify({ result, state: session.state })).not.toContain('select-file-private-');
       expect(session.state.run).toMatchObject({ status: 'unknown', failure: { stepId: 'proof' } });
     } finally {
-      session.dispose();
+      try { session.dispose(); } finally { window.close(); }
     }
   });
 

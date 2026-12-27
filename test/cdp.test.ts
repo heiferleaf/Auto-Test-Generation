@@ -3,6 +3,7 @@ import { chromium, type Browser } from 'playwright';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { PlaywrightCdpAdapter } from '../src/cdp/adapter';
 import { independentDom } from './helpers/independent-dom';
+import { independentFrameRealm } from './helpers/independent-frame-realm';
 
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
@@ -11,23 +12,30 @@ describe('CDP adapter through the public connection and selection interface', ()
     const { window } = independentDom('<title>Main</title><iframe name="Settings"></iframe>');
     const iframe: HTMLIFrameElement = window.document.querySelector('iframe');
     iframe.contentDocument!.title = 'Settings';
-    const mainFrame = {};
-    const frames = [mainFrame];
+    const { parent: mainFrame, evaluate } = independentFrameRealm(window);
+    const childRealm = independentFrameRealm(() => iframe.contentDocument!.defaultView!).parent;
+    const hostAction = vi.fn();
+    const childAction = vi.fn();
+    window.document.addEventListener('apply-setting', hostAction);
+    iframe.contentDocument!.addEventListener('apply-setting', childAction);
+    const frames: object[] = [mainFrame];
     const page = {
+      ...mainFrame,
       isClosed: () => false, mainFrame: () => mainFrame, frames: () => frames,
-      title: async () => window.document.title, evaluate: vi.fn(async (source: string) => window.eval(source)),
+      title: async () => window.document.title,
     };
     const child = {
+      ...childRealm,
       name: () => iframe.name, page: () => page, isDetached: () => !iframe.isConnected,
+      parentFrame: () => mainFrame,
       frameElement: async () => ({
-        evaluate: async (read: (element: HTMLIFrameElement) => unknown) => window.eval('(' + read.toString() + ')')(iframe),
+        evaluate: async (read: (element: HTMLIFrameElement) => unknown, arg?: unknown) => evaluate(iframe, read, arg),
         dispose: async () => {},
       }),
-      // Run the access check against the embedded document. Only user evaluations count below.
+      // The action below is observed by each document, independent of the transport used.
       locator: (selector: string) => ({
         evaluate: async (read: (element: Element) => unknown) => read(iframe.contentDocument!.querySelector(selector)!),
       }),
-      evaluate: vi.fn(async (source: string) => iframe.contentDocument!.defaultView!.eval(source)),
     };
     frames.push(child);
     const browser = Object.assign(new EventEmitter(), {
@@ -44,12 +52,14 @@ describe('CDP adapter through the public connection and selection interface', ()
       // Keep the discovery labels distinct from the document contents read at execution time.
       window.document.title = 'main document';
       iframe.contentDocument!.title = 'settings document';
-      expect(await adapter.eval('document.title')).toBe('main document');
-      expect(child.evaluate).not.toHaveBeenCalled();
+      const apply = '(() => { document.dispatchEvent(new Event("apply-setting")); return document.title; })()';
+      expect(await adapter.eval(apply)).toBe('main document');
+      expect(hostAction).toHaveBeenCalledTimes(1);
+      expect(childAction).not.toHaveBeenCalled();
       adapter.selectTarget(targets[1].id);
-      expect(await adapter.eval('document.title')).toBe('settings document');
-      expect(page.evaluate).toHaveBeenCalledTimes(1);
-      expect(child.evaluate).toHaveBeenCalledTimes(1);
+      expect(await adapter.eval(apply)).toBe('settings document');
+      expect(hostAction).toHaveBeenCalledTimes(1);
+      expect(childAction).toHaveBeenCalledTimes(1);
     } finally {
       try { await adapter.disconnect(); } finally { window.close(); }
     }

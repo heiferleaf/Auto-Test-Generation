@@ -11,12 +11,13 @@ import { actionReceipt, MissingReplyError, UnconfirmedActionError } from './acti
 import WebSocket from 'ws';
 import type { TargetType } from './targets';
 import type { SerializedNode } from './adapter';
-import type { Page, Frame } from 'playwright';
+import type { Page, Frame, JSHandle } from 'playwright';
 import { asPlaywrightExpression } from '../recorder/inject';
 import { expressionRequest, expressionResult, readPageExpression } from './expression-read';
 import { RENDERED_TEXT_SOURCE } from './rendered-text';
 import { hoverSubjectReader, imageElementSource, READ_PAGE_TEXT_SOURCE, SNAPSHOT_COLLECT } from './dom-query';
 import { cropViewport, type CssBox } from './viewport-image';
+import { GUEST_VIEWPORT_SOURCE, projectElement, type GuestViewport } from './guest-viewport';
 import { bindFrameOperation, type GuestScope } from './guest-owner';
 import { GUEST_FRAME_SOURCE, NESTED_GUEST_POINT, requireGuestDocument } from './guest-document';
 import { nativeFillSource } from './native-fill';
@@ -43,6 +44,12 @@ export type ExecContext = {
   id: number;
   uniqueId?: string;
   auxData?: { isDefault?: boolean; frameId?: string };
+};
+
+type GuestScreenshotDocument = {
+  world: ExecContext;
+  objectId: string;
+  release(): Promise<void>;
 };
 
 /** 判定是否为构造器（类/函数），用于区分"ws 实例"与"ws 构造器"。 */
@@ -178,9 +185,12 @@ class CdpSession {
     clearTimeout(this.connectTimer);
     this.connectTimer = undefined;
     this.ws.off('open', this.handleOpen);
-    this.resolveReady();
-    // Runtime.enable 只在真实 OPEN 后发出，避免丢失 contextCreated。
-    void this.send('Runtime.enable').catch(() => undefined);
+    // The first contextCreated can describe the shell. Do not bind a
+    // screenshot or action until the initial document list has arrived.
+    void this.send('Runtime.enable').then(this.resolveReady, error => {
+      this.rejectReady(error);
+      this.end('INIT_FAILED', error instanceof Error ? error.message : String(error));
+    });
     void this.send('Runtime.runIfWaitingForDebugger').catch(() => undefined);
   };
 
@@ -412,9 +422,17 @@ export class WebviewCdpTarget implements CdpTarget {
   }
 
   private async resolveContext(hint?: number): Promise<number> {
+    if (hint === undefined) return (await this.resolveWorld()).id;
     await this.session.waitUntilReady();
-    if (hint !== undefined) return hint;
-    if (this.uiContextId !== undefined) return this.uiContextId;
+    return hint;
+  }
+
+  // Resolve the creation event once. Re-looking it up by number after any
+  // await (including releaseObjectGroup) may substitute a different document.
+  private async resolveWorld(): Promise<ExecContext> {
+    await this.session.waitUntilReady();
+    const cached = this.uiContextId === undefined ? undefined : this.contexts.get(this.uiContextId);
+    if (cached) return cached;
 
     // 内层 UI 可能延迟创建；事件唤醒避免轮询，并允许关闭立即打断等待。
     await this.waitForContext();
@@ -427,10 +445,10 @@ export class WebviewCdpTarget implements CdpTarget {
     const chosen = inner ?? contexts[0];
     if (!chosen) throw new Error('WEBVIEW_NO_CONTEXT: 该 webview 暂无可用执行上下文');
     this.uiContextId = chosen.id;
-    return chosen.id;
+    return chosen;
   }
 
-  private async documentContext(frames: Map<string, ExecContext>): Promise<number> {
+  private async documentContext(frames: Map<string, ExecContext>): Promise<ExecContext> {
     // The target's default world is the outer document. Retain the actual element
     // during lookup so identical names/URLs and frame tree order are irrelevant.
     const group = 'atg-frame-' + randomUUID();
@@ -446,7 +464,7 @@ export class WebviewCdpTarget implements CdpTarget {
       }
       const context = frames.get(frameId);
       if (!context || this.contexts.get(context.id) !== context) throw new Error('内嵌页面已变化，请重新观察');
-      return context.id;
+      return context;
     } finally {
       await this.session.send('Runtime.releaseObjectGroup', { objectGroup: group }).catch(() => undefined);
     }
@@ -462,6 +480,66 @@ export class WebviewCdpTarget implements CdpTarget {
     return this.resolveContext();
   }
 
+  /** A numeric ID may be reused after navigation. Keep the creation event itself. */
+  async screenshotContext(): Promise<ExecContext> {
+    const world = await this.resolveWorld();
+    this.screenshotRealm(world);
+    return world;
+  }
+
+  private screenshotRealm(world: ExecContext) {
+    if (this.contexts.get(world.id) !== world) throw new Error('CDP_SCREENSHOT_FAILED: 截图文档已变化');
+    return world.uniqueId ? { uniqueContextId: world.uniqueId } : { contextId: world.id };
+  }
+
+  /** document.open() can keep the execution context and Document, but replace its entire tree. */
+  async pinScreenshotDocument(): Promise<GuestScreenshotDocument> {
+    const world = await this.screenshotContext();
+    const objectGroup = 'atg-document-' + randomUUID();
+    const release = async () => {
+      await this.session.send('Runtime.releaseObjectGroup', { objectGroup }).catch(() => undefined);
+    };
+    try {
+      const { objectId } = rendererResult(await this.session.send('Runtime.evaluate', {
+        expression: '({ doc: document, root: document.documentElement })',
+        ...this.screenshotRealm(world), objectGroup, returnByValue: false, timeout: 2_000,
+      }));
+      this.screenshotRealm(world);
+      if (!objectId) throw new Error('CDP_SCREENSHOT_FAILED: 无法确认内嵌文档');
+      return { world, objectId, release };
+    } catch (error) {
+      await release();
+      this.screenshotRealm(world);
+      throw error;
+    }
+  }
+
+  /** A hidden original document can still need cleanup. Its replacement must never be touched. */
+  async evaluateInDocument<T>(doc: GuestScreenshotDocument, source: string, mode: 'visible' | 'cleanup' = 'visible'): Promise<T> {
+    if (mode === 'visible' && await this.screenshotContext() !== doc.world) {
+      throw new Error('CDP_SCREENSHOT_FAILED: 绘制高亮前内嵌文档已变化');
+    }
+    const expression = mode === 'visible' ? this.scopedExpression(doc.world.id, source) : source;
+    return this.readScreenshotDocument<T>(doc, expression);
+  }
+
+  private async readScreenshotDocument<T>(doc: GuestScreenshotDocument, expression: string): Promise<T> {
+    this.screenshotRealm(doc.world);
+    const reply = await this.session.send('Runtime.callFunctionOn', {
+      objectId: doc.objectId, returnByValue: true, awaitPromise: true,
+      functionDeclaration: `function () {
+        if (this.doc !== document || this.root !== document.documentElement) throw new Error('截图文档已变化');
+        return ${asPlaywrightExpression(expression)};
+      }`,
+    }).catch(error => {
+      this.screenshotRealm(doc.world);
+      throw error;
+    });
+    this.releaseException(reply);
+    this.screenshotRealm(doc.world);
+    return rendererResult(reply).value as T;
+  }
+
   private async expressionWorld() {
     await this.session.waitUntilReady();
     await this.waitForContext();
@@ -469,9 +547,8 @@ export class WebviewCdpTarget implements CdpTarget {
     // Recorder worlds can see the DOM, but not the page's own JS state. Never
     // substitute one for a missing default world, even for a single document.
     const frames = this.frameContexts();
-    const id = frames.size > 1 ? await this.documentContext(frames) : frames.values().next().value?.id;
-    const world = id === undefined ? undefined : this.contexts.get(id);
-    if (!world?.auxData?.isDefault || !world.uniqueId) {
+    const world = frames.size > 1 ? await this.documentContext(frames) : frames.values().next().value;
+    if (!world?.auxData?.isDefault || !world.uniqueId || this.contexts.get(world.id) !== world) {
       throw new Error('无法确认内嵌页面的默认执行上下文，未读取表达式');
     }
     return world;
@@ -493,8 +570,12 @@ export class WebviewCdpTarget implements CdpTarget {
 
   async evaluate<T = unknown>(expr: string, ctxId?: number): Promise<T> {
     const ctx = await this.resolveContext(ctxId);
+    return this.evaluateValue<T>(ctx, ctxId === undefined ? this.scopedExpression(ctx, expr) : expr);
+  }
+
+  private async evaluateValue<T>(ctx: number, expression: string): Promise<T> {
     const r = await this.session.send('Runtime.evaluate', {
-      expression: ctxId === undefined ? this.scopedExpression(ctx, expr) : expr,
+      expression,
       returnByValue: true,
       awaitPromise: true,
       contextId: ctx,
@@ -585,28 +666,31 @@ export class WebviewCdpTarget implements CdpTarget {
   }
 
   /** A native guest's top-level surface has its own pixels even while the host owns keyboard focus. */
-  async captureViewport(options: { element?: Locator; fullPage?: boolean }): Promise<Buffer> {
-    const ctx = await this.resolveContext();
-    const context = this.contexts.get(ctx);
-    const viewport = await this.evaluate<{
-      root: boolean; width: number; height: number; whole: boolean;
-    }>(`(() => {
-      const doc = document.scrollingElement || document.documentElement;
-      return { root: window.top === window, width: innerWidth, height: innerHeight,
-        whole: doc.scrollWidth <= innerWidth && doc.scrollHeight <= innerHeight };
-    })()`, ctx);
-    if (!viewport.root) throw new Error('CDP_SCREENSHOT_WEBVIEW_UNSUPPORTED: 当前内层文档与可捕获的视口坐标不一致');
+  async captureViewport(options: { element?: Locator; fullPage?: boolean }, doc: GuestScreenshotDocument): Promise<Buffer> {
+    const context = await this.screenshotContext();
+    if (context !== doc.world) {
+      throw new Error('CDP_SCREENSHOT_FAILED: 高亮期间内嵌文档已变化');
+    }
+    const measure = () => this.readScreenshotDocument<GuestViewport>(doc, GUEST_VIEWPORT_SOURCE);
+    const viewport = await measure();
     if (options.fullPage && !options.element && !viewport.whole) {
       throw new Error('CDP_SCREENSHOT_FULLPAGE_UNSUPPORTED: 内嵌页面超过视口，无法确认完整文档的像素');
     }
     const capture = async () => {
       // captureBeyondViewport can tile or omit objects in Electron. Crop the guest's actual viewport.
       const reply = await this.session.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
-      if (!context || this.contexts.get(ctx) !== context) throw new Error('CDP_SCREENSHOT_FAILED: 拍摄期间目标页面已变化');
       if (typeof reply.data !== 'string' || !reply.data) throw new Error('CDP_SCREENSHOT_FAILED: 内嵌页未返回 PNG');
+      // A preloaded inner document can replace the visible shell without navigation.
+      const current = await measure();
+      if (JSON.stringify(current) !== JSON.stringify(viewport)) {
+        throw new Error('CDP_SCREENSHOT_FAILED: 拍摄期间内层文档或视口已变化');
+      }
       return Buffer.from(reply.data, 'base64');
     };
-    if (!options.element) return capture();
+    if (!options.element) {
+      const png = await capture();
+      return viewport.root ? png : cropViewport(png, viewport.viewport, viewport.clip);
+    }
 
     const expression = imageElementSource(options.element, `
       if (!el || !visibleOf(el)) throw new Error('CDP_SCREENSHOT_ELEMENT: 未找到可见的截图元素');
@@ -646,7 +730,7 @@ export class WebviewCdpTarget implements CdpTarget {
     const objectGroup = 'atg-screenshot-' + randomUUID();
     try {
       const { objectId } = rendererResult(await this.session.send('Runtime.evaluate', {
-        expression, contextId: ctx, objectGroup, awaitPromise: true, returnByValue: false,
+        expression, ...this.screenshotRealm(context), objectGroup, awaitPromise: true, returnByValue: false,
       }));
       if (!objectId) throw new Error('CDP_SCREENSHOT_ELEMENT: 无法保留截图对象');
       const finish = () => this.session.send('Runtime.callFunctionOn', {
@@ -657,7 +741,7 @@ export class WebviewCdpTarget implements CdpTarget {
         throw error;
       });
       const proof = rendererResult(await finish()).value as { viewport: { width: number; height: number }; box: CssBox };
-      return cropViewport(png, proof.viewport, proof.box);
+      return cropViewport(png, viewport.viewport, projectElement(viewport, proof.viewport, proof.box));
     } finally {
       await this.session.send('Runtime.releaseObjectGroup', { objectGroup }).catch(() => undefined);
     }
@@ -821,9 +905,20 @@ export class PlaywrightFrameTarget implements CdpTarget {
     return readPageExpression(this.frame.page(), source, this.frame, verifyHost);
   }
 
+  // Frame survives navigation. A plain JSHandle belongs to its original world
+  // and cannot be adopted into a replacement document like a DOM element.
+  private async inDocument<T>(run: (world: JSHandle<{ doc: Document }>) => Promise<T>): Promise<T> {
+    const world = await this.frame.evaluateHandle(() => ({ doc: document }));
+    try {
+      await this.confirmAccess?.();
+      return await run(world);
+    } finally {
+      await world.dispose().catch(() => undefined);
+    }
+  }
+
   async evaluate<T = unknown>(expr: string, _ctxId?: number): Promise<T> {
-    if (this.confirmAccess) await this.confirmAccess();
-    return this.frame.evaluate(asPlaywrightExpression(expr)) as Promise<T>;
+    return this.inDocument(world => world.evaluate(asPlaywrightExpression(expr)) as Promise<T>);
   }
 
   async snapshot(): Promise<SerializedNode[]> {
@@ -835,10 +930,9 @@ export class PlaywrightFrameTarget implements CdpTarget {
   }
 
   async fill(locatorExpr: string, value: string): Promise<void> {
-    if (this.confirmAccess) await this.confirmAccess();
-    await this.frame.evaluate(
-      ({ locatorExpr, value }) => {
-        const e = document.querySelector(locatorExpr) as HTMLInputElement | null;
+    await this.inDocument(world => world.evaluate(
+      ({ doc }, { locatorExpr, value }) => {
+        const e = doc.querySelector(locatorExpr) as HTMLInputElement | null;
         if (!e) throw new Error(`FRAME_FILL: 未找到元素 ${locatorExpr}`);
         const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(e), 'value')?.set;
         if (setter) setter.call(e, value);
@@ -847,7 +941,7 @@ export class PlaywrightFrameTarget implements CdpTarget {
         e.dispatchEvent(new Event('change', { bubbles: true }));
       },
       { locatorExpr, value },
-    );
+    ));
   }
 
   dispose() {

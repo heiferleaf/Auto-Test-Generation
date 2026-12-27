@@ -3,6 +3,7 @@ import { expect, it, vi } from 'vitest';
 import { PlaywrightCdpAdapter } from '../src/cdp/adapter';
 import { prepareTransportConnection } from './helpers/independent-default-operation-context-transport';
 import { independentDom } from './helpers/independent-dom';
+import { independentFrameRealm } from './helpers/independent-frame-realm';
 
 function gate() {
   let release!: () => void;
@@ -109,22 +110,24 @@ it.each(['正常', '延迟 1250ms', '一直挂起'])('同源子页确认回执%s
     const renderer = detail.defaultView!;
     vi.spyOn(renderer.Date, 'now').mockImplementation(() => Date.now());
     let delayed = delay !== '正常';
-    const confirm = vi.fn(async (read: (element: HTMLIFrameElement) => unknown) => {
-      const result = window.eval('(' + read.toString() + ')')(iframe);
+    const { parent: main, evaluate } = independentFrameRealm(window);
+    const confirm = vi.fn(async (read: (element: HTMLIFrameElement) => unknown, arg?: unknown) => {
+      const result = evaluate(iframe, read, arg);
       if (delayed) {
         if (delay === '延迟 1250ms') setTimeout(receipt.release, 1250);
         await receipt.held;
       }
       return result;
     });
-    const main = {};
     const child = {
+      // 子页的 evaluate 和 evaluateHandle 应共享同一个上下文，换页后旧句柄失效。
+      ...independentFrameRealm(() => iframe.contentDocument!.defaultView!).parent,
       name: () => iframe.name, url: () => detail.URL, page: () => page, isDetached: () => !iframe.isConnected,
+      parentFrame: () => main,
       frameElement: async () => ({ evaluate: confirm, dispose: async () => {} }),
       locator: (selector: string) => ({
         evaluate: async (read: (element: Element) => unknown) => read(detail.querySelector(selector)!),
       }),
-      evaluate: async (source: string) => renderer.eval(source),
     };
     Object.assign(page, { mainFrame: () => main, frames: () => [main, child] });
     const initial = await start(adapter, hit);

@@ -923,7 +923,8 @@ function paintRegionSource(confirmClick = false): string {
     d.style.boxSizing = 'border-box';
     d.style.border = '2px solid #3b82f6';
     d.style.background = 'rgba(59,130,246,0.2)';
-    d.style.boxShadow = '0 0 0 2px rgba(59,130,246,0.55), 0 0 16px rgba(59,130,246,0.45)';
+    // Keep the outline local to the target even in tightly packed toolbars.
+    d.style.boxShadow = '0 0 0 2px rgba(59,130,246,0.55)';
     d.style.borderRadius = '4px';
     d.style.pointerEvents = 'none';
     d.style.zIndex = '2147483646';

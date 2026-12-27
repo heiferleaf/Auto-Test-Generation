@@ -2,7 +2,7 @@
 //   1. 原来 `evaluate(...).catch(() => false)` 把「evaluate 抛异常」和「没找到元素」吞成同一个 false，
 //      宿主侧既不知道画没画上，也不知道为什么；
 //   2. webview 目标能画框、拍不了图，scopeFor 抛错后静默回退主窗口 —— 框在图上看不到。
-// 这里用假 target 驱动 adapter 的私有绘制路径，不依赖真浏览器；层是否匹配走纯函数。
+// 这里用目标上下文的求值回调驱动 adapter 的私有绘制路径，层是否匹配走纯函数。
 
 import { describe, it, expect, vi } from 'vitest';
 import { PlaywrightCdpAdapter, highlightLayerMismatch } from '../src/cdp/adapter';
@@ -11,35 +11,26 @@ import type { Locator } from '../src/types/step';
 
 /** 只暴露本轮要验的高亮路径，不牵扯 connect / 真浏览器。 */
 type HighlightProbe = {
-  paintHighlight(target: unknown, loc: Locator): Promise<boolean>;
+  paintHighlight(evaluate: (source: string) => Promise<unknown>, loc: Locator): Promise<boolean>;
   lastHighlightStatus(): { ok: boolean; via?: string; reason?: string; detail?: string } | null;
 };
 
 const probe = () => new PlaywrightCdpAdapter() as unknown as HighlightProbe;
 
-/** 假 CdpTarget：只实现 evaluate，行为由用例给定。 */
-function fakeTarget(fn: (code: string) => unknown): { evaluate: (code: string) => Promise<unknown>; calls: string[] } {
-  const calls: string[] = [];
-  return {
-    evaluate: async (code: string) => { calls.push(code); return fn(code); },
-    calls,
-  };
-}
-
 describe('修复点 1 宿主侧：画不上要带原因，不再吞成 false', () => {
   it('注入层报告没找到元素时，宿主侧原样拿到 reason', async () => {
     const a = probe();
-    const t = fakeTarget(() => ({ ok: false, reason: 'no-match' }));
+    const evaluate = async () => ({ ok: false, reason: 'no-match' });
 
-    expect(await a.paintHighlight(t, { css: '#nope' })).toBe(false);
+    expect(await a.paintHighlight(evaluate, { css: '#nope' })).toBe(false);
     expect(a.lastHighlightStatus()).toEqual({ ok: false, reason: 'no-match' });
   });
 
   it('evaluate 抛异常时记 evaluate-failed，而不是和「没找到元素」混成同一个 false', async () => {
     const a = probe();
-    const t = fakeTarget(() => { throw new Error('Runtime.evaluate 被拒'); });
+    const evaluate = async () => { throw new Error('Runtime.evaluate 被拒'); };
 
-    expect(await a.paintHighlight(t, { css: '#x' })).toBe(false);
+    expect(await a.paintHighlight(evaluate, { css: '#x' })).toBe(false);
     const st = a.lastHighlightStatus();
     expect(st?.ok).toBe(false);
     expect(st?.reason).toBe('evaluate-failed');
@@ -48,12 +39,12 @@ describe('修复点 1 宿主侧：画不上要带原因，不再吞成 false', (
 
   it('画上了就返回 true 并记住命中路径', async () => {
     const a = probe();
-    const t = fakeTarget(() => ({ ok: true, via: 'role+name' }));
+    const evaluate = vi.fn(async (_source: string) => ({ ok: true, via: 'role+name' }));
 
-    expect(await a.paintHighlight(t, { role: 'button', name: '发送' })).toBe(true);
+    expect(await a.paintHighlight(evaluate, { role: 'button', name: '发送' })).toBe(true);
     expect(a.lastHighlightStatus()).toEqual({ ok: true, via: 'role+name' });
     // 确实把绘制脚本打进了目标上下文。
-    expect(t.calls[0]).toContain('__atgHl');
+    expect(evaluate.mock.calls[0][0]).toContain('__atgHl');
   });
 
   it('没画过高亮时 lastHighlightStatus 为 null（调用方据此跳过提示）', () => {
@@ -64,7 +55,7 @@ describe('修复点 1 宿主侧：画不上要带原因，不再吞成 false', (
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     try {
       const a = probe();
-      await a.paintHighlight(fakeTarget(() => ({ ok: false, reason: 'ambiguous' })), { name: '发送' });
+      await a.paintHighlight(async () => ({ ok: false, reason: 'ambiguous' }), { name: '发送' });
       expect(warn).toHaveBeenCalled();
       expect(String(warn.mock.calls[0][0])).toContain('ambiguous');
     } finally {

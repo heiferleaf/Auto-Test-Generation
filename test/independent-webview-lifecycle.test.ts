@@ -72,11 +72,12 @@ class ControlledWs extends EventEmitter {
 }
 
 const targets: WebviewCdpTarget[] = [];
+const controlledUrl = 'ws://fixture/a14';
 
 function controlled() {
   const ws = new ControlledWs();
   class SocketConstructor { constructor() { return ws; } }
-  const target = new WebviewCdpTarget('a14-controlled', 'ws://fixture/a14', SocketConstructor as unknown as new (url: string, opts?: any) => WebSocket);
+  const target = new WebviewCdpTarget('a14-controlled', controlledUrl, SocketConstructor as unknown as new (url: string, opts?: any) => WebSocket);
   targets.push(target);
   return { target, ws };
 }
@@ -93,6 +94,77 @@ describe('A14 independent webview CDP lifecycle contract (controlled WS)', () =>
     await flush();
     vi.clearAllTimers();
     vi.useRealTimers();
+  });
+
+  async function pendingEnable() {
+    const { target, ws } = controlled();
+    ws.hold = (packet) => packet.method === 'Runtime.enable';
+    const read = observe(target.evaluate('document.title'));
+    ws.open();
+    await flush();
+    const enables = ws.sent.filter((packet) => packet.method === 'Runtime.enable');
+    expect(enables).toHaveLength(1);
+    return { target, ws, read, enable: enables[0] };
+  }
+
+  function businessAttempts(ws: ControlledWs) {
+    return ws.attempts.map((packet) => packet.method)
+      .filter((method) => method !== 'Runtime.enable' && method !== 'Runtime.runIfWaitingForDebugger');
+  }
+
+  it('Runtime.enable must succeed before an early execution context can receive a business query', async () => {
+    const { target, ws, read, enable } = await pendingEnable();
+    context(ws, 7);
+    await flush();
+    expect.soft(businessAttempts(ws)).toEqual([]);
+    expect.soft(read.state).toBe('pending');
+    ws.reply(enable);
+    await flush();
+    expect(read).toMatchObject({ state: 'fulfilled', value: 'ok', settlements: 1 });
+    expect(ws.sent.filter((packet) => packet.method === 'Runtime.evaluate'))
+      .toMatchObject([{ params: { contextId: 7, expression: 'document.title' } }]);
+    expect(target.canReuse(controlledUrl)).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each(['rejection', 'timeout'])('Runtime.enable %s reaches waiting readers and retires the connection', async (failure) => {
+    const { target, ws, read, enable } = await pendingEnable();
+    const screenshot = observe(target.screenshotContext());
+    await flush();
+    expect([read.state, screenshot.state]).toEqual(['pending', 'pending']);
+    if (failure === 'rejection') {
+      ws.push({ id: enable.id, error: { code: -32000, message: 'fixture: runtime access denied' } });
+      await flush();
+    } else {
+      await vi.runAllTimersAsync();
+    }
+    for (const [name, reader] of Object.entries({ read, screenshot })) {
+      expect.soft(reader.state, name).toBe('rejected');
+      const reason = errorText(reader);
+      if (failure === 'rejection') {
+        expect.soft(reason, name).toContain('fixture: runtime access denied');
+      } else {
+        expect.soft(reason, name).toMatch(/Runtime\.enable/i);
+        expect.soft(reason, name).toMatch(/timed?\s*out|超时/i);
+      }
+      expect.soft(reason, name).not.toMatch(unknownResult);
+    }
+    expect.soft(target.canReuse(controlledUrl)).toBe(false);
+    expect.soft(ws.readyState).toBe(WebSocket.CLOSED);
+    expect.soft(ws.closeCalls + ws.terminateCalls).toBe(1);
+    for (const event of ['message', 'open', 'close']) expect.soft(ws.listenerCount(event), event).toBe(0);
+    expect.soft(vi.getTimerCount()).toBe(0);
+
+    // Late replies must not restore the connection or release either reader into the guest.
+    ws.reply(enable);
+    context(ws, 99);
+    await flush();
+    expect.soft(target.canReuse(controlledUrl)).toBe(false);
+    expect.soft(target.listContexts()).toEqual([]);
+    expect.soft([read.settlements, screenshot.settlements]).toEqual([1, 1]);
+    expect.soft(ws.attempts.filter((packet) => packet.method === 'Runtime.enable')).toHaveLength(1);
+    expect.soft(businessAttempts(ws)).toEqual([]);
+    expect.soft(vi.getTimerCount()).toBe(0);
   });
 
   it('waits for open before sending, then sends each click phase exactly once', async () => {

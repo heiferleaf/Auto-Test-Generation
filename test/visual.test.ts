@@ -6,6 +6,7 @@ import { afterEach, describe, it, expect, vi } from 'vitest';
 import { PlaywrightCdpAdapter, type SerializedNode } from '../src/cdp/adapter';
 import { assertionHandlers, runAssertion } from '../src/executor/assert';
 import { independentDom } from './helpers/independent-dom';
+import { independentFrameRealm } from './helpers/independent-frame-realm';
 
 afterEach(() => { vi.restoreAllMocks(); });
 
@@ -22,7 +23,7 @@ describe('生产截图及可视定位', () => {
       };
       return {
         id, url: () => 'https://' + id + '.invalid/', isClosed: () => false, context: () => context,
-        evaluate: async (source: string) => window.eval(source),
+        ...independentFrameRealm(window).parent,
         screenshot: async (options: {fullPage?: boolean}) => capture('page', options.fullPage),
         getByTestId: (testId: string) => {
           expect(testId).toBe('save');

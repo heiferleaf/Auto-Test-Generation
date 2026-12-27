@@ -6,6 +6,7 @@ import { RECORD_INJECT, RECORD_DRAIN, REC_ACTIVE_ON, REC_ACTIVE_OFF, PICK_INJECT
 import type { InteractionEvent } from '../src/recorder/recorder';
 import type { Locator } from '../src/types/step';
 import { independentDom } from './helpers/independent-dom';
+import { independentFrameRealm } from './helpers/independent-frame-realm';
 
 describe('录制注入脚本必须能作为完整脚本求值', () => {
   it.each(['page', 'frame'] as const)('%s 目标可录制一次按钮点击，并从一次点选中取回对应控件', async kind => {
@@ -15,7 +16,7 @@ describe('录制注入脚本必须能作为完整脚本求值', () => {
       const renderer = { evaluate: async (source: string) => dom.window.eval(source) };
       const target = kind === 'page'
         ? new PlaywrightPageTarget('test-page', renderer as Page)
-        : new PlaywrightFrameTarget('test-frame', renderer as Frame);
+        : new PlaywrightFrameTarget('test-frame', independentFrameRealm(dom.window).parent as Frame);
       const [recordButton, pickButton] = dom.window.document.querySelectorAll('button');
       let activations = 0;
       pickButton.addEventListener('click', () => { activations++; });

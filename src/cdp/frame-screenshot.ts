@@ -1,14 +1,20 @@
-import type { Frame, Locator } from 'playwright';
+import type { Frame, JSHandle, Locator } from 'playwright';
 import { cropViewport, type CssBox } from './viewport-image.js';
 
 type Capture = { doc: Document; controller: AbortController | null };
+type Measurement = {
+  fullPage: boolean;
+  element: Element | null;
+  localOnly?: boolean;
+  embedded?: { host: Node; innerWidth: number; innerHeight: number };
+};
 
 // This function runs in the bound Frame. Walk its same-origin embedders from the inside out.
-async function measureViewport({ doc, controller }: Capture, { fullPage, element }: { fullPage: boolean; element: Element | null }) {
+export async function measureFrameViewport({ doc, controller }: Capture, { fullPage, element, localOnly, embedded }: Measurement) {
   const view = doc.defaultView;
-  if (!view || view.document !== doc || view === view.top) throw new Error('FRAME_SCREENSHOT: 缺少已绑定的子页面');
+  if (!view || view.document !== doc || (!embedded && view === view.top)) throw new Error('FRAME_SCREENSHOT: 缺少已绑定的子页面');
   let child: Window = view;
-  const width = child.innerWidth, height = child.innerHeight;
+  const width = embedded?.innerWidth ?? child.innerWidth, height = embedded?.innerHeight ?? child.innerHeight;
   const scrolling = doc.scrollingElement;
   if (!width || !height) throw new Error('FRAME_SCREENSHOT: 内嵌视口为空');
   if (fullPage && !element && scrolling && (scrolling.scrollWidth > width || scrolling.scrollHeight > height)) {
@@ -22,9 +28,14 @@ async function measureViewport({ doc, controller }: Capture, { fullPage, element
   let layoutWidth = width, layoutHeight = height;
   let elementBox: CssBox | null = null;
   const offsets: number[] = [];
-  const items: { node: Element; child?: Window }[] = [];
+  const items: { node: Element; child?: Pick<Window, 'innerWidth' | 'innerHeight'> }[] = [];
   if (element) items.push({ node: element });
-  while (child !== child.top) {
+  if (embedded) {
+    if (!(embedded.host instanceof view.Element) || !embedded.host.isConnected ||
+        embedded.host.ownerDocument !== doc) throw new Error('FRAME_SCREENSHOT: 宿主已更换');
+    items.push({ node: embedded.host, child: embedded });
+  }
+  while (!localOnly && child !== child.top) {
     offsets.push(child.scrollX, child.scrollY);
     const host: Element | null = child.frameElement;
     const parent = host?.ownerDocument.defaultView;
@@ -89,7 +100,7 @@ async function measureViewport({ doc, controller }: Capture, { fullPage, element
     if (Math.round(contentWidth) !== embeddedView.innerWidth || Math.round(contentHeight) !== embeddedView.innerHeight) {
       throw new Error('FRAME_SCREENSHOT: 内嵌内容尺寸与实际视口不一致');
     }
-    if (embeddedView === view) {
+    if (embeddedView === view || embeddedView === embedded) {
       layoutWidth = contentWidth;
       layoutHeight = contentHeight;
     }
@@ -101,12 +112,13 @@ async function measureViewport({ doc, controller }: Capture, { fullPage, element
       throw new Error('FRAME_SCREENSHOT: 内嵌视口被裁切或超出可见范围');
     }
   }
-  return { clip: { x, y, width, height }, offsets, elementBox };
+  return { clip: { x, y, width, height }, offsets, elementBox,
+    viewport: { width: child.innerWidth, height: child.innerHeight } };
 }
 
 /** Return the bound frame's visible content in its local CSS-pixel coordinates. */
 export async function captureFrameViewport(
-  frame: Frame, fullPage = false, subject?: Pick<Locator, 'evaluateHandle'>, timeoutMs?: number,
+  frame: Frame, fullPage = false, subject?: Pick<Locator, 'evaluateHandle'>, timeoutMs?: number, isolated = false,
 ): Promise<Buffer> {
   const deadline = timeoutMs === undefined ? undefined : performance.now() + timeoutMs;
   const remaining = () => {
@@ -119,18 +131,41 @@ export async function captureFrameViewport(
     doc: document, controller: bounded ? new AbortController() : null,
   }), deadline !== undefined);
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let elementHandle;
+  let elementHandle, owner: Awaited<ReturnType<Frame['frameElement']>> | undefined;
+  let parent: JSHandle<Capture> | undefined;
   try {
     // Both IntersectionObserver and page timers can pause. Abort the actual observation
     // from the driver so its cleanup finishes before the highlight is released.
     if (deadline !== undefined) timer = setTimeout(() => {
       void capture.evaluate(({ controller }) => controller?.abort()).catch(() => undefined);
+      void parent?.evaluate(({ controller }) => controller?.abort()).catch(() => undefined);
     }, remaining());
+    if (isolated) {
+      owner = await frame.frameElement();
+      parent = await owner.evaluateHandle((host, bounded) => {
+        if (!host.ownerDocument || !host.isConnected) throw new Error('FRAME_SCREENSHOT: 宿主已脱离');
+        return { doc: host.ownerDocument, controller: bounded ? new AbortController() : null };
+      }, deadline !== undefined);
+      remaining();
+    }
     elementHandle = await subject?.evaluateHandle(el => el);
-    const options = { fullPage, element: elementHandle ?? null };
-    const before = await capture.evaluate(measureViewport, options);
+    const options = { fullPage, element: elementHandle ?? null, localOnly: isolated };
+    const measure = async () => {
+      // Across a process boundary the child measures its own content and the parent
+      // measures the corresponding iframe. Keep both original handles until capture ends.
+      const local = await capture.evaluate(measureFrameViewport, options);
+      if (!owner || !parent) return local;
+      if (await owner.contentFrame() !== frame) throw new Error('FRAME_SCREENSHOT: 隔离页面已更换');
+      remaining();
+      const outer = await parent.evaluate(measureFrameViewport, {
+        fullPage: false, element: null,
+        embedded: { host: owner, innerWidth: local.clip.width, innerHeight: local.clip.height },
+      });
+      return { ...outer, elementBox: local.elementBox, offsets: [...local.offsets, ...outer.offsets] };
+    };
+    const before = await measure();
     const png = await frame.page().screenshot({ clip: before.clip, scale: 'css', caret: 'initial', timeout: remaining() });
-    const after = await capture.evaluate(measureViewport, options);
+    const after = await measure();
     remaining();
     if (JSON.stringify(before) !== JSON.stringify(after) ||
         png.readUInt32BE(16) !== before.clip.width || png.readUInt32BE(20) !== before.clip.height) {
@@ -139,6 +174,6 @@ export async function captureFrameViewport(
     return before.elementBox ? cropViewport(png, before.clip, before.elementBox) : png;
   } finally {
     clearTimeout(timer);
-    await Promise.all([capture.dispose(), elementHandle?.dispose()]);
+    await Promise.allSettled([capture.dispose(), elementHandle?.dispose(), parent?.dispose(), owner?.dispose()]);
   }
 }

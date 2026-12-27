@@ -37,7 +37,7 @@ import {
   type TargetEntry,
   type TargetInfo,
 } from './targets.js';
-import { WebviewCdpTarget, type CdpTarget } from './webview-session';
+import { PlaywrightFrameTarget, PlaywrightPageTarget, WebviewCdpTarget, type CdpTarget } from './webview-session';
 import { hasLongExactCaption } from './long-caption';
 import { frameResolver } from './frame-target';
 import { assertEmbeddedAccess } from './embedded-frames';
@@ -47,6 +47,7 @@ import { textConditionResult, type TextRequest, type TextObservation } from './t
 import { nativeClickPointReader, nativeClickSubjectSource } from './native-click';
 import { REQUIRE_VISIBLE_FRAME_HOSTS } from './frame-hit-point';
 import { captureFrameViewport } from './frame-screenshot';
+import { pinScreenshotDocument } from './screenshot-document';
 import { bindGuestOperation, guestScope } from './guest-owner';
 import { nativeFillSource } from './native-fill';
 import { nativeSelectSource, nativeOptionsSource } from './native-select';
@@ -304,8 +305,8 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
         },
         ...frameResolver(defaultEntry),
         validateTimerTarget: async (id) => {
-          const frame = entries.get(id)?.frame;
-          if (frame) await assertEmbeddedAccess(frame);
+          const entry = entries.get(id);
+          if (entry?.frame) await assertEmbeddedAccess(entry.frame, entry.frameDocument);
         },
         defaultTarget: () => {
           if (!defaultEntry) throw new CdpError('CDP_DEFAULT_TARGET_UNAVAILABLE', '无法确认唯一默认软件界面，请由Agent绑定此步骤的实际界面');
@@ -607,12 +608,23 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
     }
   }
 
+  /** Navigation can replace a document during hover, focus or file preparation. */
+  private actionVerifier(entry: TargetEntry) {
+    const verify = stepTargetVerifier(this);
+    const frame = entry.frame;
+    if (!frame) return verify;
+    return async () => {
+      await verify?.();
+      await assertEmbeddedAccess(frame, entry.frameDocument);
+    };
+  }
+
   async click(loc: Locator): Promise<void> {
     const entry = this.operationEntry();
     // 主窗口：Playwright 真实指针。许多 Electron 壳只认鼠标，DOM e.click() 会「调用成功、界面不动」。
     if (entry.page) {
-      if (entry.frame) await assertEmbeddedAccess(entry.frame);
-      await clickOnPage(entry.frame || entry.page, loc, currentStepResources<ClickAttempt>(this), stepTargetVerifier(this));
+      if (entry.frame) await assertEmbeddedAccess(entry.frame, entry.frameDocument);
+      await clickOnPage(entry.frame || entry.page, loc, currentStepResources<ClickAttempt>(this), this.actionVerifier(entry));
       return;
     }
     if (entry.target instanceof WebviewCdpTarget) {
@@ -630,8 +642,8 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
   async fill(loc: Locator, value: string): Promise<void> {
     const entry = this.operationEntry();
     if (entry.page) {
-      if (entry.frame) await assertEmbeddedAccess(entry.frame);
-      await fillOnPage(entry.frame || entry.page, loc, value, stepTargetVerifier(this));
+      if (entry.frame) await assertEmbeddedAccess(entry.frame, entry.frameDocument);
+      await fillOnPage(entry.frame || entry.page, loc, value, this.actionVerifier(entry));
       return;
     }
     if (entry.target instanceof WebviewCdpTarget) {
@@ -656,8 +668,8 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
 
   async selectFile(locator: Locator, files: readonly string[]): Promise<void> {
     const entry = this.operationEntry();
-    if (entry.frame) await assertEmbeddedAccess(entry.frame);
-    if (entry.page) return selectFileOnPage(entry.frame ?? entry.page, locator, files, stepTargetVerifier(this));
+    if (entry.frame) await assertEmbeddedAccess(entry.frame, entry.frameDocument);
+    if (entry.page) return selectFileOnPage(entry.frame ?? entry.page, locator, files, this.actionVerifier(entry));
     if (entry.target instanceof WebviewCdpTarget) return entry.target.selectFile(locator, files, await guestScope(entry));
     throw new CdpError('SELECT_FILE', '该界面不支持直接选择文件');
   }
@@ -665,8 +677,8 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
   async hover(loc: Locator): Promise<void> {
     const entry = this.operationEntry();
     if (entry.page) {
-      if (entry.frame) await assertEmbeddedAccess(entry.frame);
-      return hoverOnPage(entry.frame ?? entry.page, loc, stepTargetVerifier(this));
+      if (entry.frame) await assertEmbeddedAccess(entry.frame, entry.frameDocument);
+      return hoverOnPage(entry.frame ?? entry.page, loc, this.actionVerifier(entry));
     }
     if (entry.target instanceof WebviewCdpTarget) return entry.target.hover(loc, await guestScope(entry));
     throw new CdpError('HOVER', '该界面不支持真实鼠标悬停');
@@ -1250,59 +1262,89 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
     const requireHighlight = purpose === 'click';
     if (!o.target) this.requireBrowser();
     const entry = this.operationEntry(o.target);
-    if (entry.frame) await assertEmbeddedAccess(entry.frame);
+    if (entry.frame) await assertEmbeddedAccess(entry.frame, entry.frameDocument);
     const page = entry.page;
     const guest = entry.target instanceof WebviewCdpTarget ? entry.target : undefined;
     if (highlightLayerMismatch(entry)) {
       if (o.highlight) this.noteHighlight({ ok: false, reason: 'layer-mismatch' });
       throw new CdpError('CDP_SCREENSHOT_WEBVIEW_UNSUPPORTED', '当前界面没有可确认的截图来源');
     }
-    // A host capture contains its embedded surfaces, including temporary paint inside native guests.
+    // Pin before queuing. A replacement with the same URL and controls must
+    // receive neither this request's drawing nor its cleanup.
+    const capturedContext = await guest?.pinScreenshotDocument();
+    const pinned = page && (entry.target instanceof PlaywrightPageTarget || entry.target instanceof PlaywrightFrameTarget)
+      ? await pinScreenshotDocument(entry.frame ?? page) : undefined;
+    const paint = <T>(source: string) => guest && capturedContext
+      ? guest.evaluateInDocument<T>(capturedContext, source)
+      : pinned ? pinned.evaluate<T>(source) : entry.target.evaluate<T>(source);
     return this.withScreenshotTransaction(async () => {
-      const scope = guest && await guestScope(entry);
+      // An older request can be waiting for another screenshot while this Frame navigates.
+      if (entry.frame) await assertEmbeddedAccess(entry.frame, entry.frameDocument);
+      await pinned?.verify();
+      const scope = guest && await guestScope(entry, paint);
+      const isolated = guest && entry.screenshotFrame &&
+        await guest.evaluateInDocument<boolean>(capturedContext!, 'window.top !== window && window.frameElement === null')
+        ? await entry.screenshotFrame() : undefined;
       try {
         if (o.highlight) {
           const loc = o.highlight;
           const clickSubject = requireHighlight || hasLongExactCaption(loc) || hasRecordedButtonPosition(loc);
-          const painted = await this.paintHighlight(entry.target, loc, clickSubject ? async () => {
+          const painted = await this.paintHighlight(paint, loc, clickSubject ? async () => {
             if (page) {
               return withClickOnPage(entry.frame ?? page, loc, el => el.evaluate(
-                (element, source) => (0, eval)(source)(element), CLICK_HIGHLIGHT_PAINT,
+                (element, { source, owner }) => {
+                  if (owner && (owner.doc !== element.ownerDocument || owner.root !== owner.doc.documentElement)) {
+                    throw new Error('截图文档已变化');
+                  }
+                  return (0, eval)(source)(element);
+                }, { source: CLICK_HIGHLIGHT_PAINT, owner: pinned?.world },
               ), requireHighlight ? 'preview' : 'inspect', requireHighlight ? currentStepResources<ClickAttempt>(this) : undefined);
             }
-            return entry.target.evaluate<boolean>(nativeClickSubjectSource(loc, `return (${CLICK_HIGHLIGHT_PAINT})(el);`));
+            return paint<boolean>(nativeClickSubjectSource(loc, `return (${CLICK_HIGHLIGHT_PAINT})(el);`));
           } : undefined);
           if (requireHighlight && painted !== true) {
             throw new CdpError('CDP_SCREENSHOT_HIGHLIGHT_MISSING', '点击对象未能确认绘框，未采集本步配图');
           }
         }
-        const png = page ? await this.pagePixels(page, entry.frame, o, purpose !== 'requested') : await guest!.captureViewport(o);
+        const surface = isolated?.page() ?? page;
+        const png = surface
+          ? await this.pagePixels(surface, isolated ?? entry.frame, o, purpose !== 'requested', !!isolated)
+          : await guest!.captureViewport(o, capturedContext!);
+        if (isolated) {
+          await guest!.evaluateInDocument(capturedContext!, 'true');
+        }
         if (scope) await scope.verify();
         // The application can switch records while a capture is queued or painted.
-        const verifyTarget = stepTargetVerifier(this);
+        const verifyTarget = this.actionVerifier(entry);
         if (verifyTarget) await verifyTarget();
+        await pinned?.verify();
         if (o.savePath) {
           mkdirSync(dirname(o.savePath), { recursive: true });
           writeFileSync(o.savePath, png);
         }
         return png;
       } finally {
-        if (o.highlight) await entry.target.evaluate(HIGHLIGHT_CLEAR).catch(() => undefined);
+        if (o.highlight) {
+          const clear = guest && capturedContext
+            ? guest.evaluateInDocument(capturedContext, HIGHLIGHT_CLEAR, 'cleanup')
+            : paint(HIGHLIGHT_CLEAR);
+          await clear.catch(() => undefined);
+        }
       }
-    });
+    }).finally(() => (pinned ?? capturedContext)?.release());
   }
 
   /**
    * 画高亮框并记住结果。原来这里是 `.catch(() => false)`：evaluate 的异常与「没找到元素」
    * 被吞成同一个 false，宿主侧既不知道画没画上，也不知道为什么。
    */
-  private async paintHighlight(paintTarget: CdpTarget, loc: Locator, paintClick?: () => Promise<boolean>): Promise<boolean> {
+  private async paintHighlight(evaluate: (source: string) => Promise<unknown>, loc: Locator, paintClick?: () => Promise<boolean>): Promise<boolean> {
     let res: HighlightPaintResult;
     try {
       if (paintClick) {
         res = await paintClick() === true ? { ok: true, via: 'click' } : { ok: false, reason: 'no-match' };
       } else {
-        res = normalizeHighlightResult(await paintTarget.evaluate<unknown>(highlightPaintSource(loc)));
+        res = normalizeHighlightResult(await evaluate(highlightPaintSource(loc)));
       }
     } catch (err) {
       res = { ok: false, reason: 'evaluate-failed', detail: errMsg(err) };
@@ -1326,14 +1368,14 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
     return this.lastHighlight;
   }
 
-  private async pagePixels(page: Page, frame: Frame | undefined, o: ScreenshotOptions, runEvidence: boolean): Promise<Buffer> {
+  private async pagePixels(page: Page, frame: Frame | undefined, o: ScreenshotOptions, runEvidence: boolean, isolated = false): Promise<Buffer> {
     // A window may stop painting while still reporting visible. Only automatic evidence is time-limited.
     const timeout = runEvidence ? 4_000 : undefined;
     if (frame) {
-      if (!o.element) return captureFrameViewport(frame, o.fullPage, undefined, timeout);
+      if (!o.element) return captureFrameViewport(frame, o.fullPage, undefined, timeout, isolated);
       return hasExactClickSubject(o.element)
-        ? withClickOnPage(frame, o.element, el => captureFrameViewport(frame, false, el))
-        : captureFrameViewport(frame, false, await resolveImageLocator(frame, o.element));
+        ? withClickOnPage(frame, o.element, el => captureFrameViewport(frame, false, el, timeout, isolated))
+        : captureFrameViewport(frame, false, await resolveImageLocator(frame, o.element), timeout, isolated);
     }
     if (o.element) {
       try {
