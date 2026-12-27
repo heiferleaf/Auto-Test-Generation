@@ -278,6 +278,9 @@ describe('录制注入覆盖 contenteditable / iframe / shadow', () => {
     let injections = 0;
     let phase: 'initial' | 'hold-old' | 'new-fails' | 'new-succeeds' = 'initial';
     let releaseOld: (() => void) | undefined;
+    let oldReply: Promise<unknown> | undefined;
+    let activeAfterOldReply: boolean | undefined;
+    const active = () => view.window.eval('window.__recActive === true');
     // Identify installation by what this command enables on an untouched page.
     // Its text can change on each attempt, for example with a fresh expiry time.
     function installsRecorder(source: string) {
@@ -287,7 +290,9 @@ describe('录制注入覆盖 contenteditable / iframe / shadow', () => {
         const input = probe.window.document.querySelector('input');
         input.value = 'probe';
         input.dispatchEvent(new probe.window.Event('input', { bubbles: true }));
-        return probe.window.eval(RECORD_DRAIN).some((event: Step) =>
+        // 只有这条指令让全新探针真的录到输入，才算一次注入。未注入的文档没有排空回执。
+        const events = probe.window.eval(RECORD_DRAIN);
+        return Array.isArray(events) && events.some((event: Step) =>
           event.type === 'fill' && event.params?.value === 'probe');
       } finally { probe.window.close(); }
     }
@@ -296,13 +301,15 @@ describe('录制注入覆盖 contenteditable / iframe / shadow', () => {
         if (installsRecorder(source)) {
           injections++;
           if ((phase === 'initial' && injections === 1) || phase === 'new-fails') throw new Error('WEBVIEW_NO_CONTEXT: controlled target not ready');
-          if (phase === 'hold-old') return new Promise(resolve => {
-            releaseOld = () => {
-              releaseOld = undefined;
-              view.window.eval(source);
-              resolve(true);
-            };
-          });
+          if (phase === 'hold-old') {
+            const blocked = new Promise<void>(resolve => { releaseOld = resolve; });
+            oldReply = blocked.then(() => {
+              // 同一轮页面任务内核对延迟请求。后续清理不能掩盖一次短暂的重新激活。
+              try { return view.window.eval(source); }
+              finally { activeAfterOldReply = active(); }
+            });
+            return oldReply;
+          }
         }
         return view.window.eval(source);
       },
@@ -321,7 +328,10 @@ describe('录制注入覆盖 contenteditable / iframe / shadow', () => {
       await adapter.connect({ port: 9213 });
       expect(adapter.listTargets()).toEqual([{ id: 'controlled-webview', type: 'webview', title: 'Controlled webview', isMain: true }]);
       const first: any[] = []; adapter.startRecording(event => first.push(event));
-      await vi.waitFor(() => expect(injections).toBe(2), { timeout: 2_000 });
+      await vi.waitFor(() => {
+        expect(injections).toBe(2);
+        expect(active()).toBe(true);
+      }, { timeout: 2_000 });
       typeInTarget('captured after retry');
       await vi.waitFor(() => expect(first).toHaveLength(1), { timeout: 2_000 });
       expect(first[0]).toMatchObject({ target: 'controlled-webview', type: 'fill', params: { value: 'captured after retry' } });
@@ -332,11 +342,19 @@ describe('录制注入覆盖 contenteditable / iframe / shadow', () => {
       phase = 'hold-old'; adapter.startRecording(() => {});
       await vi.waitFor(() => expect(releaseOld).toBeTypeOf('function'));
       expect(injections).toBe(3); await adapter.stopRecording();
+      expect(active()).toBe(false);
       phase = 'new-fails'; const fresh: any[] = []; adapter.startRecording(event => fresh.push(event));
-      expect(injections).toBe(4);
-      releaseOld!(); await Promise.resolve(); await Promise.resolve();
+      await vi.waitFor(() => expect(injections).toBe(4));
+      expect(active()).toBe(false);
+      expect(oldReply).toBeDefined();
+      releaseOld!();
+      await oldReply;
+      expect.soft(activeAfterOldReply).toBe(false);
       phase = 'new-succeeds';
-      await vi.waitFor(() => expect(injections).toBe(5), { timeout: 2_000 });
+      await vi.waitFor(() => {
+        expect(injections).toBe(5);
+        expect(active()).toBe(true);
+      }, { timeout: 2_000 });
       typeInTarget('fresh recording after old completion');
       await vi.waitFor(() => expect(fresh).toHaveLength(1), { timeout: 2_000 });
       expect(fresh[0]).toMatchObject({ target: 'controlled-webview', type: 'fill', params: { value: 'fresh recording after old completion' } });

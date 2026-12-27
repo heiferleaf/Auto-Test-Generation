@@ -35,6 +35,7 @@ export class KernelSession {
   }
   assertIdle(): void {
     if (this.state.mode !== 'idle') throw new SessionBusyError(this.state.mode);
+    assertIdle(this); // an async recording install can still be pending
     assertIdle(this.adapter);
   }
   publish(): void {

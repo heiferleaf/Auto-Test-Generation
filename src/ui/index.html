@@ -187,6 +187,22 @@
     .ui-shell-cfg, .ui-shell-stage-wrap {
       transition: none;
     }
+    [data-recording-preview] {
+      flex: 0 1 auto; display: flex; flex-direction: column; gap: 8px;
+      padding: 10px 14px; background: var(--bg-recording); border-bottom: 1px solid var(--line);
+      font-size: 13px; min-height: 0; max-height: 42%;
+    }
+    [data-recording-preview] strong { color: var(--text-accent); font-weight: 600; }
+    [data-recording-preview] ol {
+      margin: 0; padding-left: 26px; line-height: 22px; overflow: auto;
+      overflow-wrap: anywhere; scrollbar-width: thin;
+    }
+    [data-recording-preview] li::marker { color: var(--muted); font-variant-numeric: tabular-nums; }
+    [data-recording-preview] div { display: flex; flex-wrap: wrap; gap: 8px; }
+    [data-recording-preview] button { cursor: pointer; color: var(--text); border: 1px solid var(--line); border-radius: 5px; padding: 5px 10px; background: var(--node); }
+    [data-recording-preview] button:hover { border-color: var(--accent); }
+    [data-recording-preview] button:disabled { opacity: .5; cursor: default; }
+    [data-recording-preview] [data-action="append-recording"] { background: var(--accent); color: var(--text-on-accent); font-weight: 600; }
     .ui-shell-cfg-canvas {
       flex: 1; overflow: hidden; padding: 10px; position: relative;
       display: flex; justify-content: center; align-items: flex-start;

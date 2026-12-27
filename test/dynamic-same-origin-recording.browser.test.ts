@@ -2,6 +2,7 @@ import { errors, type Frame } from 'playwright';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { SCRIPT_SCHEMA, type Script, type Step } from '../src/types/step';
 import { useOrderSession } from './helpers/independent-order-session';
+import { recordedButton } from './helpers/recorded-button';
 
 const home = 'http://warehouse.test/home';
 const outer = 'http://warehouse.test/outer';
@@ -111,13 +112,16 @@ describe.runIf(process.env.GENERIC_OBSERVATION_LIVE === '1')('公开 MCP 录制�
 
   async function buttonText(action: Operation, mainId: string) {
     const scope = (action.target ?? mainId) === mainId ? session.page : session.page.frameLocator('iframe');
-    const loc = action.locator;
-    if (!loc || !(loc.css || loc.testId || loc.name || loc.text)) return null;
-    let button = scope.getByRole('button', { name: loc.name, exact: true });
-    if (loc.css) button = button.and(scope.locator(loc.css));
-    if (loc.testId) button = button.and(scope.getByTestId(loc.testId));
-    if (loc.text) button = button.and(scope.getByText(loc.text, { exact: true }));
-    return (await button.count()) === 1 ? button.textContent() : null;
+    return (await recordedButton(scope, action.locator))?.text ?? null;
+  }
+
+  async function savedClicks(actions: Operation[], mainId: string, html: string) {
+    return Promise.all(actions.map(async action => {
+      const target = action.target ?? mainId;
+      if (target === mainId) return [target, action.type, await buttonText(action, mainId)];
+      const button = await recordedButton(session.page, action.locator, html);
+      return [target, action.type, button?.text ?? null];
+    }));
   }
 
   async function roundTrip(steps: Step[]) {
@@ -303,23 +307,12 @@ describe.runIf(process.env.GENERIC_OBSERVATION_LIVE === '1')('公开 MCP 录制�
     if (!mainId) throw new Error('未找到主页面');
     const recordedId = stopped.events[1]?.target;
     if (typeof recordedId !== 'string' || !recordedId.trim()) throw new Error('保存动作应录到有效的详情页编号');
+    // 未枚举便离开的文档没有可从外部核对的原编号，只能验证业务动作、两份稿的归属一致性和误投拒绝。
     childId ??= recordedId;
     expect(childId).toMatch(/\S/);
     expect(childId).not.toBe(mainId);
     for (const actions of [stopped.events, steps]) {
-      const actual = await Promise.all(actions.map(async action => {
-        const target = action.target ?? mainId;
-        if (target === mainId) return [target, action.type, await buttonText(action, mainId)];
-        // Check the locator against the original document, without creating another live target.
-        const label = await page.evaluate(({ html, loc }) => {
-          const doc = new DOMParser().parseFromString(html, 'text/html');
-          const buttons = Array.from(doc.querySelectorAll('button')).filter(button =>
-            (!loc?.css || button.matches(loc.css)) && (!loc?.name || button.textContent === loc.name) &&
-            (!loc?.text || button.textContent === loc.text) && (!loc?.testId || button.dataset.testid === loc.testId));
-          return buttons.length === 1 ? buttons[0].textContent : null;
-        }, { html: originalMarkup, loc: action.locator });
-        return [target, action.type, label];
-      }));
+      const actual = await savedClicks(actions, mainId, originalMarkup);
       expect.soft(actual).toEqual([
         [mainId, 'click', '查看明细'], [childId, 'click', '保存'], [mainId, 'click', '归档'],
       ]);
@@ -356,6 +349,47 @@ describe.runIf(process.env.GENERIC_OBSERVATION_LIVE === '1')('公开 MCP 录制�
 
   it.each(['remove', 'navigate'])('未读取清单直接保存并离开明细页 (%s)，两个录制结果使用同一子页', async change => {
     await saveAndLeave(change, false);
+  }, 45_000);
+
+  it('未读取清单时先后打开并立即关闭两个同址明细页，保存分属不同页面且不能改投主页', async () => {
+    const { page } = session;
+    await page.evaluate(() => { document.body.dataset.afterSave = 'remove'; });
+    const opened = new Set<Frame>();
+    const remember = (frame: Frame) => { opened.add(frame); };
+    let stopped: { events: Operation[] };
+    await call('record.start');
+    page.on('frameattached', remember);
+    try {
+      for (let i = 0; i < 2; i++) {
+        await page.getByRole('button', { name: '查看明细' }).click();
+        await page.frameLocator('iframe').getByRole('button', { name: '保存', exact: true }).click();
+        expect(page.frames()).toHaveLength(1);
+      }
+    } finally {
+      page.off('frameattached', remember);
+      stopped = await call('record.stop');
+    }
+    expect(opened.size).toBe(2);
+    for (const frame of opened) expect(frame.isDetached()).toBe(true);
+    const { steps } = await call<{ steps: Step[] }>('record.get_steps');
+    const main = (await call<Target[]>('app.list_targets')).find(t => t.isMain);
+    if (!main) throw new Error('未找到主页面');
+    const ids = [stopped.events[1]?.target, stopped.events[3]?.target];
+    for (const id of ids) expect(id).toMatch(/\S/);
+    expect(new Set([main.id, ...ids]).size).toBe(3);
+    for (const actions of [stopped.events, steps]) {
+      expect(await savedClicks(actions, main.id, warehouse(detail))).toEqual(
+        ids.flatMap(id => [[main.id, 'click', '查看明细'], [id, 'click', '保存']]));
+    }
+    for (const save of [steps[1], steps[3]]) {
+      const script: Script = { schema: SCRIPT_SCHEMA, app: { name: '仓库主页' }, steps: [save] };
+      expect(await call('actions.execute_steps', { script })).toMatchObject({
+        ok: false, failedStepId: save.id, error: expect.stringMatching(/CDP_TARGET_(?:UNAVAILABLE|NOT_FOUND)\b/),
+      });
+    }
+    expect(await page.locator('data').allTextContents()).toEqual(['订单 A-17 已保存', '订单 A-17 已保存']);
+    expect(await page.locator('ol').textContent()).toBe('仓库主页/查看明细|订单明细/保存|'.repeat(2));
+    expect(await page.locator('output').textContent()).toBe('down:查看明细|click:查看明细|'.repeat(2));
   }, 45_000);
 
   it('停录后不再读取子页输入，重启只记录本轮编辑', async () => {

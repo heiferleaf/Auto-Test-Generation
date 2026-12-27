@@ -13,10 +13,10 @@ import { DEFAULT_WAIT_UNTIL_TIMEOUT_MS } from '../types/step';
 import type { RunResult } from '../types/run';
 import { runCli } from '../cli';
 export type { Locator } from '../types/step';
-import type { InteractionEvent } from '../recorder/recorder';
-import { appendRecordingEvent, emitRecordingEvent } from '../recorder/recorder';
+import type { InteractionEvent, RecordingUpdate } from '../recorder/recorder';
+import { appendRecordingEvent, emitRecordingEvent, isCapturedInteraction } from '../recorder/recorder';
 import {
-  RECORD_DRAIN, timedRecordDrain, REC_STATS_DRAIN,
+  timedRecordDrain, REC_STATS_DRAIN,
   REC_ACTIVE_OFF, highlightPaintSource, CLICK_HIGHLIGHT_PAINT, HIGHLIGHT_CLEAR, sanitizeLocator,
   normalizeHighlightResult, type HighlightPaintResult,
 } from '../recorder/inject';
@@ -37,7 +37,7 @@ import {
   type TargetEntry,
   type TargetInfo,
 } from './targets.js';
-import { PlaywrightFrameTarget, PlaywrightPageTarget, WebviewCdpTarget, type CdpTarget } from './webview-session';
+import { PlaywrightFrameTarget, PlaywrightPageTarget, WebviewCdpTarget } from './webview-session';
 import { hasLongExactCaption } from './long-caption';
 import { frameResolver } from './frame-target';
 import { assertEmbeddedAccess } from './embedded-frames';
@@ -244,12 +244,31 @@ export class CdpError extends Error {
 
 type RecordingCycle = {
   frames: RecordingFrames;
-  history: InteractionEvent[];
+  pendingReads: Set<string>;
+  history: RecordingUpdate[];
+  lastFillToken?: string;
+  incomplete?: string;
   flushReady?: () => void;
   merged: Map<string, number>;
   interrupted: Promise<void>;
   interrupt: () => void;
 };
+
+/** A departed host has no parent to receive its undrained buffer. Wrappers can
+ * change on refresh, so compare the underlying page or guest session. */
+function reconcileRecordingHosts(
+  cycle: RecordingCycle, previous: TargetEntry[], targets: TargetEntry[], injected: Set<string>,
+) {
+  if (targets === previous) return;
+  const current = new Map(targets.filter(t => !t.frame).map(t => [t.info.id, t.page ?? t.target]));
+  for (const old of previous) {
+    if (old.frame || !injected.has(old.info.id)) continue;
+    if (current.get(old.info.id) !== (old.page ?? old.target)) {
+      cycle.incomplete ??= '录制期间原界面已关闭或被替换，无法确认最后的操作';
+      injected.delete(old.info.id);
+    }
+  }
+}
 
 type PickCycle = {
   preparation: AbortController;
@@ -361,6 +380,8 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
   /** Serialize buffer reads so stop cannot overtake an incremental drain. */
   private recordingDrain: Promise<void> | null = null;
   private recordingCycle?: RecordingCycle;
+  private recordingIssueText?: string;
+  recordingIssue() { return this.recordingIssueText; }
   private targetWatchGeneration = 0;
   private targetWatchAbort?: AbortController;
   private targetWatchRetries = new Set<ReturnType<typeof setTimeout>>();
@@ -568,19 +589,30 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
       return this.listTargets();
     }
     const prevId = this.current?.info.id;
-    // A recording drain may have published the first id while enumeration was in flight.
+    // A recording drain can publish a new document while enumeration is in flight.
+    // Preserve that complete entry. A sibling publication does not give an unchanged
+    // old ID permission to act on a different document now occupying the same Frame.
     if (previous !== this.targets) {
-      const live = new Map(this.targets.flatMap(t => t.frame ? [[t.frame, t] as const] : []));
-      for (const entry of targets) {
-        const known = entry.frame && live.get(entry.frame);
-        if (known) {
-          entry.info.id = known.info.id;
-          entry.target = known.target;
-        }
+      const before = new Set(previous.map(entry => entry.info.id));
+      const published = new Map<Frame, TargetEntry>();
+      for (const entry of this.targets) {
+        if (entry.frame && !before.has(entry.info.id) && !entry.frame.isDetached()) published.set(entry.frame, entry);
       }
+      for (const [index, entry] of targets.entries()) {
+        if (!entry.frame) continue;
+        const latest = published.get(entry.frame);
+        if (!latest) continue;
+        targets[index] = latest;
+        published.delete(entry.frame);
+      }
+      for (const entry of published.values()) targets.push(entry);
+    }
+    const cycle = this.recordingCycle;
+    if (this.recording && cycle) {
+      reconcileRecordingHosts(cycle, this.targets, targets, this.injectedTargets);
+      cycle.frames.trackHosts(targets);
     }
     this.targets = targets;
-    if (this.recording) this.recordingCycle?.frames.trackHosts(targets);
     // 重新枚举会产生全新的 TargetEntry 对象；把 this.current 重新指向同 id 的新条目，
     // 避免其悬空在旧列表上（录制中途 refresh 若悬空，后续 fill/click 会作用于失效目标）。
     if (prevId) {
@@ -814,7 +846,10 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
     this.recordingLease = acquireActivity(this, 'recording');
     let interrupt!: () => void;
     const interrupted = new Promise<void>(resolve => { interrupt = resolve; });
-    const cycle: RecordingCycle = { frames: new RecordingFrames(), history: [], merged: new Map(), interrupted, interrupt };
+    const cycle: RecordingCycle = {
+      frames: new RecordingFrames(), pendingReads: new Set(), history: [], merged: new Map(), interrupted, interrupt,
+    };
+    this.recordingIssueText = undefined;
     this.recordingCycle = cycle;
     // 先清理可能残留的监听 ws（防止连续两次 startRecording 未 stop 时句柄泄漏）。
     this.stopTargetWatch();
@@ -824,14 +859,10 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
     this.injectedTargets.clear();
     this.recordingListener = onEvent ?? null;
     this.recordingTimer = null;
-    // 会话开始：先排空所有 target 的残留缓冲（监听器常驻，跨会话可能已累积），
-    // 再注入录制脚本。后续 refreshTargets 触发的重复注入只注入不排空，避免清掉已捕获事件。
-    for (const t of this.targets) {
-      if (t.frame) continue;
-      void t.target.evaluate(RECORD_DRAIN).catch(() => undefined);
-    }
+    // Only the renderer that granted this recording may reset its previous buffer.
     cycle.frames.trackHosts(this.targets);
-    this.injectRecorderIntoTargets();
+    const initial: Promise<void>[] = [];
+    this.injectRecorderIntoTargets(initial);
     // 再开启动态监听：中途新开的 webview 也能被录到。
     this.startTargetWatch();
     // 实时增量轮询：周期性 drain 各 target 缓冲，把新增事件通过 onEvent 推给订阅者。
@@ -843,8 +874,12 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
         void this.drainIncremental();
       }, 250) as unknown as number;
     }
-    return cycle.frames.settle().then(() => {
+    return cycle.frames.settle(initial).then(() => {
       if (this.recordingCycle === cycle && this.recording) {
+        if (cycle.incomplete) this.recordingIssueText = '录制准备失败，' + cycle.incomplete;
+        else if (!this.targets.some(t => !t.frame && this.injectedTargets.has(t.info.id))) {
+          this.recordingIssueText = '录制准备失败，未确认任何可采集的界面，请检查应用连接后重试';
+        }
         this.targets = cycle.frames.publish(this.targets, this.injectedTargets);
       }
     });
@@ -852,6 +887,7 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
 
   /** Invalidate local recording work synchronously; a closed CDP request need not settle first. */
   private interruptRecording(): void {
+    if (this.recordingCycle) this.recordingIssueText = '录制不完整，应用连接中断，无法确认最后的操作';
     // Preserve the already delivered part of a parallel read even when another window is offline.
     this.recordingListener = null;
     void this.recordingCycle?.frames.stop();
@@ -873,18 +909,19 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
     const cycle = this.recordingCycle;
     if (!cycle || !this.recording || !this.recordingListener) return;
     this.targets = cycle.frames.publish(this.targets, this.injectedTargets);
-    const drain = this.drainRecordingTargets(cycle);
+    // Stopping clears the live set while this read may still own undelivered events.
+    const drain = this.drainRecordingTargets(cycle, this.targets, new Set(this.injectedTargets));
     this.recordingDrain = drain;
     try { await drain; }
     finally { if (this.recordingDrain === drain) this.recordingDrain = null; }
   }
 
   /** Bound each remote read independently. A settled read must not leave its timer running. */
-  private async withDrainTimeout<T>(target: CdpTarget, source: string): Promise<T | null> {
+  private async withDrainTimeout<T>(read: () => Promise<T>): Promise<T | null> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       return await Promise.race([
-        target.evaluate<T>(source),
+        read(),
         new Promise<null>(resolve => {
           timer = setTimeout(() => resolve(null), PlaywrightCdpAdapter.drainTimeoutMs);
         }),
@@ -897,14 +934,15 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
   }
 
   /** A batch is ordered by capture time. Ties and legacy buffers use stable target and DOM order. */
-  private async drainRecordingTargets(cycle: RecordingCycle, targets = this.targets): Promise<void> {
-    type Captured = InteractionEvent & { capturedAt?: number; __atgFrameToken?: string };
+  private async drainRecordingTargets(cycle: RecordingCycle, targets: TargetEntry[], injected: ReadonlySet<string>): Promise<void> {
+    type Captured = InteractionEvent & { capturedAt?: number; __atgFrameToken?: string; __atgFillToken?: string };
     const batches: Captured[][] = [];
     // A slow window may read after the next click in a faster one. Leave new events in
     // every window until the next shared cutoff, then take the entire tail on stop.
-    const cutoff = cycle.frames.cutoff;
-    const source = targets.length > 1 || cutoff !== undefined
-      ? timedRecordDrain(this.recording ? cutoff ?? Date.now() : undefined) : RECORD_DRAIN;
+    const polling = this.recording;
+    const cutoff = polling ? cycle.frames.cutoff ?? (targets.length > 1 ? Date.now() : undefined) : undefined;
+    // A sole remaining host can hold earlier actions from a child it just removed.
+    const source = cycle.frames.command('drain', timedRecordDrain(cutoff), polling);
     const flush = () => {
       if (cycle.flushReady !== flush) return;
       cycle.flushReady = undefined;
@@ -912,21 +950,54 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
       if ((batches.length > 1 || events.some(e => e.target !== targets[0]?.info.id)) && events.every(e => Number.isFinite(e.capturedAt))) {
         events.sort((a, b) => a.capturedAt! - b.capturedAt!);
       }
-      for (const { capturedAt: _time, ...ev } of events) {
+      for (const { capturedAt: _time, __atgFillToken, ...ev } of events) {
         if (this.recordingCycle !== cycle) return;
         const before = cycle.history.length;
-        const accepted = appendRecordingEvent(cycle.history, ev);
-        if (accepted && cycle.history.length === before && ev.target) {
+        const last = cycle.history[before - 1];
+        // Keep renderer identities local. Only consecutive fills can need a
+        // slot to distinguish a new field from a correction to the last row.
+        const update: RecordingUpdate = ev;
+        if (ev.type === 'fill' && last?.type === 'fill') {
+          const slot = cycle.lastFillToken === __atgFillToken ? last.__atgFillSlot : before;
+          if (slot !== undefined) update.__atgFillSlot = slot;
+        }
+        const accepted = appendRecordingEvent(cycle.history, update);
+        if (!accepted) {
+          cycle.incomplete ??= '录制的操作缺少可用的定位信息';
+          continue;
+        }
+        cycle.lastFillToken = __atgFillToken;
+        if (cycle.history.length === before && ev.target) {
           cycle.merged.set(ev.target, (cycle.merged.get(ev.target) ?? 0) + 1);
         }
-        if (accepted) emitRecordingEvent(this.recordingListener, accepted);
+        emitRecordingEvent(this.recordingListener, accepted);
       }
     };
     cycle.flushReady = flush;
     await Promise.all(targets.map(async (t, index) => {
-      const buf = await this.withDrainTimeout<Captured[]>(t.target, source);
-      if (!Array.isArray(buf) || cycle.flushReady !== flush) return;
-      batches[index] = buf.filter(e => e && typeof e === 'object').map(({ __atgFrameToken, ...event }) => {
+      // Same-origin children transfer their tails into this host batch, including on pagehide.
+      if (t.frame || (polling && cycle.pendingReads.has(t.info.id))) return;
+      const buf = await this.withDrainTimeout(async () => {
+        // Timing out locally cannot cancel an evaluation in a frozen renderer.
+        // Keep this host reserved until the transport settles, scoped to this recording.
+        if (polling) cycle.pendingReads.add(t.info.id);
+        try { return await t.target.evaluate<Captured[]>(source); }
+        finally { if (polling) cycle.pendingReads.delete(t.info.id); }
+      });
+      if (cycle.flushReady !== flush) return;
+      if (!Array.isArray(buf)) {
+        if (injected.has(t.info.id)) cycle.incomplete ??= '未收到原界面的操作记录';
+        return;
+      }
+      // Only events recorded in the host have no frame token. Never turn a
+      // damaged child identifier into an instruction for a same-named host control.
+      const valid = buf.filter(event => isCapturedInteraction(event) &&
+        (event.__atgFillToken === undefined || (event.type === 'fill'
+          && typeof event.__atgFillToken === 'string' && event.__atgFillToken.trim().length > 0)) &&
+        (!Object.hasOwn(event, '__atgFrameToken') ||
+          (typeof event.__atgFrameToken === 'string' && event.__atgFrameToken.trim().length > 0)));
+      if (valid.length !== buf.length && injected.has(t.info.id)) cycle.incomplete ??= '收到无法识别的操作记录';
+      batches[index] = valid.map(({ __atgFrameToken, ...event }) => {
         const target = typeof __atgFrameToken === 'string' ? cycle.frames.departedTarget(__atgFrameToken) : t.info.id;
         return { ...event, target };
       });
@@ -937,12 +1008,14 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
   /** Collect the undrained tail on normal stop, but return received history immediately on CDP loss. */
   async stopRecording(): Promise<InteractionEvent[]> {
     const cycle = this.recordingCycle;
+    if (!cycle) return this.recorded ?? [];
     const lease = this.recordingLease;
     const drain = this.recordingDrain;
     // Snapshot attribution before stopping discovery clears the live set.
     const injected = new Set(this.injectedTargets);
+    const atStop = this.targets;
     this.recording = false;
-    const framesStopped = cycle?.frames.stop();
+    const framesStopped = cycle.frames.stop();
     this.stopTargetWatch();
     if (this.recordingTimer !== null) clearInterval(this.recordingTimer);
     this.recordingTimer = null;
@@ -951,33 +1024,43 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
       const collect = async () => {
         await framesStopped;
         if (this.recordingCycle !== cycle) return;
-        if (cycle) this.targets = cycle.frames.publish(this.targets, injected);
+        // An enumeration already in progress can finish while frame preloads are removed.
+        reconcileRecordingHosts(cycle, atStop, this.targets, injected);
+        this.targets = cycle.frames.publish(this.targets, injected);
+        const stop = cycle.frames.command('stop', REC_ACTIVE_OFF);
         const targets = [...this.targets];
         // Preserve each responsive window's tail before a stalled incremental read can exhaust
         // its remaining grant. Only the final read must wait for the earlier batch to finish.
-        await Promise.all([drain, ...targets.map(t => this.withDrainTimeout(t.target, REC_ACTIVE_OFF))]);
+        await Promise.all([drain, ...targets.map(async t => {
+          if (t.frame) return;
+          const stopped = await this.withDrainTimeout(() => t.target.evaluate(stop));
+          if (injected.has(t.info.id) && stopped !== true) {
+            if (stopped === 'missing-submitter') cycle.incomplete = '表单已触发提交，但没有可记录的提交按钮';
+            else cycle.incomplete ??= '无法确认原界面已完整停录';
+          }
+        })]);
         if (this.recordingCycle !== cycle) return;
         // Deactivation flushes pending edits. Read stats after this flush so the final fill is counted.
         const [coverage] = await Promise.all([
-          this.readRecordingCoverage(targets, injected),
-          cycle && this.drainRecordingTargets(cycle, targets),
+          this.readRecordingCoverage(targets, injected, cycle.frames),
+          this.drainRecordingTargets(cycle, targets, injected),
         ]);
         if (this.recordingCycle === cycle) {
           // Renderer counters precede cross-window merging. Reconcile only known merges,
           // preserving independent stats and missing-target diagnostics.
           for (const target of coverage.targets) {
-            if (target.stats) target.stats.emitted = Math.max(0, target.stats.emitted - (cycle?.merged.get(target.id) ?? 0));
+            if (target.stats) target.stats.emitted = Math.max(0, target.stats.emitted - (cycle.merged.get(target.id) ?? 0));
           }
           this.lastCoverage = buildCoverage(coverage.targets);
+          if (cycle.incomplete) this.recordingIssueText = '录制不完整，' + cycle.incomplete;
         }
       };
-      if (cycle) await Promise.race([collect(), cycle.interrupted]);
-      else await collect();
-      return cycle?.history ?? this.recorded ?? [];
+      await Promise.race([collect(), cycle.interrupted]);
+      return cycle.history;
     } finally {
       lease?.();
       if (this.recordingLease === lease) this.recordingLease = undefined;
-      if (cycle && this.recordingCycle === cycle) {
+      if (this.recordingCycle === cycle) {
         cycle.interrupt();
         this.recordingCycle = undefined;
         this.recordingDrain = null;
@@ -986,13 +1069,14 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
   }
 
   collectRecordingCoverage(): Promise<RecordingCoverage> {
-    return this.readRecordingCoverage(this.targets, this.injectedTargets);
+    return this.readRecordingCoverage(this.targets, this.injectedTargets, this.recordingCycle?.frames);
   }
 
   /** A failed or unresponsive guest contributes no stats, while all other windows remain accountable. */
-  private async readRecordingCoverage(targets: TargetEntry[], injected: Set<string>): Promise<RecordingCoverage> {
+  private async readRecordingCoverage(targets: TargetEntry[], injected: Set<string>, frames?: RecordingFrames): Promise<RecordingCoverage> {
+    const source = frames?.command('stats', REC_STATS_DRAIN) ?? REC_STATS_DRAIN;
     const list = await Promise.all(targets.map(async t => {
-      const raw = await this.withDrainTimeout(t.target, REC_STATS_DRAIN);
+      const raw = await this.withDrainTimeout(() => t.target.evaluate(source));
       return {
         id: t.info.id,
         title: t.info.title,
@@ -1131,7 +1215,7 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
    * 否则录制中途 refreshTargets 触发的重复注入会清空已捕获的事件（见 targetCreated 处理）。
    * 仅依赖 CdpTarget.evaluate（保持抽象一致，不引入 exposeFunction）。
    */
-  private injectRecorderIntoTargets(): void {
+  private injectRecorderIntoTargets(initial?: Promise<void>[]): void {
     const cycle = this.recordingCycle;
     if (!cycle || !this.recording) return;
     let known: Set<Frame | undefined> | undefined;
@@ -1139,9 +1223,11 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
       if (t.frame) continue;
       if (this.injectedTargets.has(t.info.id)) continue;
       known ??= new Set(this.targets.map(entry => entry.frame));
-      void cycle.frames.install(t, known)
-        ?.then(() => {
-          if (this.recording && this.recordingCycle === cycle) this.injectedTargets.add(t.info.id);
+      const setup = cycle.frames.install(t, known)
+        ?.then(ready => {
+          if (!this.recording || this.recordingCycle !== cycle) return;
+          if (ready === true) this.injectedTargets.add(t.info.id);
+          if (ready === 'busy') cycle.incomplete ??= '目标界面正由另一工作台录制';
         })
         .catch((err) => {
           // 失败不得写入 injectedTargets：VS Code 右侧聊天常是 iframe webview，
@@ -1149,6 +1235,7 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
           if (!this.recording || this.recordingCycle !== cycle) return;
           console.warn('[adapter] 录制注入失败', t.info.id, err instanceof Error ? err.message : err);
         });
+      if (setup) initial?.push(setup);
     }
   }
 

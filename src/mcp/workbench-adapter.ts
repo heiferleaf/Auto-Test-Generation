@@ -7,6 +7,7 @@ import type { TextRequest, TextObservation } from '../cdp/text-observation';
 import type { Script, Locator } from '../types/step';
 import { isLeafStep } from '../types/step';
 import { requiredCapabilities } from '../script/capabilities';
+import { isIncompleteRecording } from '../session/recording-status';
 import type { InteractionEvent } from '../recorder/recorder';
 import { RpcTransportError, type RpcClient } from '../transport/rpc-client';
 import type { RunResult, RunResultWithProgress, RunResultWithTrace } from '../types/run';
@@ -165,9 +166,14 @@ export class WorkbenchAdapter implements CdpAdapter, VisualCapable {
       throw new RpcTransportError('RECORDING_CONNECTION_CHANGED', 'not-sent', 'stopRecording');
     }
     // Never resolve a fresh connection for an old capture or retry a possibly delivered stop.
-    const events = await owner.client.call<InteractionEvent[]>('stopRecording');
-    if (this.recording === owner) this.recording = undefined;
-    return events;
+    try {
+      const events = await owner.client.call<InteractionEvent[]>('stopRecording');
+      if (this.recording === owner) this.recording = undefined;
+      return events;
+    } catch (error) {
+      if (this.recording === owner && isIncompleteRecording(error)) this.recording = undefined;
+      throw error;
+    }
   }
   /** Check only capabilities needed by this draft, before sending the draft itself. */
   private async scriptClient(script: Script): Promise<RpcClient> {

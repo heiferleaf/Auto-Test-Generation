@@ -102,6 +102,8 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     }
     await adapter.connect({ port: args.port, appPath: args.app });
     await adapter.startRecording();
+    const setupIssue = adapter.recordingIssue?.();
+    if (setupIssue) throw new Error(setupIssue);
     if (args.auto) {
       await injectProbe(adapter);
       await adapter.fill({ css: '#rec-test' }, '你好');
@@ -111,6 +113,8 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
       await new Promise((r) => setTimeout(r, args.waitMs));
     }
     const events = await adapter.stopRecording();
+    const recordingIssue = adapter.recordingIssue?.();
+    if (recordingIssue) throw new Error(recordingIssue);
     const rec = new Recorder();
     events.forEach((e) => rec.record(e));
     const finalScript = rec.buildScript(

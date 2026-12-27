@@ -1,6 +1,7 @@
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { build } from 'esbuild';
+import { chromium } from 'playwright';
 import WebSocket from 'ws';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { RpcSocket } from '../src/transport/rpc-client';
@@ -98,7 +99,7 @@ describe('shared workbench session over real WebSocket', () => {
     expect(secondStop).toHaveBeenCalledTimes(2);
   });
 
-  it('另一会话在同一工作台切换 CDP 靶机后，原录制必须失败且不取得新靶机历史', async () => {
+  it.each(['录制期间', '停录后'])('另一会话在同一工作台切换 CDP 靶机后，原录制在新靶机%s迟到停录必须失败且不取得新历史', async phase => {
     const bridge = await harness();
     const a = createLiveSession(undefined, { workbenchUrl: bridge.url });
     const b = createLiveSession(undefined, { workbenchUrl: bridge.url });
@@ -107,7 +108,7 @@ describe('shared workbench session over real WebSocket', () => {
     const archive: InteractionEvent[] = [{ type: 'click', locator: { testId: 'first-target' } }];
     const other: InteractionEvent[] = [{ type: 'click', locator: { testId: 'second-target-b' } }];
     const fresh: InteractionEvent[] = [{ type: 'click', locator: { testId: 'second-target-a' } }];
-    vi.spyOn(bridge.adapter, 'startRecording').mockImplementation(() => {});
+    const start = vi.spyOn(bridge.adapter, 'startRecording').mockImplementation(() => {});
     const stop = vi.spyOn(bridge.adapter, 'stopRecording').mockResolvedValue(archive);
     const callA = (name: string, args = {}) => dispatchTool(name, args, a);
     const callB = (name: string, args = {}) => dispatchTool(name, args, b);
@@ -120,7 +121,25 @@ describe('shared workbench session over real WebSocket', () => {
     expect((await callA('record.start')).ok).toBe(true);
     expect(await observer.call('session.state')).toMatchObject({ mode: 'recording', connectedPort: 9222 });
 
-    expect((await callB('app.disconnect')).ok).toBe(true);
+    const disconnect = vi.spyOn(bridge.adapter, 'disconnect');
+    const denied = await callB('app.disconnect');
+    expect(denied.ok).toBe(false);
+    if (!denied.ok) expect(denied.error).toMatch(/录制|发起|占用|SESSION_BUSY|owner|recording/i);
+    expect(disconnect).not.toHaveBeenCalled();
+    expect(stop).toHaveBeenCalledTimes(1);
+    const ongoing: InteractionEvent = { type: 'click', locator: { testId: 'still-on-first-target' } };
+    const pushed: unknown[] = [];
+    observer.on('recording', event => pushed.push(event));
+    start.mock.calls[1][0]?.(ongoing);
+    expect(await observer.call('session.state')).toMatchObject({ connected: true, mode: 'recording', connectedPort: 9222 });
+    expect(pushed).toEqual([ongoing]);
+
+    // 关闭夹具绑定的底层浏览器，触发真实的 disconnected 订阅，独立于旁观者的主动断开请求。
+    const [binding] = vi.mocked(chromium.connectOverCDP).mock.results;
+    if (binding?.type !== 'return') throw new Error('未取得受控 CDP 连接');
+    const controlled = await binding.value;
+    expect(controlled.isConnected()).toBe(true);
+    await controlled.close();
     expect(await observer.call('session.state')).toMatchObject({ connected: false, mode: 'idle' });
     prepareTransportConnection();
     // The new port and its CDP discovery response both belong to the fixture.
@@ -132,15 +151,27 @@ describe('shared workbench session over real WebSocket', () => {
     expect(await observer.call('session.state')).toMatchObject({ connected: true, connectedPort: 9333 });
     stop.mockResolvedValue(other);
     expect((await callB('record.start')).ok).toBe(true);
+    // 两条用例分别首次提交失效的停录请求，避免第二次停录受上一次拒绝后的本地状态影响。
+    async function rejectOldStop() {
+      const before = stop.mock.calls.length;
+      const lost = await callA('record.stop');
+      expect.soft(lost.ok).toBe(false);
+      if (!lost.ok) expect(lost.error.trim().length).toBeGreaterThan(0);
+      expect.soft(stop).toHaveBeenCalledTimes(before);
+      expect.soft(await callA('record.get_steps')).toEqual(original);
+    }
+    if (phase === '录制期间') {
+      await rejectOldStop();
+      start.mock.calls[2][0]?.(other[0]);
+      expect(await observer.call('session.state')).toMatchObject({ connected: true, connectedPort: 9333, mode: 'recording' });
+      expect(pushed).toEqual([ongoing, other[0]]);
+    }
     expect(await callB('record.stop')).toEqual({ ok: true, data: { events: other } });
     const otherSteps = await callB('record.get_steps');
     expect(otherSteps).toMatchObject({ ok: true, data: { steps: [{ locator: { testId: 'second-target-b' } }] } });
 
     const completedStops = stop.mock.calls.length;
-    const lost = await callA('record.stop');
-    expect.soft(lost.ok).toBe(false);
-    if (!lost.ok) expect(lost.error.trim().length).toBeGreaterThan(0);
-    expect.soft(stop).toHaveBeenCalledTimes(completedStops);
+    if (phase === '停录后') await rejectOldStop();
     expect.soft(await callA('record.get_steps')).toEqual(original);
     expect.soft(await callB('record.get_steps')).toEqual(otherSteps);
 

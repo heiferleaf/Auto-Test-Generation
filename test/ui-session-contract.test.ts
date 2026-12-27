@@ -27,14 +27,16 @@ describe('real app boot session boundaries', () => {
 
   it('recording disables replay rather than recording the replayed actions again', async () => {
     const app = await bootAppFixture(); await app.load(script);
-    app.click('toggle-record');
-    const run = document.querySelector('[data-action="run-all"]') as HTMLButtonElement;
-    const disabled = run.disabled; run.click();
-    await Promise.resolve(); await Promise.resolve();
-    app.click('toggle-record');
-    await vi.waitFor(() => expect(document.querySelector('[data-recording="false"]')).toBeTruthy());
-    expect(disabled).toBe(true);
+    const tryRun = () => {
+      const run = document.querySelector<HTMLButtonElement>('[data-action="run-all"]')!;
+      expect(run.disabled).toBe(true);
+      run.click();
+    };
+    await app.startRecording(tryRun);
+    tryRun();
+    await app.stopRecording([]);
     expect(app.requests.filter(request => request.method === 'playback')).toHaveLength(0);
+    expect((await app.runPayload()).steps).toEqual(script.steps);
   });
 
   it('Run all shows the new scene and scaled red frame for the failing detail window while the host is observed and an imported image is cached', async () => {

@@ -14,7 +14,9 @@ import type {
   Script, Step, StepType, Assertion, AssertionKind,
   StepRunStatus, StepProgressEvent,
 } from '../types/step';
-import { Recorder, type InteractionEvent, sameFillLocator, shouldKeepRecordingEvent } from '../recorder/recorder';
+import { Recorder, type InteractionEvent, type RecordingUpdate, sameRecordingFill, shouldKeepRecordingEvent } from '../recorder/recorder';
+import { isIncompleteRecording } from '../session/recording-status';
+import { checkedRecording } from '../session/recording-status';
 import { formatCoverage } from '../recorder/coverage';
 import { ScriptEditor, isAtomicGroup } from '../editor/editor';
 import { parseShotsMap, shotToBase64, shotToDataUrl } from '../script/io';
@@ -35,7 +37,8 @@ import {
 } from '../script/version-store';
 import { VersionPanel } from './version-panel';
 import { WORDMARK_TEXT } from './wordmark';
-import type { SessionSnapshot, SharedRun } from '../session/shared-state';
+import type { SessionSnapshot, SharedRun, RecordingPreview } from '../session/shared-state';
+import { RecordingPreviewView } from './recording-preview';
 import type { RunResult } from '../types/run';
 import type { RunSceneOptions } from '../session/kernel-adapter';
 
@@ -576,6 +579,7 @@ export class UiShell {
     // 常驻：对话/MCP 经桥推入脚本时立刻画 CFG。导入按钮仍是另一条用户路径。
     this.kernel.on?.('load-script', this.onLoadScript);
     this.kernel.on?.('session-state', this.onSessionState);
+    this.kernel.on?.('recording-preview', this.onRecordingPreview);
     this.kernel.on?.('step-progress', this.onExternalProgress);
     this.kernel.on?.('transport-close', this.onTransportClose);
   }
@@ -673,9 +677,14 @@ export class UiShell {
       case 'close-inspector':
         this.closeInspector();
         break;
+      case 'append-recording':
+        this.appendObservedRecording();
+        break;
+      case 'discard-recording':
+        if (!this.editingLocked && !this.recording && !this.observed.live) this.observed.reset();
+        break;
       case 'toggle-record':
-        // 不在此处同步 render：startRecording 先置 recording=true 再 await，
-        // 否则按钮仍写「开始录制」，用户会以为没点上（甚至再点一次变成停止）。
+        // 开录回执到达前按钮显示准备中，避免重复请求或误停。
         if (this.isRecording()) void this.stopRecording();
         else void this.startRecording();
         break;
@@ -741,7 +750,7 @@ export class UiShell {
   // ---- 状态查询 ----
 
   isConnected(): boolean { return this.connected; }
-  isRecording(): boolean { return this.recording; }
+  isRecording(): boolean { return this.recording && !this.pendingRecording; }
   private running = false;
   private sharedSnapshot?: SessionSnapshot;
   private externalMode: SessionSnapshot['mode'] = 'idle';
@@ -762,6 +771,8 @@ export class UiShell {
     this.recording = false;
     this.recordingStopping = false;
     this.recordingStart = undefined;
+    this.pendingRecording = undefined;
+    this.recordedHistory = [];
     this.pickMode = false;
     this.pickTarget = undefined;
     this.kernel.off?.('recording', this.onRecordingPush);
@@ -774,6 +785,23 @@ export class UiShell {
   }
 
   private onTransportClose = (): void => {
+    // A pending start can overlap another owner's live preview. Neither
+    // subscription may consume messages queued on the closed transport.
+    this.kernel.off?.('recording-preview', this.onRecordingPreview);
+    const preparing = !!this.pendingRecording;
+    if (preparing) this.endDisconnectedCapture();
+    if ((this.observed.live || this.observed.completed) && !this.running && !this.pickMode && !this.recording) {
+      this.connected = false;
+      this.externalMode = 'idle';
+      this.shotRequests.clear();
+      if (this.observed.live) this.clearObservedRecording();
+      if (preparing) this.render();
+      else this.syncActivityControls();
+      this.setBanner(this.observed.completed
+        ? '工作台连接已断开。本轮完整录制已收到，可以追加或忽略。'
+        : '工作台连接中断，本轮录制未完成。已保留当前脚本。');
+      return;
+    }
     this.endDisconnectedCapture();
     this.connected = false;
     this.recording = false;
@@ -868,6 +896,8 @@ export class UiShell {
   };
   private recordingStopping = false;
   private recordingStart?: Promise<void>;
+  /** Only commit early owner events once the server has confirmed whose capture won. */
+  private pendingRecording?: InteractionEvent[];
 
   /** Keep the stopping position and the server's assessment together across later renders. */
   private applySharedRunNotice(run: SharedRun): void {
@@ -891,8 +921,10 @@ export class UiShell {
     for (const button of this.mount.querySelectorAll<HTMLButtonElement>('button[data-action]')) {
       const action = button.dataset.action;
       if (action === 'run-all') button.disabled = this.running || this.externalMode !== 'idle' || this.recording || this.pickMode || this.recordingStopping;
-      else if (action === 'toggle-record') button.disabled = this.running || this.externalMode !== 'idle' || this.pickMode || this.recordingStopping || (!this.connected && !this.recording);
+      else if (action === 'toggle-record') button.disabled = !!this.pendingRecording || this.running || this.externalMode !== 'idle' || this.pickMode || this.recordingStopping || (!this.connected && !this.recording);
       else if (action === 'pick') button.disabled = this.running || this.externalMode !== 'idle' || this.recording || this.recordingStopping || !this.connected || !this.kernel.startPick || !this.kernel.cancelPick;
+      else if (action === 'append-recording') button.disabled = editingLocked || this.recording || !this.observed.ready;
+      else if (action === 'discard-recording') button.disabled = editingLocked || this.recording;
       else if (action && edits.has(action)) button.disabled = editingLocked;
     }
     for (const field of this.mount.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>('[data-edit-field], [data-import-file], [data-target-select]')) {
@@ -932,25 +964,81 @@ export class UiShell {
 
   // ---- 录制 ----
 
+  private observed = new RecordingPreviewView();
+
+  private clearObservedRecording() {
+    if (this.observed.live) this.kernel.off?.('recording', this.observed.push);
+    this.observed.reset();
+  }
+
+  private onRecordingPreview = (data: unknown) => {
+    const snapshot = data as RecordingPreview;
+    if (!snapshot || !['live', 'complete', 'interrupted'].includes(snapshot.phase)) return;
+    const watching = this.observed.live;
+    try {
+      if (!this.observed.update(snapshot)) return;
+    } catch (error) {
+      if (!isIncompleteRecording(error)) throw error;
+      if (watching) this.clearObservedRecording();
+      this.setBanner('本轮录制不完整，未追加任何步骤。已保留当前脚本。');
+      return;
+    }
+    if (watching) this.kernel.off?.('recording', this.observed.push);
+    if (this.observed.live) {
+      if (this.pendingRecording) this.pendingRecording.length = 0;
+      this.externalMode = 'recording';
+      this.kernel.on?.('recording', this.observed.push);
+    }
+    if (snapshot.phase === 'interrupted') {
+      this.setBanner('录制中断，未能取得完整步骤。已保留当前脚本。');
+      return;
+    }
+    const pane = this.mount.querySelector<HTMLElement>('[data-cfg]');
+    if (pane) this.observed.mount(pane);
+  };
+
+  private appendObservedRecording() {
+    if (!this.observed.ready || this.editingLocked || this.recording) return;
+    // The inspector may contain values that have never been written into the draft.
+    const selected = this.detailOpen && this.selectedStepId ? this.findStep(this.selectedStepId) : undefined;
+    if (selected) {
+      const base = this.editorDraft?.id === selected.id ? this.editorDraft : selected;
+      const edited = { ...base, ...this.readEditPatch(base) };
+      const count = this.mount.querySelector<HTMLInputElement>('[data-edit-field="control.loopCount"]');
+      if (count?.value !== count?.defaultValue || JSON.stringify(selected) !== JSON.stringify(edited)
+          || this.mount.querySelector('[data-edit-field]:invalid')) {
+        this.setBanner('请先保存或取消当前步骤的修改，再追加录制。');
+        return;
+      }
+    }
+    const steps = this.observed.steps(new Set(this.flattenSteps().map(step => step.id)));
+    this.observed.reset();
+    this.script = { ...this.script, steps: [...this.script.steps, ...steps.map(asAtomicGroup)] };
+    this.bannerText = '';
+    this.render();
+  }
+
   /** Each entry represents one occurrence, so equal clicks stay separate across live/stop handoff. */
   private recordedHistory: Array<{ event: InteractionEvent; stepId: string }> = [];
-  private eventKey(ev: InteractionEvent): string {
+  private eventKey(ev: RecordingUpdate): string {
     // fill 指纹不含 value：同一框连续输入要就地更新，不能因 n→nihao 被当成新步。
-    if (ev.type === 'fill') return JSON.stringify({ t: ev.type, l: ev.locator, tg: ev.target });
+    if (ev.type === 'fill') return JSON.stringify({ t: ev.type, l: ev.locator, tg: ev.target, slot: ev.__atgFillSlot });
     return JSON.stringify({ t: ev.type, l: ev.locator, p: ev.params, tg: ev.target });
   }
 
   /** 录制增量回调：稳定引用，便于 start/stop 配对 on/off，避免多次开始叠加监听。 */
   private onRecordingPush = (data: unknown): void => {
-    this.onRecordingEvent(data as InteractionEvent);
+    if (this.observed.live) return;
+    if (this.pendingRecording) this.pendingRecording.push(data as InteractionEvent);
+    else this.onRecordingEvent(data as InteractionEvent);
   };
 
   async startRecording(): Promise<void> {
     if (this.running || this.externalMode !== 'idle' || this.pickMode) { this.setBanner('当前正在运行或点选，请结束后再录制。'); return; }
     if (this.recording || this.recordingStopping) return;
     const generation = ++this.captureGeneration;
-    // 先进入录制态并立刻渲染（spec §2.2：顶部 ● 录制中、按钮改「停止录制」），
-    // 再 await 内核。否则 WS 往返期间界面毫无变化，用户不知道有没有开始。
+    // Reserve the controls, but retain a completed preview until start is confirmed.
+    this.pendingRecording = [];
     this.recorder.reset();
     this.recordedHistory = [];
     this.kernel.off?.('recording', this.onRecordingPush);
@@ -963,12 +1051,24 @@ export class UiShell {
       await this.recordingStart;
     } catch (e) {
       if (generation !== this.captureGeneration) return;
+      this.pendingRecording = undefined;
+      this.recordingStart = undefined;
       this.recording = false;
+      this.externalMode = this.sharedSnapshot?.mode ?? 'idle';
       this.kernel.off?.('recording', this.onRecordingPush);
       const msg = e instanceof Error ? e.message : String(e);
-      this.setBanner(`录制失败：尚未连接靶机（${msg}）。请先启动软件调试端口，刷新页面后再试。`);
+      this.bannerText = this.observed.live ? '另一端已开始录制，当前仅显示预览。'
+        : this.connected ? `录制准备失败，${msg}` : `录制失败，尚未连接靶机（${msg}）。请先连接软件。`;
       this.render();
+      return;
     }
+    if (generation !== this.captureGeneration) return;
+    const initial = this.pendingRecording;
+    this.pendingRecording = undefined;
+    this.externalMode = 'idle';
+    this.clearObservedRecording();
+    this.render();
+    for (const event of initial) this.onRecordingEvent(event);
   }
 
   /** 设置顶部提示横幅（持久于实例，render 会据此重建，故不被后续 render 冲掉）。
@@ -998,7 +1098,8 @@ export class UiShell {
     if (ev.type === 'fill') {
       const last = this.lastRecordedLeaf();
       const previous = this.recordedHistory[this.recordedHistory.length - 1];
-      if (last?.type === 'fill' && previous?.stepId === last.id && last.target === ev.target && sameFillLocator(last.locator, ev.locator)) {
+      if (last?.type === 'fill' && previous?.stepId === last.id && last.target === ev.target
+          && sameRecordingFill({ ...previous.event, locator: last.locator }, ev)) {
         previous.event = ev;
         const before = this.script;
         this.updateRecordedFill(last, ev);
@@ -1054,7 +1155,7 @@ export class UiShell {
       await this.recordingStart;
       if (generation !== this.captureGeneration) return;
       this.kernel.off?.('recording', this.onRecordingPush);
-      const events = await this.kernel.stopRecording();
+      const events = checkedRecording(await this.kernel.stopRecording());
       if (generation !== this.captureGeneration) return;
       const wasRecording = this.recording;
       // 仅当确实处于录制态才消费事件，避免脏数据（如 __recBuf 残留、
@@ -1087,6 +1188,8 @@ export class UiShell {
     } finally {
       if (generation === this.captureGeneration) {
         this.recordingStopping = false;
+        this.recordedHistory = [];
+        this.recordingStart = undefined;
         this.syncActivityControls();
       }
     }
@@ -2635,6 +2738,7 @@ export class UiShell {
   importScript(json: string, sidecarJson?: string): void {
     if (this.running || this.recording || this.pickMode || this.recordingStopping) throw new Error('SESSION_BUSY: 请结束当前操作后再替换脚本');
     this.script = ScriptEditor.load(json);
+    this.clearObservedRecording();
     this.shotRequests.clear();
     ++this.shotBackfillGen;
     this.stepStatus.clear();
@@ -3166,7 +3270,8 @@ export class UiShell {
       const bar = document.createElement('div');
       bar.className = 'ui-shell-banner banner--recording';
       bar.setAttribute('data-recording-banner', 'true');
-      bar.textContent = '录制中：请在目标软件中操作，步骤会自动加入脚本。点击「停止录制」结束。';
+      bar.textContent = this.pendingRecording ? '正在准备录制，请等待就绪后再操作目标软件。'
+        : '录制中，请在目标软件中操作，步骤会自动加入脚本。点击「停止录制」结束。';
       root.appendChild(bar);
     }
 
@@ -3215,9 +3320,9 @@ export class UiShell {
     if (typeof document !== 'undefined') document.title = WORDMARK_TEXT;
 
     const dot = document.createElement('span');
-    dot.className = 'rec-dot' + (this.recording ? ' on' : '');
+    dot.className = 'rec-dot' + (this.isRecording() ? ' on' : '');
     brand.appendChild(dot);
-    if (this.recording) {
+    if (this.isRecording()) {
       const label = document.createElement('span');
       label.className = 'badge ui-shell-recording-label';
       label.textContent = '录制中'; brand.appendChild(label);
@@ -3241,12 +3346,12 @@ export class UiShell {
     };
     {
       const rec = document.createElement('button');
-      rec.textContent = this.recording ? '停止录制' : '开始录制';
+      rec.textContent = this.pendingRecording ? '准备中…' : this.recording ? '停止录制' : '开始录制';
       rec.prepend(workbenchIcon('toggle-record'));
       rec.setAttribute('data-action', 'toggle-record');
-      rec.setAttribute('data-recording', this.recording ? 'true' : 'false');
+      rec.setAttribute('data-recording', this.pendingRecording ? 'pending' : String(this.isRecording()));
       rec.disabled = !this.connected && !this.recording;
-      if (this.recording) rec.className = 'danger';
+      if (this.isRecording()) rec.className = 'danger';
       else rec.className = '';
       actions.appendChild(rec);
     }
@@ -3291,8 +3396,10 @@ export class UiShell {
     const cfgTitle = document.createElement('div');
     cfgTitle.className = 'ui-shell-pane-title';
     cfgTitle.innerHTML = '<span class="ui-shell-pane-heading">步骤流图</span><span class="ui-shell-pane-subtitle"></span>';
-    cfgTitle.querySelector('.ui-shell-pane-subtitle')!.textContent = this.recording ? '正在捕获操作' : this.script.note || '拖拽调序 · 框选打包 · 单选编辑';
+    cfgTitle.querySelector('.ui-shell-pane-subtitle')!.textContent = this.pendingRecording
+      ? '准备录制' : this.recording ? '正在捕获操作' : this.script.note || '拖拽调序 · 框选打包 · 单选编辑';
     cfg.appendChild(cfgTitle);
+    this.observed.mount(cfg);
     const cfgTree = document.createElement('div');
     cfgTree.className = 'ui-shell-cfg-canvas';
     cfgTree.style.overflow = 'hidden';

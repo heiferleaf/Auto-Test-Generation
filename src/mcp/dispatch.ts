@@ -19,6 +19,7 @@ import { importScript, exportScript } from '../script/io';
 import { validateRunnableAssertion } from '../script/validate';
 import { parseLoadScriptArg } from '../ui/bridge-server';
 import { Recorder, type InteractionEvent } from '../recorder/recorder';
+import { checkedRecording, isIncompleteRecording } from '../session/recording-status';
 import { resolveHostJudge } from '../vision/host';
 import { asArgs, asOptionalNumber, asOptionalString, omitted } from './json-args';
 import { TOOL_NAMES } from './tool-catalog';
@@ -364,11 +365,24 @@ async function dispatchRequest(name: string, rawArgs: unknown, deps: McpDeps): P
         }
         // An idle stop reads this session's archive, never another client's last backend recording.
         if (!deps.recordingStarted) return ok({ events: deps.recorded?.slice() ?? [] });
-        const events = await deps.adapter.stopRecording();
+        let events: InteractionEvent[];
+        try {
+          const batch = checkedRecording(await deps.adapter.stopRecording());
+          // The workbench needs edit boundaries only until the final rows have been reconciled.
+          events = batch.map(event => {
+            if (event.__atgFillSlot === undefined) return event;
+            const { __atgFillSlot, ...publicEvent } = event;
+            return publicEvent;
+          });
+        } catch (error) {
+          if (isIncompleteRecording(error)) deps.recordingStarted = false;
+          throw error;
+        }
         if (deps.recorded) {
           if (deps.recorded !== events) {
+            // Keep the archive reference without passing a long recording as call arguments.
             deps.recorded.length = 0;
-            deps.recorded.push(...events);
+            for (const event of events) deps.recorded.push(event);
           }
           deps.recordedStepIds = [];
         }

@@ -56,13 +56,15 @@ describe('真实 app.boot 录制与编辑契约（通过按钮和 WS 消息）',
   });
 
   it.each(['', '  ', '__ATG_EMPTY_FILL__'])('录制的最终输入 %j 经停录和运行仍保持原值', async value => {
-    const app = await bootAppFixture(); app.click('toggle-record');
+    const app = await bootAppFixture();
+    await app.startRecording();
     app.recording({ type: 'fill', target: 'main', locator: { testId: 'message' }, params: { value: 'before' } });
     const final: InteractionEvent = { type: 'fill', target: 'main', locator: { testId: 'message' }, params: { value } };
-    app.recording(final); app.state.stopEvents = [final]; app.click('toggle-record');
-    await vi.waitFor(() => expect(document.querySelector('[data-recording="false"]')).toBeTruthy());
+    app.recording(final);
+    await app.stopRecording([final]);
     const saved = await app.runPayload();
-    expect(saved.steps).toHaveLength(1); expect(saved.steps[0].params?.value).toBe(value);
+    expect(saved.steps).toMatchObject([{ type: 'fill', target: 'main', source: 'recorded', params: { value } }]);
+    expect(saved.steps[0].locator).toEqual({ testId: 'message' });
   });
 
   it('编辑按显示文字选择的步骤时不生成覆盖语义的 value 字段', async () => {
@@ -80,11 +82,9 @@ describe('真实 app.boot 录制与编辑契约（通过按钮和 WS 消息）',
   it('相同的两次真实点击保留两步，停止返回全量事件不重复追加', async () => {
     const app = await bootAppFixture();
     const event: InteractionEvent = { type: 'click', target: 'main', locator: { testId: 'submit' } };
-    app.click('toggle-record');
+    await app.startRecording();
     app.recording(event); app.recording(event);
-    app.state.stopEvents = [event, event];
-    app.click('toggle-record');
-    await vi.waitFor(() => expect(document.querySelector('[data-recording="false"]')).toBeTruthy());
+    await app.stopRecording([event, event]);
     const saved = await app.runPayload();
     expect(saved.steps.filter(s => s.type === 'click')).toHaveLength(2);
   });
@@ -95,10 +95,19 @@ describe('真实 app.boot 录制与编辑契约（通过按钮和 WS 消息）',
       { type: 'fill', target: 'main', locator: { testId: 'input' }, params: { value: 'one' } },
       { type: 'click', target: 'main', locator: { testId: 'submit' } },
     ];
-    app.click('toggle-record'); events.forEach(event => app.recording(event));
-    app.state.stopEvents = events;
-    app.click('toggle-record');
-    await vi.waitFor(() => expect(document.querySelector('[data-recording="false"]')).toBeTruthy());
+    const cards = () => document.querySelectorAll('#app [data-cfg-top][data-cfg-node]');
+    await app.startRecording(() => {
+      app.recording(events[0]);
+      expect(cards()).toHaveLength(0);
+    });
+    // 先验证首个事件在开录回执后出现，再投递第二个事件和停录全稿。
+    await vi.waitFor(() => {
+      expect(cards()).toHaveLength(1);
+      expect(cards()[0].textContent).toContain('one');
+    });
+    app.recording(events[1]);
+    await vi.waitFor(() => expect(cards()).toHaveLength(2));
+    await app.stopRecording(events);
     const saved = await app.runPayload();
     expect(saved.steps.map(s => s.type)).toEqual(['fill', 'click']);
   });
@@ -109,9 +118,9 @@ describe('真实 app.boot 录制与编辑契约（通过按钮和 WS 消息）',
       { type: 'fill', target: 'main', locator: { testId: 'input' }, params: { value: 'one' } },
       { type: 'fill', target: 'nested', locator: { testId: 'input' }, params: { value: 'two' } },
     ];
-    app.click('toggle-record'); events.forEach(event => app.recording(event));
-    app.state.stopEvents = events; app.click('toggle-record');
-    await vi.waitFor(() => expect(document.querySelector('[data-recording="false"]')).toBeTruthy());
+    await app.startRecording();
+    events.forEach(event => app.recording(event));
+    await app.stopRecording(events);
     const saved = await app.runPayload();
     expect(saved.steps.map(s => [s.target, s.params?.value])).toEqual([['main', 'one'], ['nested', 'two']]);
   });
@@ -120,10 +129,9 @@ describe('真实 app.boot 录制与编辑契约（通过按钮和 WS 消息）',
     const app = await bootAppFixture();
     const fill: InteractionEvent = { type: 'fill', target: 'main', locator: { testId: 'input' }, params: { value: 'on' } };
     const click: InteractionEvent = { type: 'click', target: 'main', locator: { testId: 'submit' } };
-    app.click('toggle-record'); app.recording(fill);
-    app.state.stopEvents = [{ ...fill, params: { value: 'one' } }, click, click];
-    app.click('toggle-record');
-    await vi.waitFor(() => expect(document.querySelector('[data-recording="false"]')).toBeTruthy());
+    await app.startRecording();
+    app.recording(fill);
+    await app.stopRecording([{ ...fill, params: { value: 'one' } }, click, click]);
     const saved = await app.runPayload();
     expect(saved.steps.map(s => [s.type, s.params?.value])).toEqual([['fill', 'one'], ['click', undefined], ['click', undefined]]);
   });
@@ -139,13 +147,15 @@ describe('真实 app.boot 录制与编辑契约（通过按钮和 WS 消息）',
       static revokeObjectURL() {}
     });
     vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
-    app.click('toggle-record');
-    app.recording({ type: 'click', target: 'main', locator: { testId: 'submit' } });
-    app.click('toggle-record');
-    await vi.waitFor(() => expect(document.querySelector('[data-recording="false"]')).toBeTruthy());
-    app.click('export');
-    expect(blobs).toHaveLength(0);
-    release();
+    const event: InteractionEvent = { type: 'click', target: 'main', locator: { testId: 'submit' } };
+    try {
+      await app.startRecording();
+      app.recording(event);
+      await vi.waitFor(() => expect(app.requests.some(r => r.method === 'screenshot')).toBe(true));
+      await app.stopRecording([event]);
+      app.click('export');
+      expect(blobs).toHaveLength(0);
+    } finally { release(); }
     await vi.waitFor(() => expect(blobs).toHaveLength(1));
     const json = await new Promise<string>((resolve, reject) => {
       const reader = new FileReader(); reader.onload = () => resolve(String(reader.result)); reader.onerror = reject; reader.readAsText(blobs[0]);

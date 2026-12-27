@@ -6,7 +6,7 @@
 
 import type { Script, Step, StepType, Locator, StepSource } from '../types/step';
 import { SCRIPT_SCHEMA } from '../types/step';
-import { hasLocator } from '../script/validate';
+import { hasLocator, ScriptError, validateDraftAction } from '../script/validate';
 import { isNonActionableName, isNonActionableRole, sanitizeLocator } from './inject';
 
 /** 一次被捕获的用户交互（抽象，与具体事件源解耦）。 */
@@ -23,6 +23,9 @@ export type InteractionEvent = {
     code?: string;
   };
 };
+
+/** Only internal recording updates may distinguish two adjacent, identically located edits. */
+export type RecordingUpdate = InteractionEvent & { __atgFillSlot?: number };
 
 let seq = 0;
 function nextId(): string {
@@ -99,6 +102,33 @@ export function sameFillLocator(a?: Locator, b?: Locator): boolean {
     && (a.xpath ?? null) === (b.xpath ?? null);
 }
 
+export function sameRecordingFill(a: RecordingUpdate | undefined, b: RecordingUpdate): boolean {
+  return a?.type === 'fill' && b.type === 'fill' && a.target === b.target
+    && a.__atgFillSlot === b.__atgFillSlot && sameFillLocator(a.locator, b.locator);
+}
+
+/** Check the renderer boundary before merging. An invalid entry invalidates the
+ * batch receipt, even if another event in the same buffer is usable. */
+export function isCapturedInteraction(event: RecordingUpdate): boolean {
+  if (!event || !hasLocator(event.locator) || Array.isArray(event.locator)) return false;
+  if (event.target !== undefined && (typeof event.target !== 'string' || !event.target.trim())) return false;
+  if (event.__atgFillSlot !== undefined && (event.type !== 'fill'
+    || !Number.isSafeInteger(event.__atgFillSlot) || event.__atgFillSlot < 0)) return false;
+  const { params, type } = event;
+  try {
+    validateDraftAction(event, 'event', 'recording');
+  } catch (error) {
+    if (error instanceof ScriptError) return false;
+    throw error;
+  }
+  // A well-formed wire locator can still become empty when an old client
+  // supplied only a decorative role or a help message.
+  if (!normalizedRecordingEvent(event)) return false;
+  if (type === 'fill') return true;
+  if (type === 'select') return typeof params?.value === 'string' || typeof params?.optionText === 'string';
+  return type === 'click' || type === 'hover';
+}
+
 /** The renderer emits an empty params object for an intentionally unconfigured fill. */
 export function shouldKeepRecordingEvent(ev: InteractionEvent): boolean {
   if (ev.type === 'fill') {
@@ -125,15 +155,21 @@ export function mergeRecordingEvent(prev: InteractionEvent[], ev: InteractionEve
   return appendRecordingEvent(copy, ev) ? copy : prev;
 }
 
-/** The recording cycle exclusively owns its history. Append in place so N clicks never copy N prefixes. */
-export function appendRecordingEvent(history: InteractionEvent[], ev: InteractionEvent): InteractionEvent | undefined {
+function normalizedRecordingEvent(ev: InteractionEvent): InteractionEvent | undefined {
   if (!shouldKeepRecordingEvent(ev)) return;
   const next: InteractionEvent = ev.locator
     ? { ...ev, locator: sanitizeLocator(ev.locator) }
     : ev;
-  if (!shouldKeepRecordingEvent(next)) return;
+  if ((ev.locator && !hasLocator(next.locator)) || !shouldKeepRecordingEvent(next)) return;
+  return next;
+}
+
+/** The recording cycle exclusively owns its history. Append in place so N clicks never copy N prefixes. */
+export function appendRecordingEvent(history: InteractionEvent[], ev: InteractionEvent): InteractionEvent | undefined {
+  const next = normalizedRecordingEvent(ev);
+  if (!next) return;
   const last = history[history.length - 1];
-  if (next.type === 'fill' && last?.type === 'fill' && last.target === next.target && sameFillLocator(last.locator, next.locator)) {
+  if (sameRecordingFill(last, next)) {
     const replacement = { ...last, params: next.params };
     history[history.length - 1] = replacement;
     return replacement;

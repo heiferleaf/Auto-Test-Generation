@@ -1,3 +1,4 @@
+import type { InteractionEvent } from '../recorder/recorder';
 import type { CdpAdapter, TargetInfo, VisualRect } from '../cdp/adapter';
 import type { Locator, Script } from '../types/step';
 import type { StepProgress } from '../executor/executor';
@@ -13,8 +14,10 @@ export type KernelAdapter = CdpAdapter & {
   captureClickScene?(locator: Locator, target?: string): Promise<Buffer>;
   captureRunScene?(opts?: RunSceneOptions): Promise<Buffer>;
   locateVisual(locator: Locator): Promise<VisualRect>;
-  startRecording(onEvent?: (event: unknown) => void): void;
-  stopRecording(): Promise<unknown[]>;
+  startRecording(onEvent?: (event: InteractionEvent) => void): void | Promise<void>;
+  stopRecording(): Promise<InteractionEvent[]>;
+  /** Capture acknowledgement, separate from optional per-target statistics. */
+  recordingIssue?(): string | undefined;
   startPick(onPick: (locator: Locator, targetId?: string) => void, onUnavailable?: () => void): void | Promise<void>;
   cancelPick(): void | Promise<void>;
   playback(script: Script, onStep?: StepProgress, fromStepId?: string): Promise<RunResult>;

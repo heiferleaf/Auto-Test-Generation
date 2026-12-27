@@ -272,23 +272,34 @@ export const RECORD_LEASE_MS = 3500;
 
 // Only a normal stop may flush the last edit. On expiry, discard it without reading the field.
 const stopRecorder = (discard: boolean) => `(() => {
+  if (window.__atgCheckExit) {
+    window.removeEventListener('beforeunload', window.__atgCheckExit);
+    window.__atgInvalidateExit = undefined;
+    window.__atgCheckExit = undefined;
+  }
+  window.__atgMoveRecording = undefined;
   if (window.__atgLeaveRecording) {
     window.removeEventListener('pagehide', window.__atgLeaveRecording);
     window.__atgLeaveRecording = undefined;
   }
   const owner = window.__atgRecordingOwner;
+  ${discard ? '' : 'if (owner && !window.__atgRecorderActive?.()) return false;'}
   if (owner) {
     // A new frame may already be listening before Node has published its handle. Keep the
     // host's grant intact until its descendants have checked it and flushed their tails.
     for (let i = 0; i < window.frames.length; i++) {
+      let child;
       try {
-        const child = window.frames[i];
-        if (child.__atgRecordingOwner === owner) child.${discard ? '__atgDiscardRecording' : '__atgStopFrameRecording'}?.();
-      } catch (_) { /* A cross-origin child cannot belong to this recorder. */ }
+        child = window.frames[i];
+        if (child.__atgRecordingOwner !== owner) continue;
+      } catch (_) { continue; } // Cross-origin children cannot belong to this recorder.
+      try { child.${discard ? '__atgDiscardRecording' : '__atgLeaveRecording'}?.(); }
+      catch (_) { window.__atgRecordingIncomplete ||= true; }
     }
   }
   ${discard ? 'window.__recBuf = [];' : 'try { window.__atgFlushFill?.(); } catch (_) {}'}
   window.__recActive = false;
+  window.__atgStoppedOwner = ${discard ? 'undefined' : 'owner'};
   window.__atgRecordingOwner = undefined;
   window.__atgRecordingHost = undefined;
   window.__atgRecordingUntil = undefined;
@@ -299,16 +310,23 @@ const stopRecorder = (discard: boolean) => `(() => {
   window.__atgIdleTimer = null;
   window.__atgPendingFill = null;
   window.__atgTextFillSeen = null;
+  window.__atgFillTokens = null;
+  window.__atgActiveEdit = undefined;
   window.__atgPasswordFields = null;
   window.__atgRecordedFillClick = null;
   window.__atgFillPointerField = null;
-  return true;
+  // A navigated document can be stopped before its fresh grant arrives.
+  if (window.__atgRecordingIncomplete === 'missing-submitter') return 'missing-submitter';
+  return !!window.${REC_INSTALL_FLAG} && !window.__atgRecordingIncomplete &&
+    (!owner || window.__atgUnsent === window.__recBuf?.length);
 })()`;
 export const REC_ACTIVE_OFF = stopRecorder(false);
 
 /** 在目标上下文内执行的注入脚本（字符串形式，供 CdpTarget.evaluate 使用）。 */
 export const RECORD_INJECT = ATG_LOCATOR_HELPERS + `;(() => {
+  ${SUBMISSION_OWNER_SOURCE}
   window.${REC_BUF} = window.${REC_BUF} || [];
+  window.__atgUnsent ??= window.${REC_BUF}.length;
   if (window.__atgIdleTimer) { try { clearTimeout(window.__atgIdleTimer); } catch (_) {} window.__atgIdleTimer = null; }
   window.__atgDiscardRecording = () => ${stopRecorder(true)};
   // Standalone use does not have a controller. Managed documents already have an owner and deadline.
@@ -320,8 +338,22 @@ export const RECORD_INJECT = ATG_LOCATOR_HELPERS + `;(() => {
     try {
       if (host.__atgRecordingOwner === owner && Date.now() < host.__atgRecordingUntil) return true;
     } catch (_) { /* A navigation can make the previous host inaccessible. */ }
+    // Expiry discards undelivered edits. An empty buffer after that is not a successful stop.
+    window.__atgRecordingIncomplete = true;
     window.__atgDiscardRecording();
     return false;
+  };
+  window.__atgCollectChildren = () => {
+    const owner = window.__atgRecordingOwner;
+    if (!owner || !active()) return;
+    for (let i = 0; i < window.frames.length; i++) {
+      let child;
+      try {
+        child = window.frames[i];
+        if (child.__atgRecordingOwner !== owner) continue;
+      } catch (_) { continue; } // Cross-origin children are not part of this recording.
+      child.__atgMoveRecording?.();
+    }
   };
   const locOf = (el) => window.__atgLocOf(el);
   // A roleless handler's caption is visible text. An ancestor's label would describe another object.
@@ -399,10 +431,21 @@ export const RECORD_INJECT = ATG_LOCATOR_HELPERS + `;(() => {
   };
   window.__atgBindEditContext = bindEditContext;
   if (!window.__atgTextFillSeen && window.__recActive !== false) window.__atgTextFillSeen = new WeakMap();
+  if (!window.__atgFillTokens && window.__recActive !== false) window.__atgFillTokens = new WeakMap();
   // Page time origins differ. Compare absolute capture times instead of CDP reply times.
   const capturedAt = () => performance.timeOrigin + performance.now();
   const stamp = (event, time = capturedAt()) =>
     Object.defineProperty(event, '__atgCapturedAt', { value: time });
+  const enqueue = event => {
+    window.${REC_BUF}.push(event);
+    window.__atgUnsent++;
+    const host = window.__atgRecordingHost || window;
+    // A toolbar action can keep an editor in another document focused. Only a new
+    // action ends the shared edit. A delayed flush of an older fill must not end it.
+    if (event.type !== 'fill') host.__atgActiveEdit = undefined;
+    host.__atgInvalidateExit?.();
+    stats().emitted += 1;
+  };
   const flushFill = () => {
     if (!active()) return;
     if (window.__atgIdleTimer) { clearTimeout(window.__atgIdleTimer); window.__atgIdleTimer = null; }
@@ -413,24 +456,37 @@ export const RECORD_INJECT = ATG_LOCATOR_HELPERS + `;(() => {
     const event = fill.passwordEdit ? { type: 'fill', locator: fill.loc, passwordEdit: true }
       : { type: 'fill', locator: fill.loc, params: { value: fill.val } };
     stamp(event, fill.time);
+    Object.defineProperty(event, '__atgFillToken', { value: fill.token });
     // Slow typing can flush multiple times while the field remains focused. Keep only
     // its current value, but preserve the previous edit across a switch to another window.
     const buf = window.${REC_BUF};
     const previous = buf[buf.length - 1];
-    if (previous?.type === 'fill' && !previous.__atgClosed && previous.locator && sameLocator(previous.locator, fill.loc)) {
+    if (previous?.type === 'fill' && !previous.__atgClosed && previous.__atgFillToken === fill.token
+        && previous.locator && sameLocator(previous.locator, fill.loc)) {
       buf[buf.length - 1] = event;
       return;
     }
-    buf.push(event);
-    stats().emitted += 1;
+    enqueue(event);
   };
   window.__atgFlushFill = flushFill;
-  const queueFill = fill => {
+  const queueFill = (node, fill) => {
+    // Keep nodes local to their document. Only consecutive edits of the same node
+    // across the whole host tree share a token, even within one polling interval.
+    const host = window.__atgRecordingHost || window;
+    const tokens = window.__atgFillTokens;
+    let token = tokens.get(node);
+    if (!token || token !== host.__atgActiveEdit) {
+      token = crypto.getRandomValues(new Uint32Array(4)).join('-');
+      tokens.set(node, token);
+      host.__atgActiveEdit = token;
+    }
+    fill.token = token;
     fill.time = capturedAt();
     const pendingFill = window.__atgPendingFill;
-    if (pendingFill && !sameLocator(pendingFill.loc, fill.loc)) flushFill();
+    if (pendingFill && (pendingFill.token !== fill.token || !sameLocator(pendingFill.loc, fill.loc))) flushFill();
     if (!active()) return;
     window.__atgPendingFill = fill;
+    host.__atgInvalidateExit?.();
     if (window.__atgIdleTimer) clearTimeout(window.__atgIdleTimer);
     window.__atgIdleTimer = setTimeout(flushFill, 400);
   };
@@ -448,7 +504,7 @@ export const RECORD_INJECT = ATG_LOCATOR_HELPERS + `;(() => {
       // An initial empty notification has no observable edit. Preserve clears from a known value.
       if (raw === '' && prev === undefined) return;
     }
-    queueFill({ loc: locOf(node), val: raw });
+    queueFill(node, { loc: locOf(node), val: raw });
   };
   window.__atgEmitFill = emitFill;
   const recordClickFillCause = (event) => {
@@ -497,9 +553,14 @@ export const RECORD_INJECT = ATG_LOCATOR_HELPERS + `;(() => {
         if (submitClicks.has(el)) return;
         const submitter = (ev.submitter instanceof Element) ? ev.submitter : null;
         if (!submitter) {
-          // Existing click steps cannot reproduce a keyboard/programmatic submit without a submitter.
+          // The form can disappear synchronously in its submit handler. Report the
+          // omission to the current recording's host before the child is removed.
+          const host = window.__atgRecordingHost || window;
+          if (host.__atgRecordingOwner === window.__atgRecordingOwner) {
+            host.__atgRecordingIncomplete = 'missing-submitter';
+            host.__atgInvalidateExit?.('missing-submitter');
+          }
           drop('noNode');
-          console.warn('ATG_RECORDING_GAP: submit without submitter cannot be faithfully recorded');
           return;
         }
         const node = window.__atgResolve(submitter) || submitter;
@@ -507,16 +568,14 @@ export const RECORD_INJECT = ATG_LOCATOR_HELPERS + `;(() => {
         const loc = clickLocator(node);
         const role = (loc.role || '').toLowerCase();
         if (role === 'presentation' || role === 'none') { drop('presentation'); return; }
-        window.${REC_BUF}.push(stamp({ type: 'click', locator: loc }));
-        stats().emitted += 1;
+        enqueue(stamp({ type: 'click', locator: loc }));
         recordClickFillCause(ev);
         return;
       }
       if (el.tagName === 'SELECT' && (ev.type === 'input' || ev.type === 'change')) {
         if (ev.type === 'change') {
           flushFill();
-          stats().emitted += 1;
-          window.${REC_BUF}.push(stamp({ type: 'select', locator: locOf(el), params: { value: el.value } }));
+          enqueue(stamp({ type: 'select', locator: locOf(el), params: { value: el.value } }));
         }
         return;
       }
@@ -526,7 +585,7 @@ export const RECORD_INJECT = ATG_LOCATOR_HELPERS + `;(() => {
           // Native input confirms an edit. A change on blur can belong to a previous recording.
           if (ev.type === 'input' && ev.isTrusted) {
             window.__atgRecordedFillClick = null;
-            queueFill({ loc: locOf(el), passwordEdit: true });
+            queueFill(el, { loc: locOf(el), passwordEdit: true });
           }
           return;
         }
@@ -555,13 +614,14 @@ export const RECORD_INJECT = ATG_LOCATOR_HELPERS + `;(() => {
       const role = (loc.role || '').toLowerCase();
       if (role === 'presentation' || role === 'none') { drop('presentation'); return; }
       if (role === 'generic' && !loc.name && !loc.testId) { drop('generic'); return; }
-      window.${REC_BUF}.push(stamp({ type: ev.type, locator: loc }));
-      stats().emitted += 1;
+      enqueue(stamp({ type: ev.type, locator: loc }));
       if (ev.type === 'click') {
         // Only a label that produced its own recorded step will replay this activation itself.
         if (ev.isTrusted && node.localName === 'label' && node.control) window.__atgLabelClick = { event: ev, control: node.control };
         recordClickFillCause(ev);
-        const form = node.form || (node.closest && node.closest('form'));
+        // A child can own the pointer handler while its outer button submits a
+        // non-ancestor form. Replaying this click already performs that submit.
+        const form = submissionOwner(node)?.form || node.form || node.closest?.('form');
         if (form) {
           const activation = {};
           submitClicks.set(form, activation);
@@ -693,6 +753,7 @@ export const RECORD_INJECT = ATG_LOCATOR_HELPERS + `;(() => {
     if (documentRoot === document.documentElement) return;
     documentRoot = document.documentElement;
     if (window.__atgLeaveRecording) window.addEventListener('pagehide', window.__atgLeaveRecording, { once: true });
+    if (window.__atgCheckExit) window.addEventListener('beforeunload', window.__atgCheckExit);
     bindFillIntent();
     bindFillFocus();
     TYPES.forEach(type => document.addEventListener(type, onEv, true));
@@ -730,25 +791,37 @@ export const RECORD_INJECT = ATG_LOCATOR_HELPERS + `;(() => {
   if (window.__recActive !== false) window.__atgWatchRecorder(true);
 })()`;
 
-/** Only multi-window drains carry a clock across CDP. It never reaches the public interaction. */
+/** Internal capture times preserve the order across documents. Public interactions omit them. */
 const recordDrain = (timed: boolean, cutoff?: number) => `(() => {
+  window.__atgCollectChildren?.();
   try { window.__atgFlushFill?.(); } catch (_) {}
-  const events = window.${REC_BUF} || [];
+  // A new document can replace the stopped one between deactivation and this read.
+  // Only the recorder initializes this buffer. Its absence is not an empty receipt.
+  const events = window.${REC_BUF};
+  if (!Array.isArray(events)) return null;
+  // The undelivered count is independent of optional diagnostic statistics. An
+  // emptied or replaced buffer must not acknowledge actions that were never read.
+  if ((window.__atgRecordingOwner || window.__atgStoppedOwner) && window.__atgUnsent !== events.length) return null;
   window.${REC_BUF} = [];
   return events.flatMap(event => {
+    if (!event || typeof event !== 'object') return [null];
     ${cutoff === undefined ? '' : `if (event.__atgCapturedAt >= ${cutoff}) {
       window.${REC_BUF}.push(event);
       return [];
     }`}
-    const result = entry => ${timed ? '[{ ...entry, capturedAt: event.__atgCapturedAt }]' : '[entry]'};
+    window.__atgUnsent--;
+    // Lost attribution must never turn a child action into a host action.
+    if (window.__atgForwardedFrames?.get(event) !== event.__atgFrameToken) return [null];
+    const result = entry => ${timed ? '[{ ...entry, capturedAt: event.__atgCapturedAt, __atgFillToken: event.__atgFillToken }]' : '[entry]'};
     if (event.type === 'fill') {
       // Only an observed password edit may become a valueless public event.
       if (event.passwordEdit === true) return result({ type: 'fill', locator: event.locator, params: {},
-        ...(event.__atgFrameToken ? { __atgFrameToken: event.__atgFrameToken } : {}) });
-      if (typeof event.params?.value !== 'string') return [];
+        ...(Object.hasOwn(event, '__atgFrameToken') ? { __atgFrameToken: event.__atgFrameToken } : {}) });
+      // Preserve an invalid-entry signal without returning the damaged field contents.
+      if (typeof event.params?.value !== 'string') return [null];
     }
-    const role = (event.locator?.role || '').toLowerCase();
-    if ((event.type === 'click' || event.type === 'hover') && (role === 'presentation' || role === 'none')) return [];
+    // Decorative clicks are rejected before enqueue. Dropping one here would
+    // acknowledge a damaged queued entry without reporting the missing step.
     return result(event);
   });
 })()`;
@@ -804,6 +877,9 @@ export const PICK_STOP = `(() => { if (typeof window.__atgPickCancel === 'functi
 
 /** 开始录制后才轮询当前可填节点；未录制时打字不得灌进 __recBuf。每次开录重置 fill 基线，避免把已有文档当一次填充。 */
 export const REC_ACTIVE_ON = `(() => {
+  window.__atgRecordingIncomplete = false;
+  window.__atgForwardedFrames = new WeakMap();
+  window.__atgUnsent = 0;
   window.__recActive = true;
   // Standalone injection has no controller. Adapter-managed captures always carry an owner.
   if (!window.__atgRecordingOwner) window.__atgRecordingUntil = Infinity;
@@ -814,6 +890,8 @@ export const REC_ACTIVE_ON = `(() => {
   window.__atgRecordedFillClick = null;
   window.__atgFillPointerField = null;
   window.__atgTextFillSeen = new WeakMap();
+  window.__atgFillTokens = new WeakMap();
+  window.__atgActiveEdit = undefined;
   window.__atgPasswordFields = new WeakSet();
   window.__atgWatchRecorder?.(true);
   window.__atgBaselineInitialText?.();

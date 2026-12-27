@@ -166,6 +166,24 @@ export function validateRunnableAssertion(value: unknown): asserts value is Asse
   runnableAssertion(value, 'assertion');
 }
 
+/** Check the fields that survive capture and script import using the same rules.
+ * An unconfigured fill is still a valid draft. Only replay needs a value. */
+export function validateDraftAction(
+  s: { type?: unknown; locator?: unknown; expect?: unknown; params?: unknown }, path: string, id: string,
+): void {
+  if (s.locator !== undefined) locator(s.locator, `${path}.locator`, id);
+  if (s.expect !== undefined) assertion(s.expect, `${path}.expect`, id);
+  if (s.params !== undefined) {
+    if (!object(s.params)) fail(`${path}.params`, '必须是对象', id);
+    if (s.type === 'selectFile' && s.params.files !== undefined) {
+      validateFileReferences(s.params.files, `${path}.params.files`, id);
+    }
+    optionalStrings(s.params, ['value', 'optionText', 'key', 'code'], `${path}.params`, id);
+    for (const key of ['durationMs', 'timeoutMs']) duration(s.params[key], `${path}.params.${key}`, id);
+    if (s.params.assertion !== undefined) assertion(s.params.assertion, `${path}.params.assertion`, id);
+  }
+}
+
 /** Structural import validation keeps unknown extension fields and incomplete editable conditions. */
 export function validateScript(v: unknown): Script {
   if (!object(v)) fail('', '必须是 script 对象');
@@ -206,17 +224,7 @@ export function validateScript(v: unknown): Script {
       }
       if (!(STEP_SOURCES as readonly unknown[]).includes(s.source)) fail(`${path}.source`, '未知或缺少步骤来源', id);
       validateStepTarget(s.target, `${path}.target`, id);
-      if (s.locator !== undefined) locator(s.locator, `${path}.locator`, id);
-      if (s.expect !== undefined) assertion(s.expect, `${path}.expect`, id);
-      if (s.params !== undefined) {
-        if (!object(s.params)) fail(`${path}.params`, '必须是对象', id);
-        if (s.type === 'selectFile' && s.params.files !== undefined) {
-          validateFileReferences(s.params.files, `${path}.params.files`, id);
-        }
-        optionalStrings(s.params, ['value', 'optionText', 'key', 'code'], `${path}.params`, id);
-        for (const key of ['durationMs', 'timeoutMs']) duration(s.params[key], `${path}.params.${key}`, id);
-        if (s.params.assertion !== undefined) assertion(s.params.assertion, `${path}.params.assertion`, id);
-      }
+      validateDraftAction(s, path, id);
     } catch (error) {
       if (!(error instanceof ScriptError)) throw error;
       issues.push(error);

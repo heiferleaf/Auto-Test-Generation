@@ -18,6 +18,7 @@ export async function bootAppFixture(surfaces?: FixtureSurfaces) {
   vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
   const requests: Array<{ id: number; method: string; args: unknown[] }> = [];
   const sockets: FixtureSocket[] = [];
+  let recordingGate: Promise<void> | undefined;
   const state = {
     observedTarget: surfaces?.targets[0]?.id ?? 'main',
     stopEvents: [] as InteractionEvent[], screenshotGate: undefined as Promise<void> | undefined,
@@ -51,7 +52,8 @@ export async function bootAppFixture(surfaces?: FixtureSurfaces) {
       }
       const response = error ? { id: request.id, ok: false, error } : { id: request.id, ok: true, result };
       const respond = () => this.onmessage?.({ data: JSON.stringify(response) });
-      if (request.method === 'screenshot' && state.screenshotGate) void state.screenshotGate.then(respond);
+      if (request.method === 'startRecording' && recordingGate) void recordingGate.then(respond);
+      else if (request.method === 'screenshot' && state.screenshotGate) void state.screenshotGate.then(respond);
       else if (request.method === 'playback' && state.playbackGate) void state.playbackGate.then(respond);
       else if (request.method === 'startPick' && state.pickGate) void state.pickGate.then(error => {
         if (error) this.onmessage?.({ data: JSON.stringify({ id: request.id, ok: false, error }) });
@@ -74,8 +76,44 @@ export async function bootAppFixture(surfaces?: FixtureSurfaces) {
     if (!button || button.disabled) throw new Error(`user cannot click ${action}`);
     button.click();
   };
+  const recordButton = () => document.querySelector<HTMLButtonElement>('[data-action="toggle-record"]')!;
+  const recordingCalls = () => requests.map(r => r.method).filter(method => ['startRecording', 'stopRecording'].includes(method));
   return {
     state, requests, click,
+    async startRecording(duringPreparation?: () => void) {
+      const previous = recordingCalls();
+      let release!: () => void;
+      recordingGate = new Promise<void>(resolve => { release = resolve; });
+      try {
+        click('toggle-record');
+        await vi.waitFor(() => expect(recordingCalls()).toEqual([...previous, 'startRecording']));
+        expect(recordButton().disabled).toBe(true);
+        expect(recordButton().dataset.recording).not.toBe('true');
+        expect(document.body.textContent).toMatch(/准备|启动中|正在启动/);
+        recordButton().click();
+        duringPreparation?.();
+        expect(recordingCalls()).toEqual([...previous, 'startRecording']);
+      } finally {
+        release();
+        recordingGate = undefined;
+      }
+      await vi.waitFor(() => {
+        expect(recordButton().dataset.recording).toBe('true');
+        expect(recordButton().disabled).toBe(false);
+        expect(recordButton().textContent).toMatch(/停|结束/);
+      });
+      expect(recordingCalls()).toEqual([...previous, 'startRecording']);
+    },
+    async stopRecording(events: InteractionEvent[]) {
+      state.stopEvents = events;
+      const previous = recordingCalls();
+      click('toggle-record');
+      await vi.waitFor(() => {
+        expect(recordingCalls()).toEqual([...previous, 'stopRecording']);
+        expect(recordButton().dataset.recording).toBe('false');
+        expect(recordButton().disabled).toBe(false);
+      });
+    },
     recording(event: InteractionEvent) { emit('recording', event); },
     session(snapshot: unknown) { emit('session-state', snapshot); },
     progress(event: unknown) { emit('step-progress', event); },
@@ -101,10 +139,17 @@ export async function bootAppFixture(surfaces?: FixtureSurfaces) {
       }
     },
     async runPayload(): Promise<Script> {
-      const previous = requests.filter(r => r.method === 'playback').length;
+      const start = requests.length;
+      const submitted = () => requests.slice(start).filter(r => r.method === 'playback');
       click('run-all');
-      await vi.waitFor(() => { if (requests.filter(r => r.method === 'playback').length <= previous) throw new Error('run not dispatched'); });
-      return requests.filter(r => r.method === 'playback').at(-1)!.args[0] as Script;
+      await vi.waitFor(() => {
+        expect(submitted()).toHaveLength(1);
+        // 部分用例故意暂扣回执，须在提交后就能观察稿件。正常运行则等按钮恢复再核对次数。
+        if (!state.playbackGate) expect(document.querySelector<HTMLButtonElement>('[data-action="run-all"]')?.disabled).toBe(false);
+      });
+      const runs = submitted();
+      expect(runs).toHaveLength(1);
+      return runs[0].args[0] as Script;
     },
   };
 }

@@ -19,6 +19,7 @@ import type { Script, Locator } from '../types/step';
 import { validateScript, validateRunnableScript } from '../script/validate';
 import { importScript as loadScriptJson } from '../script/io';
 import { KernelSession } from '../session/kernel-session';
+import { RecordingBridge } from './recording-bridge';
 import type { KernelAdapter, RunSceneOptions } from '../session/kernel-adapter';
 
 type RpcReq = { id: number; method: keyof UiKernel | 'loadScript' | 'script.capabilities' | 'session.state' | 'refreshTargets' | 'snapshotTarget' | 'readText' | 'readOptions' | 'restoreWindow' | 'playbackTrace'; args: unknown[] };
@@ -117,25 +118,29 @@ export function attachKernelBridge(
   const clients = new Set<WebSocket>();
 
   const wss = new WebSocketServer({ noServer: true });
-  let recordingOwner: WebSocket | undefined;
   let pickingOwner: WebSocket | undefined;
   let captureEpoch = 0;
 
   /** 向所有已连接客户端广播服务端事件（录制增量 / 运行进度）。 */
-  const pushEvent = (event: string, data: unknown) => {
+  const pushEvent = (event: string, data: unknown, only?: WebSocket, except?: WebSocket) => {
     if (event === 'session-state' && (data as { connected?: boolean }).connected === false) {
       // The adapter has ended capture on CDP loss; retired clients no longer own a later session.
-      recordingOwner = undefined;
+      recording.disconnected();
       pickingOwner = undefined;
       captureEpoch += 1;
     }
     const msg: WsEvent = { type: 'event', event, data };
     const payload = JSON.stringify(msg);
+    if (only) {
+      if (only !== except && only.readyState === only.OPEN) only.send(payload);
+      return;
+    }
     for (const c of clients) {
-      if (c.readyState === c.OPEN) c.send(payload);
+      if (c !== except && c.readyState === c.OPEN) c.send(payload);
     }
   };
   const session = new KernelSession(adapter, pushEvent);
+  const recording = new RecordingBridge(session, pushEvent);
 
   server.on('upgrade', (req: IncomingMessage, socket, head) => {
     if (req.url === '/kernel-ws') {
@@ -151,6 +156,7 @@ export function attachKernelBridge(
   wss.on('connection', (ws: WebSocket) => {
     clients.add(ws);
     ws.send(JSON.stringify({ type: 'event', event: 'session-state', data: session.state }));
+    recording.joined(ws);
     ws.on('error', () => { /* 单连接错误不应影响 server 进程 */ });
     ws.on('close', () => {
       clients.delete(ws);
@@ -158,14 +164,7 @@ export function attachKernelBridge(
         captureEpoch += 1;
         pickingOwner = undefined; adapter.cancelPick(); session.state.mode = 'idle'; session.publish();
       }
-      if (recordingOwner === ws) {
-        recordingOwner = undefined;
-        const epoch = ++captureEpoch;
-        void adapter.stopRecording().catch(() => {}).finally(() => {
-          if (epoch !== captureEpoch || session.state.mode !== 'recording') return;
-          session.state.mode = 'idle'; session.publish();
-        });
-      }
+      recording.left(ws);
     });
     ws.on('message', async (raw: Buffer) => {
       let req: RpcReq;
@@ -192,8 +191,13 @@ export function attachKernelBridge(
         }
         // connect 需真连；其余直接转发到 adapter 实例。
         if (method === 'connect') {
-          const opts = (req.args[0] as { port?: number }) ?? {};
-          if (opts.port === undefined && !(opts as { appPath?: string }).appPath && session.state.connected) { send({ id: req.id, ok: true }); return; }
+          const opts = (req.args[0] as { port?: number; appPath?: string }) ?? {};
+          const sameRecording = recording.active && opts.port === session.state.connectedPort;
+          if (session.state.connected && !opts.appPath && (opts.port === undefined || sameRecording)) {
+            send({ id: req.id, ok: true });
+            return;
+          }
+          if (recording.active) throw new Error('SESSION_BUSY: 录制期间不能切换应用连接');
           // The standard default stays implicit, allowing the adapter to discover the actual endpoint.
           await adapter.connect(opts.port === undefined && port !== 9222 ? { ...opts, port } : opts);
           session.state.connected = true; session.publish();
@@ -201,6 +205,7 @@ export function attachKernelBridge(
           return;
         }
         if (method === 'disconnect') {
+          if (recording.active) throw new Error('SESSION_BUSY: 请先结束录制再断开应用');
           await adapter.disconnect();
           session.state.connected = false; session.publish();
           send({ id: req.id, ok: true, result: undefined });
@@ -214,14 +219,12 @@ export function attachKernelBridge(
           }
         }
         if (method === 'startRecording') {
-          const epoch = ++captureEpoch;
-          // 注册实时回调：录制中每捕获一个交互即广播给所有客户端（边操作边长步骤）。
-          const ready = adapter.startRecording((ev) => { if (epoch === captureEpoch) pushEvent('recording', ev); });
-          recordingOwner = ws;
-          session.state.mode = 'recording'; session.publish();
-          await ready;
-          if (epoch !== captureEpoch) throw new Error('录制准备期间会话已结束');
+          await recording.start(ws);
           send({ id: req.id, ok: true, result: undefined });
+          return;
+        }
+        if (method === 'stopRecording') {
+          send({ id: req.id, ok: true, result: await recording.stop(ws) });
           return;
         }
         if (method === 'startPick') {
@@ -338,26 +341,15 @@ export function attachKernelBridge(
           return;
         }
         if (['click', 'fill', 'select', 'hover', 'selectTarget', 'eval'].includes(method)) session.assertIdle();
-        const publicMethods = ['listTargets', 'refreshTargets', 'selectTarget', 'click', 'fill', 'select', 'hover', 'wait', 'eval', 'snapshot', 'query', 'pageText', 'screenshot', 'locateVisual', 'stopRecording', 'lastRecordingCoverage'];
+        const publicMethods = ['listTargets', 'refreshTargets', 'selectTarget', 'click', 'fill', 'select', 'hover', 'wait', 'eval', 'snapshot', 'query', 'pageText', 'screenshot', 'locateVisual', 'lastRecordingCoverage'];
         if (!publicMethods.includes(method)) throw new Error(`未知方法: ${String(method)}`);
         const fn = (adapter as unknown as Record<string, (...a: unknown[]) => unknown>)[method];
         if (typeof fn !== 'function') {
           send({ id: req.id, ok: false, error: `未知方法: ${String(method)}` });
           return;
         }
-        let result: unknown;
-        const epoch = captureEpoch;
-        try {
-          if (method === 'stopRecording' && session.state.mode !== 'idle' && session.state.mode !== 'recording') session.assertIdle();
-          // WS 边界兜底：null 入参还原为 undefined，避免服务端默认参数失效（§4.1）。
-          result = await fn.apply(adapter, sanitizeArgs(req.args as unknown[]));
-          if (method === 'stopRecording' && epoch === captureEpoch && session.state.mode !== 'running') {
-            captureEpoch += 1; recordingOwner = undefined; session.state.mode = 'idle'; session.publish();
-          }
-        } catch (err) {
-          send({ id: req.id, ok: false, error: (err as Error).message });
-          return;
-        }
+        // WS 边界兜底，null 入参还原为 undefined。
+        const result = await fn.apply(adapter, sanitizeArgs(req.args as unknown[]));
         // 跨进程序列化：Node Buffer 经 JSON.stringify 会变成 {type:'Buffer',data:[...]}，
         // 浏览器无法解码为 PNG。故在桥端（Node 侧）把 Buffer 转 base64 字符串，
         // ws-kernel 端再还原为浏览器可用的 base64，供截图流渲染。

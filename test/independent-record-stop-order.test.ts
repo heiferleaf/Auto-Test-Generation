@@ -3,7 +3,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { chromium, type Browser } from 'playwright';
 import { afterEach, expect, it, onTestFinished, vi } from 'vitest';
 import { PlaywrightCdpAdapter } from '../src/cdp/adapter';
-import { RECORD_DRAIN } from '../src/recorder/inject';
+import { REC_BUF, RECORD_DRAIN } from '../src/recorder/inject';
 import type { InteractionEvent } from '../src/recorder/recorder';
 import { JSDOM, type TestDom } from './helpers/dom';
 
@@ -12,13 +12,14 @@ afterEach(() => { vi.restoreAllMocks(); });
 async function recordWindows(
   onDrain: (id: string) => Promise<void>,
   onEvent?: (event: InteractionEvent) => void,
-  evaluate?: (id: string, read: (renderer?: TestDom['window']) => unknown) => Promise<unknown>,
+  evaluate?: (id: string, read: (renderer?: TestDom['window']) => unknown, source: string, renderer: TestDom['window']) => Promise<unknown>,
   ids = ['open', 'submit'],
 ) {
   // Run actual DOM listeners. The transport can delay either renderer execution or delivery of its response.
   const windows = ids.map(id => new JSDOM(
     '<input id="note" aria-label="Note"><button id="' + id + '">' + id + '</button>', { runScripts: 'outside-only' },
   ).window);
+  const clickReplies: string[] = [];
   const pages: Array<{
     url(): string; title(): Promise<string>; isClosed(): boolean; context(): unknown; evaluate(expression: string): Promise<unknown>;
   }> = ids.map((id, index) => ({
@@ -28,8 +29,9 @@ async function recordWindows(
     context: () => context,
     evaluate: async (expression: string) => {
       const read = (renderer = windows[index]) => renderer.eval(expression);
-      const result = evaluate ? await evaluate(id, read) : read();
+      const result = evaluate ? await evaluate(id, read, expression, windows[index]) : read();
       if (Array.isArray(result) && result.length) await onDrain(id);
+      if (Array.isArray(result) && result.some(event => event?.type === 'click')) clickReplies.push(id);
       return result;
     },
   }));
@@ -55,10 +57,10 @@ async function recordWindows(
   });
   await adapter.connect({ port: 9222 });
   expect(adapter.listTargets().map(t => t.id)).toEqual(ids);
-  adapter.startRecording(onEvent);
+  await adapter.startRecording(onEvent);
   await vi.waitFor(() => expect(windows.every(w => w.eval('window.__recActive === true'))).toBe(true));
   return {
-    adapter,
+    adapter, windows, clickReplies,
     click(id: string) { windows[ids.indexOf(id)].document.querySelector('button')!.click(); },
     typeNote(id: string, value: string, blur = true) {
       const window = windows[ids.indexOf(id)];
@@ -72,11 +74,41 @@ async function recordWindows(
   };
 }
 
-it('断线十秒后才在新页面执行的录制初始化不能读取输入或留下事件', async () => {
+const disconnectDeadlineMs = 5000; // UC-05 明确给出的失联后采集上限。
+
+it('录制中断线，五秒内停止读值并丢弃未交付的操作', async () => {
+  vi.useFakeTimers();
+  try {
+    let connected = true;
+    const { windows: [page], typeNote, disconnect } = await recordWindows(
+      async () => {}, undefined, async (_, read) => {
+        if (!connected) throw new Error('Controlled transport closed');
+        return read();
+      }, ['main'],
+    );
+    // JSDOM 有独立时钟。让页面和控制端从断线起经过相同的时间。
+    if (page.Date !== Date) vi.spyOn(page.Date, 'now').mockImplementation(() => Date.now());
+    const reads = vi.spyOn(page.document.querySelector('input')!, 'value', 'get');
+    typeNote('main', '未交付');
+    expect(reads).toHaveBeenCalled();
+    expect(Reflect.get(page, REC_BUF)).toMatchObject([{ type: 'fill', params: { value: '未交付' } }]);
+    connected = false;
+    disconnect();
+    await vi.advanceTimersByTimeAsync(disconnectDeadlineMs);
+    expect(page.eval('Boolean(window.__recActive)')).toBe(false);
+    expect(Reflect.get(page, REC_BUF) ?? []).toEqual([]);
+    reads.mockClear();
+    typeNote('main', '断线后');
+    expect(reads).not.toHaveBeenCalled();
+    expect(Reflect.get(page, REC_BUF) ?? []).toEqual([]);
+  } finally { vi.useRealTimers(); }
+});
+
+it('断线五秒后才在新页面执行的录制初始化不能读取输入或留下事件', async () => {
   const { window: late } = new JSDOM('<input id="note" aria-label="Note">', { runScripts: 'outside-only' });
   onTestFinished(() => late.close());
   const pending: Array<() => unknown> = [];
-  const { adapter, typeNote, disconnect } = await recordWindows(
+  const { adapter, windows: [original], typeNote, disconnect } = await recordWindows(
     async () => {}, undefined, async (_, run) => {
       pending.push(() => run(late));
       return run();
@@ -85,20 +117,31 @@ it('断线十秒后才在新页面执行的录制初始化不能读取输入或�
   typeNote('fresh', 'on time');
   const startup = pending.slice();
   expect(await adapter.stopRecording()).toMatchObject([{ type: 'fill', params: { value: 'on time' } }]);
+  // 正常录完的文档确实装过采集器，尾批交付后可以确认空读。新文档没有这份凭据。
+  expect(original.eval('window.__recInstalled')).toBe(true);
+  expect(original.eval(RECORD_DRAIN)).toEqual([]);
+  const disconnectedAt = Date.now();
   disconnect();
   const input = late.document.querySelector('input')!;
   const reads = vi.spyOn(input, 'value', 'get');
+  expect(Reflect.get(late, REC_BUF)).toBeUndefined();
+  expect(late.eval(RECORD_DRAIN)).toBeNull();
   // Replay only the startup traffic to a delayed renderer. Any prefix could be the last delivery.
-  vi.spyOn(late.Date, 'now').mockReturnValue(Date.now() + 10_000);
+  vi.spyOn(late.Date, 'now').mockReturnValue(disconnectedAt + disconnectDeadlineMs);
   expect(startup.length).toBeGreaterThan(0);
   for (const deliver of startup) {
     await deliver();
+    expect(late.eval('Boolean(window.__recActive)')).toBe(false);
     input.focus();
     input.value = 'after expiry';
     input.dispatchEvent(new late.InputEvent('input', { bubbles: true }));
     input.blur();
-    expect.soft(reads).not.toHaveBeenCalled();
-    expect(late.eval(RECORD_DRAIN)).toEqual([]);
+    expect(late.eval('Boolean(window.__recActive)')).toBe(false);
+    // 先检查尚未排空的原缓冲，避免排空本身掩盖了过期请求留下的事件。
+    const installed = late.eval('window.__recInstalled === true');
+    expect(Reflect.get(late, REC_BUF)).toEqual(installed ? [] : undefined);
+    expect(late.eval(RECORD_DRAIN)).toEqual(installed ? [] : null);
+    expect.soft(reads).toHaveBeenCalledTimes(0);
   }
 });
 
@@ -107,10 +150,19 @@ async function returnLast(id: string, slower: string) {
 }
 
 it.each(['open', 'submit'])('keeps window order on stop when the %s window replies last', async slower => {
-  const { adapter, click } = await recordWindows(id => returnLast(id, slower));
+  const faster = slower === 'open' ? 'submit' : 'open';
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const { adapter, click, clickReplies } = await recordWindows(async id => { if (id === slower) await held; });
   click('open');
   click('submit');
-  const events = await adapter.stopRecording();
+  const stopping = adapter.stopRecording();
+  void stopping.catch(() => {});
+  try {
+    await vi.waitFor(() => expect(clickReplies).toEqual([faster]));
+  } finally { release(); }
+  const events = await stopping;
+  expect(clickReplies).toEqual([faster, slower]);
   expect(events.map(e => [e.target, e.type, e.locator?.name])).toEqual([
     ['open', 'click', 'open'], ['submit', 'click', 'submit'],
   ]);
@@ -163,7 +215,7 @@ it('collapses continued typing across drains but preserves edits separated by an
   ]);
 });
 
-it('retains a returned window batch when another window goes offline during stop', async () => {
+it('retains a returned window batch when the connection drops during stop', async () => {
   let release!: () => void;
   const pending = new Promise<void>(resolve => { release = resolve; });
   const replied: string[] = [];
@@ -188,6 +240,73 @@ it('retains a returned window batch when another window goes offline during stop
     release();
   }
 });
+
+it('窗口增量读取超时后不叠加在途请求，其他窗口仍可交付，停录报告缺口并释放占用', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  let polling = false, pending = 0, peak = 0;
+  let firstBatch: unknown;
+  const live: InteractionEvent[] = [];
+  try {
+    const { adapter, click, typeNote, windows } = await recordWindows(async () => {}, event => live.push(event),
+      async (id, read, source, renderer) => {
+        const active = polling && id === 'submit' && renderer.eval('window.__recActive === true');
+        const result = read();
+        // 停录请求发出后仍需检查增量读取，直到该页实际停用。停用后的末批排空不算轮询。
+        if (active && source.includes('/*atg-record-drain*/')) {
+          // 截止时间与点击同毫秒时可能先收到空批。扣住首次点击后，后续空批也计入在途请求。
+          if (firstBatch === undefined) {
+            if (!Array.isArray(result) || !result.some(event => event?.type === 'click')) return result;
+            firstBatch = structuredClone(result);
+          }
+          peak = Math.max(peak, ++pending);
+          try { await held; } finally { pending--; }
+        }
+        return result;
+      });
+    polling = true;
+    click('submit');
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(pending).toBe(1);
+    expect(firstBatch).toMatchObject([{ type: 'click', locator: { name: 'submit' } }]);
+    // 跨过多轮读取期限后才在正常窗口点击，防止只交付最早一轮就通过。
+    await vi.advanceTimersByTimeAsync(7000);
+    click('open');
+    await vi.advanceTimersByTimeAsync(5000);
+    expect.soft(peak).toBe(1);
+    const delivered = [{ type: 'click', target: 'open', locator: { name: 'open' } }];
+    expect.soft(live).toMatchObject(delivered);
+
+    let history: InteractionEvent[] | undefined;
+    const stopped = adapter.stopRecording().then(events => { history = events; });
+    void stopped.catch(() => {});
+    await vi.advanceTimersByTimeAsync(8000);
+    expect(history, '停录不应无限等待无法返回的增量回执').toMatchObject(delivered);
+    await stopped;
+    expect(peak).toBe(1);
+    expect(windows[1].eval('window.__recActive === true')).toBe(false);
+    polling = false;
+    expect(adapter.recordingIssue()).toMatch(/\S/);
+    const original = structuredClone(history);
+    await adapter.startRecording();
+    typeNote('submit', 'retry');
+    // 旧回执晚于新一轮输入，不能混入新稿或补写已经返回的历史。
+    release();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(pending).toBe(0);
+    expect(live).toMatchObject(delivered);
+    expect(history).toMatchObject(delivered);
+    expect(await adapter.stopRecording()).toMatchObject([
+      { type: 'fill', target: 'submit', params: { value: 'retry' } },
+    ]);
+    expect(history).toEqual(original);
+    expect(adapter.recordingIssue()).toBeUndefined();
+  } finally {
+    release();
+    vi.useRealTimers();
+  }
+}, 15_000);
 
 it.each(['stop', 'live'])('keeps click order across staggered window reads during %s', async mode => {
   let armed = false;

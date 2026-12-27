@@ -3,7 +3,9 @@
 // 注入层统计是干净的（全是 0），成片丢失却报不出来。所以宿主侧必须把
 // 「本次录制覆盖到哪些 target」与「其中几个真的注入了」对齐，未注入的点名报出来。
 
-import { describe, it, expect } from 'vitest';
+import { EventEmitter } from 'node:events';
+import { chromium, type Browser } from 'playwright';
+import { describe, it, expect, onTestFinished, vi } from 'vitest';
 import { PlaywrightCdpAdapter } from '../src/cdp/adapter';
 import { REC_STATS_DRAIN, RECORD_DRAIN, REC_ACTIVE_OFF } from '../src/recorder/inject';
 import {
@@ -13,6 +15,7 @@ import {
   type RecStats,
   type TargetCoverage,
 } from '../src/recorder/coverage';
+import { JSDOM } from './helpers/dom';
 
 const stats = (over: Partial<RecStats> = {}): RecStats => ({
   intents: 0, emitted: 0, dropped: 0, recovered: 0, reasons: {}, ...over,
@@ -42,6 +45,52 @@ function adapterWithTargets(
   priv.injectedTargets = new Set(entries.filter((e) => e.injected).map((e) => e.id));
   priv.lastCoverage = null;
   return { a, evaluated };
+}
+
+/** 经真实开录在主文档装上监听器。可选的第二个窗口能枚举，但始终不能执行注入。 */
+async function startRecorder(withChat = false) {
+  const { window } = new JSDOM('<button>订单</button>', { runScripts: 'outside-only' });
+  const a = new PlaywrightCdpAdapter();
+  onTestFinished(async () => {
+    try { await a.disconnect(); }
+    finally { window.close(); vi.restoreAllMocks(); }
+  });
+  const evaluated: string[] = [];
+  let triedChat = false;
+  const pages = (withChat ? ['main', 'wv1'] : ['main']).map(id => ({
+    id, url: () => 'https://fixture.invalid/' + id, title: async () => id === 'main' ? '主窗口' : '聊天面板',
+    isClosed: () => false, context: (): unknown => context,
+    evaluate: async (source: string) => {
+      if (id === 'wv1') { triedChat = true; throw new Error('WEBVIEW_NO_CONTEXT'); }
+      const value = await window.eval(source);
+      if (source.includes('/*atg-record-stop*/')) evaluated.push(REC_ACTIVE_OFF);
+      if (source.includes('/*atg-record-stats*/')) {
+        evaluated.push(REC_STATS_DRAIN);
+        return stats({ intents: 2, emitted: 1, dropped: 1, reasons: { noNode: 1 } });
+      }
+      return value;
+    },
+  }));
+  const context = {
+    pages: () => pages,
+    newCDPSession: async (page: typeof pages[number]) => ({
+      send: async () => ({ targetInfo: { targetId: page.id, type: 'page' } }), detach: async () => {},
+    }),
+  };
+  const browser = Object.assign(new EventEmitter(), {
+    contexts: () => [context], isConnected: () => true, close: async () => {},
+  });
+  vi.spyOn(chromium, 'connectOverCDP').mockResolvedValue(browser as unknown as Browser);
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async input => Response.json(
+    String(input).endsWith('/json') ? pages.map(page => ({ id: page.id, type: 'page', url: page.url() })) : {}));
+  await a.connect({ port: 9222 });
+  await a.startRecording();
+  const active = () => window.eval('window.__recActive === true');
+  await vi.waitFor(() => {
+    expect(active()).toBe(true);
+    if (withChat) expect(triedChat).toBe(true);
+  }, { timeout: 2500 });
+  return { a, evaluated, active };
 }
 
 describe('覆盖率统计的 WS 边界兜底', () => {
@@ -129,15 +178,13 @@ describe('适配层对账', () => {
   });
 
   it('stopRecording 之后能取到本次录制的覆盖率结论，之前取不到', async () => {
-    const { a } = adapterWithTargets([
-      { id: 'main', title: '主窗口', injected: true, stats: stats({ intents: 2, emitted: 1, dropped: 1, reasons: { noNode: 1 } }) },
-      { id: 'wv1', title: '聊天面板', injected: false },
-    ]);
+    const { a, evaluated } = await startRecorder(true);
     expect(a.lastRecordingCoverage()).toBeNull();
 
     await a.stopRecording();
 
     const cov = a.lastRecordingCoverage();
+    expect(evaluated).toContain(REC_STATS_DRAIN);
     expect(cov).not.toBeNull();
     expect(cov?.injected).toBe(1);
     expect(cov?.uninjected).toEqual(['wv1']);
@@ -146,8 +193,10 @@ describe('适配层对账', () => {
   });
 
   it('REC_ACTIVE_OFF 仍会在停录时下发，对账不取代原有收尾', async () => {
-    const { a, evaluated } = adapterWithTargets([{ id: 'main', title: '主窗口', injected: true }]);
+    const { a, evaluated, active } = await startRecorder();
+    expect(evaluated).not.toContain(REC_ACTIVE_OFF);
     await a.stopRecording();
     expect(evaluated).toContain(REC_ACTIVE_OFF);
+    expect(active()).toBe(false);
   });
 });

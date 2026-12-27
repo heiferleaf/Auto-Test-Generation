@@ -7,16 +7,24 @@ import type { TargetEntry } from './targets';
 type FrameDocument = { title: string; token: string };
 const currentDocument = '({ title: document.title, token: window.__atgFrameToken })';
 
+type ExitReceipt = boolean | 'missing-submitter';
+const cleanExitName = (owner: string) => '__atgFinished_' + owner.replaceAll('-', '');
+
 /** Start once per document. A retry must neither reset its first edit nor reopen an expired grant. */
-function startHost(owner: string, started: number): string {
+function startHost(owner: string, started: number, previous: ExitReceipt = true): string {
   return `(() => {
     const owner = ${JSON.stringify(owner)};
     const until = ${Date.now() + RECORD_LEASE_MS};
     // Keep the last start time across stops so a delayed older activation cannot replace a
     // newer owner. Renewals use the opaque owner, never this ordering hint.
-    if (window.__atgRecordingStarted >= ${started} || Date.now() >= until) return;
+    const ready = () => window.__atgRecordingOwner === owner && window.__atgRecorderActive?.() === true;
+    if (window.__atgCancelledStarts?.has(owner)) return false;
+    if (window.__atgRecordingStarted >= ${started} || Date.now() >= until) return ready();
+    if (window.__atgStoppedOwner && Date.now() < window.__atgTailUntil) return 'busy';
+    if (window.__atgRecordingOwner && window.__atgRecordingOwner !== owner && Date.now() < window.__atgRecordingUntil) return 'busy';
     window.__atgDiscardRecording?.();
     window.__recBuf = [];
+    window.__atgStoppedOwner = undefined;
     window.__atgRecordingOwner = owner;
     window.__atgRecordingUntil = until;
     // Installation can already read the focused field. Grant permission before installing,
@@ -24,6 +32,27 @@ function startHost(owner: string, started: number): string {
     ${RECORD_INJECT};
     ${REC_ACTIVE_ON};
     window.__atgRecordingStarted = ${started};
+    // Hash and history changes return above with the original owner and buffer.
+    window.__atgRecordingIncomplete = ${JSON.stringify(previous === 'missing-submitter' ? previous : !previous)};
+    // pagehide can arrive after Chromium has torn down the CDP execution context.
+    // Report the buffer state before unloading. A cancelled navigation keeps recording.
+    window.__atgCheckExit = () => {
+      if (window.__atgRecordingOwner !== owner || !window.__atgRecorderActive()) return;
+      window.__atgCollectChildren();
+      window.__atgFlushFill();
+      const empty = !window.__atgRecordingIncomplete && window.__atgUnsent === 0 &&
+        Array.isArray(window.__recBuf) && !window.__recBuf.length;
+      const result = window.__atgRecordingIncomplete === 'missing-submitter' ? 'missing-submitter' : empty;
+      const report = value => window[${JSON.stringify(cleanExitName(owner))}]?.(value).catch(() => {});
+      report(result);
+      // A later unload listener can still edit the page after the first receipt.
+      window.__atgInvalidateExit = reason => {
+        if (reason === 'missing-submitter' || empty) report(reason ?? false);
+        window.__atgInvalidateExit = undefined;
+      };
+    };
+    window.addEventListener('beforeunload', window.__atgCheckExit);
+    return ready();
   })()`;
 }
 
@@ -49,28 +78,41 @@ function frameRecorder(owner: string): string {
       const token = window.__atgFrameToken = crypto.getRandomValues(new Uint32Array(4)).join('-');
       // A submit can synchronously remove or navigate this frame before the next Node poll.
       // Move only the undrained tail. Clone into the host realm so it retains no child objects.
-      window.__atgLeaveRecording = () => {
+      const forward = leaving => {
         if (window.__atgRecordingOwner !== owner || !window.__atgRecorderActive()) return;
-        // Parent pagehide can run first. Let descendants hand off their buffers before
-        // ordinary stop removes the listeners in the whole subtree.
-        for (let i = 0; i < window.frames.length; i++) {
-          try {
-            const child = window.frames[i];
-            if (child.__atgRecordingOwner === owner) child.__atgLeaveRecording?.();
-          } catch (_) { /* An inaccessible descendant is not part of this recording. */ }
+        // Child events are consumed in the same renderer task as the host batch.
+        // A disappearing child cannot invalidate an independent in-flight CDP read.
+        if (leaving) window.__atgStopFrameRecording();
+        else {
+          window.__atgCollectChildren();
+          window.__atgFlushFill();
         }
-        window.__atgStopFrameRecording();
-        const events = window.__recBuf || [];
+        const events = window.__recBuf, host = view.__recBuf;
+        if (!Array.isArray(events) || !Array.isArray(host)) {
+          view.__atgRecordingIncomplete = true;
+          return;
+        }
+        if (window.__atgUnsent !== events.length) view.__atgRecordingIncomplete ||= true;
+        if (!events.length) return;
         window.__recBuf = [];
-        const host = view.__recBuf ||= [];
+        window.__atgUnsent = 0;
         for (const event of events) {
-          const copy = view.structuredClone(event);
-          copy.__atgFrameToken = token;
-          view.Object.defineProperty(copy, '__atgCapturedAt', { value: event.__atgCapturedAt });
-          view.Object.defineProperty(copy, '__atgClosed', { value: true });
-          host.push(copy);
+          try {
+            const copy = view.structuredClone(event);
+            if (!copy || typeof copy !== 'object') { view.__atgRecordingIncomplete ||= true; continue; }
+            copy.__atgFrameToken = token;
+            view.__atgForwardedFrames.set(copy, token);
+            view.Object.defineProperty(copy, '__atgCapturedAt', { value: event.__atgCapturedAt });
+            if (event.type === 'fill') view.Object.defineProperty(copy, '__atgFillToken', { value: event.__atgFillToken });
+            view.Object.defineProperty(copy, '__atgClosed', { value: true });
+            host.push(copy);
+            view.__atgUnsent++;
+            view.__atgInvalidateExit?.();
+          } catch (_) { view.__atgRecordingIncomplete ||= true; }
         }
       };
+      window.__atgMoveRecording = () => forward(false);
+      window.__atgLeaveRecording = () => forward(true);
       window.addEventListener('pagehide', window.__atgLeaveRecording, { once: true });
       ${RECORD_INJECT};
       ${REC_ACTIVE_ON};
@@ -90,12 +132,47 @@ export class RecordingFrames {
   private readonly heartbeat = setInterval(() => this.renew(), 1000);
   private readonly pages = new Map<Page, () => Promise<void>>();
   private readonly pending = new Map<Frame, Promise<void>>();
-  private readonly discovered = new Map<Frame, FrameDocument>();
+  private readonly discovered = new Map<Frame, FrameDocument & { identity: string }>();
   private readonly identities = new Map<string, string>();
-  private readonly documents = new WeakMap<Frame, string>();
   private detached = false;
   private pendingSince = 0;
   private readonly preparing = new Set<Promise<unknown>>();
+
+  /** Check and act in one renderer task. A delayed drain may only read its own stopped tail. */
+  command(kind: 'stop' | 'drain' | 'stats', source: string, polling = false): string {
+    const owner = JSON.stringify(this.owner);
+    if (kind === 'stop') {
+      // A delayed install can arrive *after* its stop. Revoke only that owner
+      // until even the last in-flight start has expired, without touching a peer's grant.
+      return `/*atg-record-stop*/ (() => {
+        const owner = ${owner};
+        if (window.__atgRecordingOwner === owner) {
+          const result = (${source});
+          // Stop turns off capture before the adapter can read the tail. Reserve
+          // that batch across an outstanding poll and a final read, even if empty.
+          if (window.__atgStoppedOwner === owner) window.__atgTailUntil = Date.now() + ${2 * RECORD_LEASE_MS};
+          return result;
+        }
+        if (!(window.__atgRecordingStarted >= ${this.started})) {
+          const revoked = window.__atgCancelledStarts ??= new Set();
+          revoked.add(owner);
+          setTimeout(() => revoked.delete(owner), ${RECORD_LEASE_MS});
+        }
+        return null;
+      })()`;
+    }
+    // A poll between documents consumes nothing. Only a confirmed final read
+    // and the previous document's exit receipt can establish a complete stop.
+    const missing = polling ? '[]' : 'null';
+    const read = kind === 'drain' && !polling
+      ? `(() => {
+          try { return (${source}); }
+          finally { if (window.__atgStoppedOwner === ${owner}) window.__atgTailUntil = undefined; }
+        })()`
+      : `(${source})`;
+    return `/*atg-record-${kind}*/ (window.__atgRecordingOwner === ${owner}
+      || (!window.__atgRecordingOwner && window.__atgStoppedOwner === ${owner})) ? ${read} : ${missing}`;
+  }
 
   /** Renderer document keys are local to this recording and never become executable target IDs. */
   departedTarget(token: string): string {
@@ -149,7 +226,14 @@ export class RecordingFrames {
 
   private watchPage(page: Page, known: Set<Frame | undefined>, marked: Promise<unknown>): void {
     const preload = page.addInitScript(this.source).catch(() => undefined);
-    const setup = Promise.all([marked, preload]);
+    // The acknowledgement belongs to this Page and this recording. If the browser
+    // lacks a binding or the page crashes, never infer an empty tail from a new URL.
+    let exitReceipt: ExitReceipt = false;
+    const handoff = page.exposeBinding?.(cleanExitName(this.owner), (origin, result: unknown) => {
+      if (origin.page !== page || origin.frame !== page.mainFrame() || !this.pages.has(page)) return;
+      exitReceipt = result === 'missing-submitter' ? result : result === true;
+    }).catch(() => undefined);
+    const setup = Promise.all([marked, preload, handoff]);
     this.preparing.add(setup);
     void setup.finally(() => this.preparing.delete(setup));
     const changed = (frame: Frame, existing = false) => {
@@ -167,9 +251,12 @@ export class RecordingFrames {
         }
         return install();
       });
-      const task = ready.then(doc => {
-        if (this.pending.get(frame) !== task || frame.isDetached()) return;
-        if (doc) this.discovered.set(frame, doc);
+      const task = ready.then(async doc => {
+        if (!doc || this.pending.get(frame) !== task || frame.isDetached()) return;
+        const observed = await assertEmbeddedAccess(frame);
+        if (this.pending.get(frame) === task && observed.recordingToken === doc.token) {
+          this.discovered.set(frame, { ...doc, identity: observed.identity });
+        }
       }).catch(() => { /* Navigation can destroy the old execution context. */ }).finally(() => {
         if (this.pending.get(frame) === task) this.pending.delete(frame);
       });
@@ -180,7 +267,8 @@ export class RecordingFrames {
       // A new top-level document has no owner. Its children wait for this controller's
       // fresh grant, including those created before the preload saw an active host.
       if (this.pages.has(page)) {
-        marked = page.evaluate(startHost(this.owner, this.started)).catch(() => {});
+        marked = page.evaluate(startHost(this.owner, this.started, exitReceipt)).catch(() => {});
+        exitReceipt = false;
       }
     };
     const detached = (frame: Frame) => {
@@ -194,7 +282,7 @@ export class RecordingFrames {
       page.off('framenavigated', navigated);
       page.off('framedetached', detached);
       page.off('close', close);
-      try { await (await preload)?.dispose(); } catch { /* The page already closed. */ }
+      await Promise.allSettled([preload, handoff].map(async installation => (await installation)?.dispose()));
     };
     this.pages.set(page, close);
     page.on('frameattached', changed);
@@ -212,17 +300,15 @@ export class RecordingFrames {
       if (!entry.frame) return true;
       // Navigation can retain the same Playwright Frame. Never give the next document
       // the published ID of a different form, even if both have an identical Save button.
-      const original = this.documents.get(entry.frame);
       const incoming = this.discovered.get(entry.frame);
-      if (!entry.frame.isDetached() && !(original && incoming && original !== incoming.token)) return true;
+      if (!entry.frame.isDetached() && (!incoming || entry.frameDocument === incoming.identity)) return true;
       injected.delete(entry.info.id);
       return false;
     });
     const existing = new Map(result.flatMap(t => t.frame ? [[t.frame, t] as const] : []));
-    for (const [frame, { title, token }] of this.discovered) {
+    for (const [frame, { title, token, identity }] of this.discovered) {
       if (frame.isDetached() || frame.page().isClosed()) continue;
-      const entry = existing.get(frame) ?? embeddedFrameEntry(frame, title);
-      this.documents.set(frame, token);
+      const entry = existing.get(frame) ?? embeddedFrameEntry(frame, title, identity);
       this.identities.set(token, entry.info.id);
       injected.add(entry.info.id);
       if (!existing.has(frame)) result.push(entry);
