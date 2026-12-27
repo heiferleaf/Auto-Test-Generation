@@ -68,6 +68,7 @@ const shotSourceLabel = {
   unknown: '配图来源未确认',
 };
 type ShotSource = keyof typeof shotSourceLabel;
+type StoredShot = { png: string; source: ShotSource; unreadable?: boolean };
 
 /** 预演单步结论。**只有两种**：找到了 / 当前状态下不存在。后者不是失败。 */
 export type DryRunOutcome = 'found' | 'notYetPresent';
@@ -495,7 +496,8 @@ export class UiShell {
   /** 横幅样式变体：true=琥珀色（显式演示），false=红色（降级/错误）。 */
   private bannerDemo = false;
   /** 每步一张靶机截图（不进 Step JSON）。key = step.id。 */
-  private stepShots = new Map<string, { png: string; source: ShotSource }>();
+  private stepShots = new Map<string, StoredShot>();
+  private displayedShots = new WeakMap<HTMLImageElement, StoredShot>();
   private invalidatedShots = new Map<string, string>();
   private missingRunShots = new Set<string>();
   private previewSteps = new Map<string, Step>();
@@ -2112,7 +2114,8 @@ export class UiShell {
   private syncAllCfgShots(): void {
     if (!this.cfgView) return;
     for (const s of this.flattenSteps()) {
-      this.cfgView.setShot(s.id, this.stepShots.has(s.id));
+      const shot = this.stepShots.get(s.id);
+      this.cfgView.setShot(s.id, !!shot && !shot.unreadable);
     }
   }
 
@@ -2360,7 +2363,8 @@ export class UiShell {
     }
     await this.captureStepShot(stepId, 'run', undefined, step.target);
     if (this.failureScene !== scene) return;
-    scene.state = this.stepShots.has(stepId) ? 'ready' : 'unavailable';
+    const stored = this.stepShots.get(stepId);
+    scene.state = stored && !stored.unreadable ? 'ready' : 'unavailable';
     const locator = shotLocatorOf(step);
     if (scene.state === 'ready' && locator) {
       try {
@@ -2371,8 +2375,8 @@ export class UiShell {
       } catch { /* An unavailable locator must not fabricate a rectangle or hide the failed run. */ }
     } else if (!locator) scene.error = '此步骤未提供元素定位（例如整页条件）；高亮区域不适用。';
     if (this.failureScene !== scene) return;
-    this.showStoredShot(stepId);
-    this.showFailureScene(scene);
+    // The user may have hovered another step while the locator was being read.
+    this.applyPreview();
   }
 
   /** Server evidence belongs to a completed run; displaying it must not query a later application state. */
@@ -2387,14 +2391,28 @@ export class UiShell {
     this.render();
   }
 
+  private ownsPreviewImage(stage: HTMLElement, stepId: string, image: HTMLImageElement): boolean {
+    const stored = this.stepShots.get(stepId);
+    return !!stored && !stored.unreadable && this.displayedShots.get(image) === stored &&
+      image.parentElement === stage && stage.dataset.previewStep === stepId && this.mount.contains(stage);
+  }
+
   private showFailureScene(scene: NonNullable<UiShell['failureScene']>): void {
-    const stage = this.mount.querySelector('[data-stage]');
-    stage?.setAttribute('data-failure-capture', scene.state);
-    stage?.querySelector('[data-scene-notice]')?.remove();
+    const stage = this.mount.querySelector<HTMLElement>('[data-stage]');
+    if (!stage || stage.dataset.previewStep !== scene.stepId || this.failureScene !== scene) return;
+    stage.querySelector('[data-scene-notice]')?.remove();
+    if (this.stepShots.get(scene.stepId)?.unreadable) {
+      stage.dataset.failureCapture = 'unavailable';
+      return;
+    }
+    stage.dataset.failureCapture = scene.state;
     if (scene.rect) {
-      const image = stage?.querySelector('img') as HTMLImageElement | null;
-      if (image) image.onload = () => {
-        if (this.failureScene === scene && stage?.getAttribute('data-preview-step') === scene.stepId) this.renderHighlight(scene.stepId, scene.rect);
+      const image = stage.querySelector('img');
+      if (!image || !this.ownsPreviewImage(stage, scene.stepId, image)) return;
+      image.onload = () => {
+        if (this.failureScene === scene && this.ownsPreviewImage(stage, scene.stepId, image)) {
+          this.renderHighlight(scene.stepId, scene.rect);
+        }
       };
       this.renderHighlight(scene.stepId, scene.rect);
     }
@@ -2405,7 +2423,7 @@ export class UiShell {
       message.textContent = scene.state === 'capturing' ? '正在获取本次失败现场…'
         : scene.state === 'unavailable' ? '本次失败现场截图不可用，未使用旧截图替代。'
         : scene.error || '本次失败现场：元素当前不可定位，无法绘制红框。';
-      stage?.append(message);
+      stage.append(message);
     }
   }
 
@@ -2585,11 +2603,11 @@ export class UiShell {
       if (this.shotRequests.get(stepId) !== ticket) return;
       if (!png || png.length < 8) return;
       this.storedStepShot(stepId, png, source);
-      if (this.selectedStepId === stepId) this.showStoredShot(stepId);
+      if ((this.previewStepId ?? this.selectedStepId) === stepId) this.applyPreview();
     } catch (err) {
       if (this.shotRequests.get(stepId) === ticket && this.invalidatedShots.has(stepId)) {
         this.invalidatedShots.set(stepId, `该步截图不可用：${(err instanceof Error ? err.message : String(err)).slice(0, 400)}`);
-        if (this.selectedStepId === stepId) this.showStoredShot(stepId);
+        if ((this.previewStepId ?? this.selectedStepId) === stepId) this.applyPreview();
       }
       console.warn('[UiShell] 步骤截图失败:', err instanceof Error ? err.message : err);
     }
@@ -2625,7 +2643,7 @@ export class UiShell {
       : !stepId ? '选择步骤查看截图' : status === 'pass' ? '选中步骤 · 已通过'
       : status === 'fail' ? '选中步骤 · 执行失败' : status === 'running' ? '当前步骤 · 执行中' : '选中步骤 · 本轮未执行';
     const shot = stepId && this.stepShots.get(stepId);
-    if (shot && !failure && !this.recording) {
+    if (shot && !shot.unreadable && !failure && !this.recording) {
       context.textContent += ' · ' + shotSourceLabel[shot.source];
       if ((status === 'running' || this.externalMode === 'running') && shot.source !== 'preview' && shot.source !== 'run') {
         context.textContent += ' · 本轮配图待更新';
@@ -2643,14 +2661,20 @@ export class UiShell {
     if (!stage) return;
     stage.setAttribute('data-preview-step', stepId);
     this.updatePreviewContext(stepId);
+    stage.querySelector('[data-scene-notice]')?.remove();
     if (this.failureScene?.stepId !== stepId) stage.removeAttribute('data-failure-capture');
     stage.removeAttribute('data-preview-empty');
     const shot = this.stepShots.get(stepId);
     const hint = stage.querySelector('[data-frame]') as HTMLElement | null;
-    let img = stage.querySelector('img.ui-shell-frame-img') as HTMLImageElement | null;
-    if (!shot) {
-      if (img) img.remove();
+    const previous = stage.querySelector<HTMLImageElement>('img.ui-shell-frame-img');
+    if (!shot || shot.unreadable) {
+      previous?.remove();
       this.clearHighlight();
+      if (shot?.unreadable) {
+        if (hint) hint.textContent = '步骤配图损坏，无法显示。';
+        if (this.failureScene?.stepId === stepId) stage.setAttribute('data-failure-capture', 'unavailable');
+        return;
+      }
       const step = this.previewSteps.get(stepId);
       const empty = this.getStepStatus(stepId) === 'pending' ? SHOT_HINT_NONE
         : step && isPureTimer(step) ? '定时等待无界面配图。' : '暂无截图';
@@ -2658,14 +2682,25 @@ export class UiShell {
       if (this.failureScene?.stepId === stepId) this.showFailureScene(this.failureScene);
       return;
     }
-    if (!img) {
-      img = document.createElement('img');
+    if (!previous || this.displayedShots.get(previous) !== shot) {
+      // Use a separate decoder for a new picture. An old error can arrive
+      // after the user changes steps or imports a file with the same IDs.
+      const img = document.createElement('img');
       img.className = 'ui-shell-frame-img';
       img.alt = '当前步骤保存的截图';
       img.style.cssText = 'width:100%;height:100%;object-fit:contain;';
-      stage.prepend(img);
+      img.onerror = () => {
+        if (!this.ownsPreviewImage(stage, stepId, img)) return;
+        // Viewing a file must not rewrite its bytes, trigger a new capture or change the run result.
+        shot.unreadable = true;
+        this.cfgView?.setShot(stepId, false);
+        this.showStoredShot(stepId);
+      };
+      this.displayedShots.set(img, shot);
+      if (previous) previous.replaceWith(img);
+      else stage.prepend(img);
+      img.src = `data:image/png;base64,${shot.png}`;
     }
-    img.src = `data:image/png;base64,${shot.png}`;
     if (hint) hint.textContent = '';
     this.clearHighlight();
     if (this.failureScene?.stepId === stepId) this.showFailureScene(this.failureScene);
@@ -2677,6 +2712,7 @@ export class UiShell {
     stage.setAttribute('data-preview-empty', 'true');
     stage.removeAttribute('data-preview-step');
     stage.removeAttribute('data-failure-capture');
+    stage.querySelector('[data-scene-notice]')?.remove();
     this.updatePreviewContext();
     stage.querySelector('img.ui-shell-frame-img')?.remove();
     this.clearHighlight();
