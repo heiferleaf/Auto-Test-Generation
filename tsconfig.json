@@ -10,6 +10,6 @@
     "rootDir": ".",
     "types": ["node", "vitest/globals"]
   },
-  "include": ["src", "test", ".agents/skills/electron-cdp-test/scripts/script-outline.ts"],
+  "include": ["src", "test", "scripts/demo.ts", ".agents/skills/electron-cdp-test/scripts/script-outline.ts"],
   "exclude": ["node_modules", "dist", "test/reports/**"]
 }
