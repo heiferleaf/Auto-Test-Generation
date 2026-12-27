@@ -187,6 +187,30 @@ export function stepLocator(step: Step): Locator | undefined {
   return step.locator;
 }
 
+/** Actions can remove their own recipient. Keep its original scene and identity for one attempt. */
+export function needsOriginalScene(step: Step): boolean {
+  return step.type === 'click' || step.type === 'fill' || step.type === 'select' ||
+    step.type === 'selectFile' || step.type === 'hover';
+}
+
+/** 只有操作或条件实际使用的元素才是步骤图目标。旧稿中的冗余定位不代表执行对象。 */
+export function hasShotTarget(step: Step): boolean {
+  if (!isLeafStep(step)) return false;
+  switch (step.type) {
+    case 'wait': case 'eval': case 'snapshot': case 'repeat':
+      return false;
+    case 'click': case 'fill': case 'select': case 'selectFile': case 'hover': case 'assert': case 'waitUntil': {
+      const locator = stepLocator(step);
+      return !!locator && Object.entries(locator).some(([key, value]) =>
+        TEXT_CLUES.includes(key) && typeof value === 'string' && value.trim().length > 0);
+    }
+    default: {
+      const unknownType: never = step.type;
+      throw new Error(`未定义步骤配图策略: ${unknownType}`);
+    }
+  }
+}
+
 export type Script = {
   schema: 'electron-auto-test/step/v1' | 'electron-auto-test/step/v2';
   app: { name: string; version?: string };

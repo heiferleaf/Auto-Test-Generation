@@ -19,7 +19,7 @@ import { isIncompleteRecording } from '../session/recording-status';
 import { checkedRecording } from '../session/recording-status';
 import { formatCoverage } from '../recorder/coverage';
 import { ScriptEditor, isAtomicGroup } from '../editor/editor';
-import { parseShotsMap, shotToBase64, shotToDataUrl } from '../script/io';
+import { parseShotsMap, readScriptText, shotToBase64, shotToDataUrl } from '../script/io';
 import { DEFAULT_WAIT_UNTIL_TIMEOUT_MS, isLeafStep, isLoopCount, isPureTimer, SCRIPT_SCHEMA, stepLocator } from '../types/step';
 import { CfgView, SHOT_HINT_NONE } from './cfg-view';
 import { TYPE_LABEL, atomicGroupName, compactLabel, describeLocator, describeStepBrief, stepAssertion } from './step-label';
@@ -2279,11 +2279,8 @@ export class UiShell {
     this.failureScene = undefined;
     this.sharedFailure = undefined;
     this.activeRunId = undefined;
-    // 重置图上所有节点状态为 pending（避免上一轮 pass/fail 残留，§4 测试「重跑」）。
+    // 重建回调从已清空的状态表和现存图片中恢复两类标记。
     this.cfgView?.update(this.script);
-    // update 会整树重建，卡片上的"未运行，暂无截图"标记随之丢失，必须按 stepShots 回填，
-    // 否则跑第二轮时上一轮已拍到的步骤会被误标成没图。
-    this.syncAllCfgShots();
   }
 
   /**
@@ -2718,9 +2715,9 @@ export class UiShell {
     const scriptFile = files.find(f => !/\.shots\.json$/i.test(f.name)) ?? files[0];
     const shotsFile = files.find(f => /\.shots\.json$/i.test(f.name));
     try {
-      const json = await scriptFile.text();
+      const json = await readScriptText(scriptFile);
       if (!isCurrent()) return;
-      const sidecar = shotsFile ? await shotsFile.text() : undefined;
+      const sidecar = shotsFile ? await readScriptText(shotsFile) : undefined;
       if (isCurrent()) this.importScript(json, sidecar);
     } catch (err) {
       if (isCurrent()) this.setBanner(`导入失败：${err instanceof Error ? err.message : String(err)}`);
@@ -3407,6 +3404,10 @@ export class UiShell {
     if (!this.cfgView) {
       this.cfgView = new CfgView({
         mount: cfgTree,
+        onRebuild: () => {
+          this.syncAllCfgStatuses();
+          this.syncAllCfgShots();
+        },
         onSelect: (stepId, mods) => {
           if (mods?.additive) {
             this.packMenuIds = undefined;
@@ -3451,9 +3452,6 @@ export class UiShell {
     }
     this.cfgMount = cfgTree;
     this.cfgView.update(this.script);
-    this.syncAllCfgStatuses();
-    // update 整树重建后卡片回到"无图"默认态，按 stepShots 回填一次（顺序必须在 update 之后）。
-    this.syncAllCfgShots();
     if (this.selectedStepId) this.cfgView.setSelected(this.selectedStepId, this.selectedIds);
     if (this.shouldShowPackOverlay()) {
       const menu = document.createElement('div');
@@ -3674,7 +3672,5 @@ export class UiShell {
     }
     if (this.cfgView.patchRecordedTail(before, this.script)) return;
     this.cfgView.update(this.script);
-    this.syncAllCfgStatuses();
-    this.syncAllCfgShots();
   }
 }

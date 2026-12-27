@@ -8,13 +8,14 @@
 //   无法在浏览器页面内运行。因此页面经 WebSocket 桥接真机：
 //   WsKernel（浏览器侧 UiKernel 代理）↔ /kernel-ws ↔ bridge-server（Node 侧持有 PlaywrightCdpAdapter）。
 //   `?live=1` 即走此真机链路，已验证可枚举目标、录制、截图流、回放（见 scripts/verify-ui-live.mjs）。
-//   演示模式（默认）用 DemoKernel，无需真机即可查看完整交互形态。
+//   显式 ?demo=1 用模拟内核。?preview=1 只打开脚本查看器，不创建执行内核。
 
 import { UiShell, type UiKernel } from './shell';
 import type { Locator } from '../cdp/adapter';
 import { WsKernel } from './ws-kernel';
 import { resolveCdpPort } from './cdp-port';
 import { playIntro } from './intro';
+import { openScriptPreview } from './script-preview';
 
 /** 浏览器内演示内核：行为与单测 MockKernel 同构，但独立存在（测试文件不进浏览器）。 */
 class DemoKernel implements UiKernel {
@@ -89,6 +90,11 @@ function log(...args: unknown[]) {
 
 function boot() {
   const mount = document.getElementById('app')!;
+  // Even a copied live URL with a port or demo flag must remain inert in preview mode.
+  if (new URLSearchParams(location.search).getAll('preview').includes('1')) {
+    openScriptPreview(mount, location.hash.slice(1));
+    return;
+  }
   // 产品需求：面板默认就驱动真实软件（经 WebSocket 桥 → PlaywrightCdpAdapter）。
   // ?demo=1 为显式逃生通道（无靶机时纯演示），但默认不再是 demo。
   const demo = new URLSearchParams(location.search).get('demo') === '1';

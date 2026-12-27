@@ -5,6 +5,20 @@ import type { Script } from '../types/step';
 import { ScriptError, validateScript } from './validate';
 export { STEP_TYPE_LIST, stepTypeErrorMessage } from './validate';
 
+/** A damaged byte inside a valid JSON string would silently change a fill or locator. */
+export function decodeScriptBytes(bytes: Uint8Array | ArrayBuffer): string {
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch {
+    throw new Error('脚本不是有效的 UTF-8 文件，无法确认原始内容');
+  }
+}
+
+/** Browser files supply bytes. Text-only sources have already been decoded by the caller. */
+export async function readScriptText(source: Pick<Blob, 'text'> & Partial<Pick<Blob, 'arrayBuffer'>>): Promise<string> {
+  return source.arrayBuffer ? decodeScriptBytes(await source.arrayBuffer()) : source.text();
+}
+
 // A JSON number can round to a safe integer before the structural validator sees it.
 // Count decimal places directly so even very small exponents cannot underflow to zero.
 function hasFraction(token: string): boolean {

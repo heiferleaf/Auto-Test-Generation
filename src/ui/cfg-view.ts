@@ -231,6 +231,10 @@ function cfgDotsReducedMotion(): boolean {
 
 export type CfgViewOptions = {
   mount: HTMLElement;
+  /** A saved file has no execution status, even when a step has a picture. */
+  previewOnly?: boolean;
+  /** Reapply the owning view's evidence after a rebuild, including a local collapse. */
+  onRebuild?: () => void;
   /** 点击节点时上报被点击的 stepId（由外部决定联动，本组件不依赖 UiShell）。 */
   onSelect?: (stepId: string, mods?: { additive?: boolean }) => void;
   /** 拖到另一节点上：同层调序，或丢进 sequence/while（spec §2.6）。 */
@@ -296,9 +300,16 @@ export class CfgView {
   private flatTree?: HTMLElement;
   /** stepId → Step 的 O(1) 索引：nodeLabel 取叶子文案不再每节点全树遍历（O(n²)→O(n)）。 */
   private stepIndex = new Map<string, Step>();
+  private readonly previewOnly: boolean;
+  private readonly onRebuild?: () => void;
+  private get emptyShotHint(): string { return this.previewOnly ? '未保存截图' : SHOT_HINT_NONE; }
+
+  stepById(id: string): Step | undefined { return this.stepIndex.get(id); }
 
   constructor(opts: CfgViewOptions) {
     this.mount = opts.mount;
+    this.previewOnly = opts.previewOnly ?? false;
+    this.onRebuild = opts.onRebuild;
     this.onSelect = opts.onSelect;
     this.onReorder = opts.onReorder;
     this.canReorder = opts.canReorder;
@@ -308,8 +319,10 @@ export class CfgView {
     this.onViewChange = opts.onViewChange;
     this.bindDelegation(this.mount);
     this.bindZoomPan(this.mount);
-    this.bindPointerDrag(this.mount);
-    this.bindMarquee(this.mount);
+    if (!this.previewOnly) {
+      this.bindPointerDrag(this.mount);
+      this.bindMarquee(this.mount);
+    }
     this.ensureDotField();
   }
 
@@ -563,8 +576,10 @@ export class CfgView {
     this.selectedId = undefined;
     this.bindDelegation(mount); // 新 mount 需要自己的委托（WeakSet 保证不重复绑定）
     this.bindZoomPan(mount);
-    this.bindPointerDrag(mount);
-    this.bindMarquee(mount);
+    if (!this.previewOnly) {
+      this.bindPointerDrag(mount);
+      this.bindMarquee(mount);
+    }
     this.ensureDotField();
   }
 
@@ -603,6 +618,19 @@ export class CfgView {
     }
     this.lastScript = script;
     return true;
+  }
+
+  /** Only a document change resets navigation. Ordinary redraws keep the user's position. */
+  resetDocument(): void {
+    this.lastScript = undefined;
+    this.selectedId = undefined;
+    this.flatTree = undefined;
+    this.nodeEls.clear();
+    this.stepIndex.clear();
+    this.collapsed.clear();
+    this.panX = this.panY = 0;
+    this.scale = 1;
+    this.mount.querySelectorAll('[data-cfg-empty], .ui-shell-cfg-tree').forEach(el => el.remove());
   }
 
   /** 渲染整棵图（幂等：先清空已有节点再重建）。 */
@@ -658,18 +686,22 @@ export class CfgView {
     // 恢复重建前的选中项（该步仍存在时）。setSelected 内部按 nodeEls 命中，
     // 步骤已被删除则自然无操作。
     if (keep !== undefined) this.setSelected(keep);
+    this.onRebuild?.();
   }
 
   /** 递归渲染单个节点（组节点嵌套包含其子节点）。 */
   private renderNode(node: CfgNode, topLevel = false, branch?: 'true' | 'false'): HTMLElement {
     const el = document.createElement('div');
-    el.className = `ui-shell-cfg-node ui-shell-cfg-group is-${'pending'}`;
+    el.className = 'ui-shell-cfg-node ui-shell-cfg-group';
     el.setAttribute('data-cfg-node', node.id);
-    el.setAttribute('data-cfg-status', 'pending');
+    if (!this.previewOnly) {
+      el.classList.add('is-pending');
+      el.setAttribute('data-cfg-status', 'pending');
+      el.setAttribute('data-cfg-draggable', 'true');
+    }
     if (topLevel) {
       el.setAttribute('data-cfg-top', 'true');
     }
-    el.setAttribute('data-cfg-draggable', 'true');
     // A generic branch title may be redundant, its outcome is not.
     const group = this.stepIndex.get(node.id);
     const hideSeqChrome = !!branch && !node.isLeaf && node.kind === 'sequence' && !group?.expect
@@ -723,13 +755,15 @@ export class CfgView {
       const shotHint = document.createElement('span');
       shotHint.className = 'ui-shell-cfg-shot-hint';
       shotHint.setAttribute('data-cfg-shot-hint', 'true');
-      shotHint.textContent = SHOT_HINT_NONE;
+      shotHint.textContent = this.emptyShotHint;
       inner.appendChild(shotHint);
-      const status = document.createElement('span');
-      status.className = 'ui-shell-cfg-status';
-      status.setAttribute('data-cfg-status-label', 'true');
-      status.textContent = '未执行';
-      inner.appendChild(status);
+      if (!this.previewOnly) {
+        const status = document.createElement('span');
+        status.className = 'ui-shell-cfg-status';
+        status.setAttribute('data-cfg-status-label', 'true');
+        status.textContent = '未执行';
+        inner.appendChild(status);
+      }
       el.appendChild(inner);
     }
 
@@ -1151,7 +1185,7 @@ export class CfgView {
     if (!hint) return;
     const status = el.getAttribute('data-cfg-status');
     hint.textContent = el.getAttribute('data-cfg-shot') === 'has' ? ''
-      : !status || status === 'pending' ? SHOT_HINT_NONE : '暂无截图';
+      : !status || status === 'pending' ? this.emptyShotHint : '暂无截图';
   }
 
   /** 运行中把当前步平滑移到画布中心（200–300ms），不要 jump。 */
