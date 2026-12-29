@@ -17,6 +17,11 @@ export type ControlKind = typeof CONTROL_KINDS[number];
 /** The time budget for a condition wait when a script omits its explicit timeout. */
 export const DEFAULT_WAIT_UNTIL_TIMEOUT_MS = 10_000;
 
+/** Script and MCP durations are numbers. In particular, an empty string is not zero. */
+export function isDurationMs(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+}
+
 /** Every iteration index must advance by exactly one, even at the configured upper bound. */
 export function isLoopCount(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;

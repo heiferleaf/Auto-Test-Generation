@@ -186,7 +186,7 @@ export const TOOL_DEFS: ToolDef[] = [
     name: 'page.wait',
     description: '等待时长或页面出现某段文本。',
     inputSchema: obj({
-      durationMs: { type: 'number' },
+      durationMs: { type: 'number', minimum: 0, description: '等待的毫秒数。带 text 时为等待上限，默认 10000，零只检查一次。' },
       text: { type: 'string' },
       targetId: { type: ['string', 'null'] },
     }),
@@ -200,7 +200,7 @@ export const TOOL_DEFS: ToolDef[] = [
       value: { type: 'string' },
       locator: locatorProp,
       assertion: { type: 'object', additionalProperties: true },
-      timeoutMs: { type: 'number' },
+      timeoutMs: { type: 'number', minimum: 0, description: '条件等待上限，单位为毫秒，默认 10000，零只检查一次。' },
       targetId: { type: ['string', 'null'] },
     }),
   },

@@ -11,7 +11,7 @@ import { readTargetSnapshot } from '../cdp/target-snapshot';
 import type { Assertion, Locator, Script, Step, StepType } from '../types/step';
 import type { RunProgress, RunResult, RunResultWithProgress, RunResultWithTrace } from '../types/run';
 import { StepTrace } from '../session/step-trace';
-import { DEFAULT_WAIT_UNTIL_TIMEOUT_MS, SCRIPT_SCHEMA } from '../types/step';
+import { DEFAULT_WAIT_UNTIL_TIMEOUT_MS, isDurationMs, SCRIPT_SCHEMA } from '../types/step';
 import { runCli } from '../cli';
 import { runAssertion } from '../executor/assert';
 import { validateRunnableAssertion } from '../script/validate';
@@ -19,7 +19,7 @@ import { exportDraft, importDraft, inlineDraft, previewDraft, readExecutionDraft
 import { Recorder, type InteractionEvent } from '../recorder/recorder';
 import { checkedRecording, isIncompleteRecording } from '../session/recording-status';
 import { resolveHostJudge } from '../vision/host';
-import { asArgs, asOptionalNumber, asOptionalString, omitted } from './json-args';
+import { asArgs, asOptionalString, omitted } from './json-args';
 import { TOOL_NAMES } from './tool-catalog';
 
 export type McpAdapter = CdpAdapter & {
@@ -255,7 +255,8 @@ async function dispatchRequest(name: string, rawArgs: unknown, deps: McpDeps): P
         return await runProbe(deps, step);
       }
       case 'page.wait': {
-        const durationMs = asOptionalNumber(args.durationMs);
+        const { durationMs } = args;
+        if (durationMs !== undefined && !isDurationMs(durationMs)) return fail('durationMs 必须是非负有限数值');
         // Preserve the exact user-visible text, including meaningful surrounding spaces.
         const text = omitted(args.text) ? undefined : String(args.text);
         if (durationMs === undefined && text === undefined) {
@@ -271,13 +272,15 @@ async function dispatchRequest(name: string, rawArgs: unknown, deps: McpDeps): P
       }
       case 'page.waitUntil': {
         const assertion = asAssertion(args);
+        const { timeoutMs = DEFAULT_WAIT_UNTIL_TIMEOUT_MS } = args;
+        if (!isDurationMs(timeoutMs)) return fail('timeoutMs 必须是非负有限数值');
         const step: Step = withTarget({
           id: probeId('waitUntil'),
           type: 'waitUntil',
           source: 'agent',
           params: {
             assertion,
-            timeoutMs: asOptionalNumber(args.timeoutMs) ?? DEFAULT_WAIT_UNTIL_TIMEOUT_MS,
+            timeoutMs,
           },
         }, targetIdOf(args));
         return await runProbe(deps, step);

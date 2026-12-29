@@ -1,5 +1,5 @@
 // Shared browser/Node preflight: preserve editable drafts, reject invalid execution before any effect.
-import { SCRIPT_SCHEMAS, STEP_TYPES, STEP_SOURCES, CONTROL_KINDS, ASSERTION_KINDS, isLeafStep, isLoopCount, validTextLocator } from '../types/step';
+import { SCRIPT_SCHEMAS, STEP_TYPES, STEP_SOURCES, CONTROL_KINDS, ASSERTION_KINDS, isDurationMs, isLeafStep, isLoopCount, validTextLocator } from '../types/step';
 import { isValidBaselineName } from './baseline-name';
 import type { Script, Step, Assertion, Locator } from '../types/step';
 
@@ -111,7 +111,7 @@ function optionalStrings(v: Obj, keys: string[], path: string, stepId?: string):
   for (const key of keys) if (v[key] !== undefined && typeof v[key] !== 'string') fail(`${path}.${key}`, '必须是字符串', stepId);
 }
 function duration(v: unknown, path: string, stepId?: string): void {
-  if (v !== undefined && (typeof v !== 'number' || !Number.isFinite(v) || v < 0)) {
+  if (v !== undefined && !isDurationMs(v)) {
     fail(path, '必须是非负有限数值', stepId);
   }
 }

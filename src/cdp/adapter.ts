@@ -9,7 +9,7 @@ import { dirname } from 'node:path';
 import { chromium, type Browser, type Frame, type Page } from 'playwright';
 import WebSocket from 'ws';
 import type { Locator, Script } from '../types/step';
-import { DEFAULT_WAIT_UNTIL_TIMEOUT_MS } from '../types/step';
+import { DEFAULT_WAIT_UNTIL_TIMEOUT_MS, isDurationMs } from '../types/step';
 import type { RunResult } from '../types/run';
 import { runCli } from '../cli';
 import type { InteractionEvent, RecordingUpdate } from '../recorder/recorder';
@@ -583,6 +583,9 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
   }
 
   async wait(opts: { text?: string; durationMs?: number }): Promise<void> {
+    if (opts.durationMs !== undefined && !isDurationMs(opts.durationMs)) {
+      throw new CdpError('CDP_WAIT_INVALID', 'durationMs 必须是非负有限数值');
+    }
     if (opts.text !== undefined) {
       const entry = this.operationEntry();
       const timeout = opts.durationMs ?? DEFAULT_WAIT_UNTIL_TIMEOUT_MS;
@@ -605,7 +608,15 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
       throw new CdpError('CDP_WAIT_TIMEOUT', `等待文本「${opts.text}」超时，正文中未出现该文本`);
     }
     if (opts.durationMs !== undefined) {
-      await new Promise((r) => setTimeout(r, opts.durationMs));
+      // Node shortens overflowing delays to 1 ms and truncates fractions.
+      // Measure elapsed time, so an early wakeup never authorizes the next step.
+      const started = performance.now();
+      let remaining = opts.durationMs;
+      while (remaining > 0) {
+        const delay = Math.min(2_147_483_647, Math.ceil(remaining));
+        await new Promise<void>(resolve => setTimeout(resolve, delay));
+        remaining = opts.durationMs - (performance.now() - started);
+      }
       return;
     }
     throw new CdpError('CDP_WAIT_INVALID', 'wait 需提供 text 或 durationMs');
