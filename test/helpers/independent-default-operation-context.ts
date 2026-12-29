@@ -233,8 +233,23 @@ export class ContextFixture {
     this.server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
     await new Promise<void>(resolveListening => this.server!.once('listening', resolveListening));
     this.server.on('connection', socket => {
-      const remoteObjects = new Map<string, { value: object; group: string }>();
+      const remoteObjects = new Map<string, { value: object; group?: string }>();
       let nextObject = 0;
+      function lookup(objectId: string) {
+        const object = remoteObjects.get(objectId);
+        if (!object) throw new Error('Unknown fixture remote object');
+        return object;
+      }
+      // Runtime returns live objects by default. Derived handles inherit their
+      // receiver's group unless callFunctionOn explicitly names another one.
+      function remoteResult(value: unknown, returnByValue?: boolean, group?: string) {
+        if (returnByValue || value === null || (typeof value !== 'object' && typeof value !== 'function')) {
+          return { result: remoteValue(value) };
+        }
+        const objectId = String(++nextObject);
+        remoteObjects.set(objectId, { value, group });
+        return { result: { type: typeof value, objectId } };
+      }
       socket.on('message', data => {
         const request = JSON.parse(String(data));
         this.trace.push({ object: 'B', operation: request.method, detail: request.params?.type });
@@ -251,19 +266,21 @@ export class ContextFixture {
                 evaluation: { throwOnSideEffect, returnByValue, awaitPromise, timeout, contextId, uniqueContextId },
               });
               const value = await this.evaluate(this.b, 'B', request.params.expression);
-              if (request.params.returnByValue === false && value !== null && ['function', 'object'].includes(typeof value)) {
-                const objectId = String(++nextObject);
-                remoteObjects.set(objectId, { value, group: request.params.objectGroup });
-                result = { result: { type: typeof value, objectId } };
-              } else result = { result: remoteValue(value) };
+              result = remoteResult(value, returnByValue, request.params.objectGroup);
             }
             catch (error) { result = { exceptionDetails: { text: String(error) } }; }
           } else if (request.method === 'Runtime.callFunctionOn') {
-            const object = remoteObjects.get(request.params.objectId);
-            if (!object) throw new Error('Unknown fixture remote object');
+            const object = lookup(request.params.objectId);
+            const args = (request.params.arguments ?? []).map((arg: { objectId?: string; value?: unknown }) =>
+              arg.objectId === undefined ? arg.value : lookup(arg.objectId).value);
             const fn = this.b.window.eval(`(${request.params.functionDeclaration})`);
-            try { result = { result: remoteValue(await fn.call(object.value)) }; }
+            try {
+              const value = await fn.apply(object.value, args);
+              result = remoteResult(value, request.params.returnByValue, request.params.objectGroup ?? object.group);
+            }
             catch (error) { result = { exceptionDetails: { text: String(error) } }; }
+          } else if (request.method === 'Runtime.releaseObject') {
+            remoteObjects.delete(request.params.objectId);
           } else if (request.method === 'Runtime.releaseObjectGroup') {
             for (const [id, object] of remoteObjects) if (object.group === request.params.objectGroup) remoteObjects.delete(id);
           } else if (request.method === 'Input.dispatchMouseEvent') {

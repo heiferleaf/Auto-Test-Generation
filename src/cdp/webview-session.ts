@@ -641,8 +641,10 @@ export class WebviewCdpTarget implements CdpTarget {
     await this.withPointReader(scope?.bind(source) ?? source, false, scope?.verify, undefined, original);
   }
 
-  async clickWithPointReader(source: string, waitForAppearance = false, verifyOwner?: () => Promise<void>): Promise<void> {
-    await this.withPointReader(source, waitForAppearance, verifyOwner, point => this.mouseClick(point.x, point.y));
+  async clickWithPointReader(
+    source: string, waitForAppearance = false, verifyOwner?: () => Promise<void>, original?: GuestScreenshotDocument,
+  ): Promise<void> {
+    await this.withPointReader(source, waitForAppearance, verifyOwner, point => this.mouseClick(point.x, point.y), original);
   }
 
   /** Retain the original renderer subject through hover. Explicit hover never supplies a press callback. */
@@ -818,7 +820,7 @@ export class WebviewCdpTarget implements CdpTarget {
       functionDeclaration: `function () {
         if (this.doc !== document || this.root !== document.documentElement || !this.subject?.isConnected)
           throw new Error('预拍后操作对象已变化，未执行操作');
-        return ${asPlaywrightExpression(expression)}(this.subject);
+        return ${asPlaywrightExpression(expression)}(this.subject, this);
       }`,
     });
     this.screenshotRealm(original.world);

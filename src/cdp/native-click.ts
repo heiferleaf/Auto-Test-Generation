@@ -44,19 +44,25 @@ function readNativeSubject(loc: Locator, operation: string): string {
   `, { modalScope: true, nativeCssClick: true, requireUnique: !!loc.xpath });
 }
 
-export function nativeClickPointReader(loc: Locator): string {
+/** When previewing, retain the same renderer closure for the press. It remembers
+ * both the matched element and the command which would receive the click. */
+export function nativeClickPointReader(loc: Locator, paint?: string): string {
   const inspect = readNativeSubject(loc, `
     if (!el || el !== pinned) throw new Error('CLICK: 定位所指的对象已变化');
     if (wasDisclosure && !isDisclosureSummary(el)) throw new Error('CLICK: 展开控件已变化');
     if (hadHandler && !hasClickHandler(el)) throw new Error('CLICK: 卡片点击处理已失效');
     el.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
-    return (${ELEMENT_CLICK_POINT_SOURCE})(el);
+    return (${ELEMENT_CLICK_POINT_SOURCE})(el, context.node);
   `);
-  return nativeClickSubjectSource(loc, `{
+  const reader = nativeClickSubjectSource(loc, `{
     if (!el) return null;
     ${DISCLOSURE_SUMMARY_SOURCE}
     ${CLICK_HANDLER_SOURCE}
     const pinned = el, wasDisclosure = isDisclosureSummary(el), hadHandler = hasClickHandler(el);
-    return () => ${inspect};
+    const readPoint = () => ${inspect};
+    ${paint ? `evidence.subject = pinned;
+    evidence.readClickPoint = readPoint;
+    return (${paint})(pinned);` : 'return readPoint;'}
   }`);
+  return paint ? `(evidence => ${reader})` : reader;
 }

@@ -512,8 +512,9 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
     }
     if (entry.target instanceof WebviewCdpTarget) {
       const scope = await guestScope(entry);
-      const source = nativeClickPointReader(loc);
-      await entry.target.clickWithPointReader(scope?.bind(source) ?? source, hasRecordedButtonPosition(loc), scope?.verify);
+      const original = currentStepResources<ActionSubject>(this)?.originalGuest;
+      const source = original ? '(_node, evidence) => evidence.readClickPoint' : nativeClickPointReader(loc);
+      await entry.target.clickWithPointReader(scope?.bind(source) ?? source, hasRecordedButtonPosition(loc), scope?.verify, original);
       return;
     }
     const sel = locatorToSelector(loc);
@@ -1235,6 +1236,7 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
       : pinned ? pinned.evaluate<T>(source) : entry.target.evaluate<T>(source);
     const document = pinned ?? capturedContext;
     const attempt = strict && document ? currentStepResources<ActionSubject>(this) : undefined;
+    const guestClick = isClick && capturedContext ? currentStepResources<ActionSubject>(this) : undefined;
     const bound = (source: string, use: 'subject' | 'action' = 'subject') => guest && capturedContext
       ? guest.evaluateInDocument(capturedContext, source, use)
       : pinned!.evaluate(source, true);
@@ -1262,6 +1264,16 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
                   return (0, eval)(source)(element);
                 }, { source: CLICK_HIGHLIGHT_PAINT, owner: pinned?.world },
               ), isClick ? 'preview' : 'inspect', isClick ? currentStepResources<ClickAttempt>(this) : undefined);
+            }
+            if (guestClick && capturedContext) {
+              const framed = await bound(nativeClickPointReader(loc, CLICK_HIGHLIGHT_PAINT));
+              // A frame can fail to paint even though we found the click recipient.
+              if (framed !== null) {
+                guestClick.originalGuest = capturedContext;
+                guestClick.release = capturedContext.release;
+                retained = true;
+              }
+              return framed === true;
             }
             return paint<boolean>(nativeClickSubjectSource(loc, `return (${CLICK_HIGHLIGHT_PAINT})(el);`));
           } : undefined, attempt ? 'pin' : strict ? 'strict' : 'ordinary', purpose === 'editor');

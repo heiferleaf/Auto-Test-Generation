@@ -417,21 +417,13 @@ function actionScope(page: Page | Frame, loc: Locator): PwLocator {
 export async function clickOnPage(
   page: Page | Frame, loc: Locator, attempt?: ClickAttempt, verifyTarget?: () => Promise<void>,
 ): Promise<void> {
-  await withClickOnPage(page, loc, async (chosen, subjectSource, verifySelection) => {
-    if (!subjectSource) return clickLocatedSubject(page, chosen, verifyTarget, loc.testId);
+  await withClickOnPage(page, loc, async (chosen, readPoint) => {
     const hadHandler = await chosen.evaluate((node, source) => (0, eval)(source)(node),
       `el => { ${CLICK_HANDLER_SOURCE} return hasClickHandler(el); }`);
-    const inspect = `pinned => {
-      const current = ${subjectSource};
-      if (current !== pinned) throw new Error('CLICK: 精确定位对象已变化');
-      return (${hadHandler ? CARD_CLICK_POINT_SOURCE : ELEMENT_CLICK_POINT_SOURCE})(pinned);
-    }`;
-    if (verifySelection) return pressOwnedPoint(page, chosen, inspect, verifySelection, verifyTarget);
-    const guard = await chosen.evaluateHandle((node, args) => (0, eval)(args.source)(node, args.exactCaption) as () => void,
-      { source: COMMAND_GUARD, exactCaption: hasScopedExactText(loc) });
-    try {
-      await pressOwnedPoint(page, chosen, inspect, () => guard.evaluate(check => check()), verifyTarget);
-    } finally { await guard.dispose().catch(() => {}); }
+    const geometry = hadHandler ? CARD_CLICK_POINT_SOURCE : ELEMENT_CLICK_POINT_SOURCE;
+    const mouse = await moveToOwnedPoint(page, chosen, () => readPoint(geometry), verifyTarget);
+    // A second move could reveal another action after the last hit test.
+    await clickAtPointer(mouse);
   }, 'dispatch', attempt);
 }
 
@@ -441,15 +433,15 @@ type ScopedClick = { scope: PwLocator; match: string; kind: 'named' | 'component
 
 /** Owned by a single execution attempt, including the pre-click screenshot. */
 export type ClickAttempt = {
-  pin?: Awaited<ReturnType<typeof pinScopedClick>>;
+  pin?: Awaited<ReturnType<typeof pinClick>>;
   error?: ClickTargetError;
   release?: () => Promise<void>;
 };
 
 /** Pin the match inside the scan. An index could refer to a different row by the next renderer call. */
-async function pinScopedClick(page: Page | Frame, { scope, match }: ScopedClick) {
+async function pinScopedClick(page: Page | Frame, { scope, match, kind }: ScopedClick) {
   const holder = await page.evaluateHandle(() => ({} as { subject: Element; node: Element }));
-  const verify = () => scope.evaluateAll((nodes, args) => {
+  const inspect = (geometry?: string) => scope.evaluateAll((nodes, args) => {
     // Both matchers check the command and its default activation in this same evaluation.
     const node = (0, eval)(args.match)(nodes, args.holder);
     const subject = (0, eval)(args.owner)(node) || node;
@@ -458,90 +450,112 @@ async function pinScopedClick(page: Page | Frame, { scope, match }: ScopedClick)
     else if (node !== pin.node || subject !== pin.subject) {
       throw new Error('CLICK: 定位所指的操作对象已变化');
     }
-  }, { match, owner: DISCLOSURE_OWNER, holder });
+    // The point, the matched caption and its native recipient belong to one renderer turn.
+    return args.geometry ? (0, eval)(args.geometry)(subject, node) as ClickPoint : null;
+  }, { match, owner: DISCLOSURE_OWNER, holder, geometry });
+  const verify = async () => { await inspect(); };
+  const readPoint = async (geometry: string) => {
+    const point = await inspect(geometry);
+    if (!point) throw new Error('CLICK: 无法确认点击位置');
+    return point;
+  };
   try {
     await verify();
     const subject = await holder.evaluateHandle(value => value.subject);
     const release = async () => { await Promise.allSettled([subject.dispose(), holder.dispose()]); };
-    return { page, match, subject, verify, release };
+    return { page, subject, verify, readPoint, release, waitForEnabled: kind === 'named' };
   } catch (error) {
     await holder.dispose().catch(() => {});
     throw error;
   }
 }
 
+/** Exact captions have a renderer-side query. Preserve its command from before the picture. */
+async function pinExactClick(page: Page | Frame, loc: Locator, inspecting: boolean) {
+  const source = exactClickOperationSource(loc, 'return el;', !inspecting);
+  const subject = await acquireClickSubject(async () => {
+    const handle = await page.evaluateHandle<Element | null>(source);
+    const el = handle.asElement();
+    if (!el) await handle.dispose();
+    return el;
+  }, !inspecting && hasRecordedButtonPosition(loc));
+  try {
+    // An explicitly requested crop can inspect the background without activating anything.
+    const guard = inspecting ? undefined : await subject.evaluateHandle(
+      (node, args) => (0, eval)(args.source)(node, args.exactCaption) as () => void,
+      { source: COMMAND_GUARD, exactCaption: hasScopedExactText(loc) });
+    const verify = async () => { if (guard) await guard.evaluate(check => check()); };
+    const readPoint = async (geometry: string) => {
+      if (!guard) throw new Error('CLICK: 只读截图不可点击');
+      return guard.evaluate((check, args) => {
+        check();
+        if ((0, eval)(args.source) !== args.subject) throw new Error('CLICK: 精确定位对象已变化');
+        return (0, eval)(args.geometry)(args.subject) as ClickPoint;
+      }, { subject, source, geometry });
+    };
+    const release = async () => { await Promise.allSettled([subject.dispose(), guard?.dispose()]); };
+    return { page, subject, verify, readPoint, release, waitForEnabled: false };
+  } catch (error) {
+    await subject.dispose().catch(() => {});
+    throw error;
+  }
+}
+
+async function pinClick(page: Page | Frame, loc: Locator, inspecting: boolean) {
+  const target = hasExactClickSubject(loc)
+    ? await pinExactClick(page, loc, inspecting)
+    : await pinScopedClick(page, await resolveClickOnPage(page, loc));
+  return { ...target, locator: JSON.stringify(loc) };
+}
+
 /** Keep the selected object until the operation ends, even if neighboring rows are reordered. */
 export async function withClickOnPage<T>(
   page: Page | Frame,
   loc: Locator,
-  use: (el: ClickRecipient, subjectSource?: string, verifySelection?: () => Promise<void>) => Promise<T>,
+  use: (el: ClickRecipient, readPoint: (geometry: string) => Promise<ClickPoint>) => Promise<T>,
   purpose: 'dispatch' | 'preview' | 'inspect' = 'inspect',
   attempt?: ClickAttempt,
 ): Promise<T> {
-  const selected = hasExactClickSubject(loc) ? undefined : await resolveClickOnPage(page, loc);
-  if (selected && 'scope' in selected) {
-    const path = !!loc.xpath || (!!loc.css && selected.kind === 'named');
-    const scene = path && purpose !== 'inspect' ? attempt : undefined;
-    if (scene?.error) throw scene.error;
-    const rejectSelection = (error: unknown): never => {
-      if (!path) throw error;
-      const failure = new ClickTargetError(error);
-      // An ambiguous preview cannot become permission to click the last surviving row.
-      if (scene) scene.error = failure;
-      throw failure;
+  const scene = purpose !== 'inspect' ? attempt : undefined;
+  if (scene?.error) throw scene.error;
+  const structural = !!loc.xpath || !!loc.css;
+  const rejectSelection = (error: unknown): never => {
+    if (!structural && !scene?.pin) throw error;
+    const failure = new ClickTargetError(error);
+    // An ambiguous preview cannot become permission to click the last surviving row.
+    if (scene) scene.error = failure;
+    throw failure;
+  };
+  const original = scene?.pin;
+  const pin = original ?? await pinClick(page, loc, purpose === 'inspect').catch(rejectSelection);
+  if (scene && purpose === 'preview' && !original) {
+    scene.pin = pin;
+    scene.release = async () => {
+      delete scene.pin;
+      delete scene.release;
+      await pin.release();
     };
-    const pin = scene?.pin ?? await pinScopedClick(page, selected).catch(rejectSelection);
-    if (scene && purpose === 'preview') {
-      scene.pin = pin;
-      scene.release = async () => {
-        delete scene.pin;
-        delete scene.release;
-        await pin.release();
-      };
-    }
-    const verify = () => {
-      if (pin.page !== page || pin.match !== selected.match) rejectSelection(new Error('点击界面或定位已变化'));
-      return pin.verify().catch(rejectSelection);
-    };
-    try {
-      // Only a real click waits. The pre-click picture must still show the disabled state.
-      if (purpose === 'dispatch' && selected.kind === 'named') {
-        if (scene?.pin) await verify();
-        await pin.subject.waitForElementState('enabled', { timeout: 4000 });
-      }
+  }
+  const verify = () => pin.verify().catch(rejectSelection);
+  try {
+    if (original) {
+      if (pin.page !== page || pin.locator !== JSON.stringify(loc)) rejectSelection(new Error('点击界面或定位已变化'));
       await verify();
-      return await use(pin.subject, 'pinned', verify);
-    } catch (error) {
-      // A detach during the enabled wait or scroll can fail before the next scheduled check.
-      if (path && !(error instanceof ClickTargetError || error instanceof UnconfirmedActionError)) {
-        await verify();
-        // Even a still-disabled subject cannot be recovered by a generic first-match failure read.
-        if (purpose === 'dispatch') throw new ClickTargetError(error);
-      }
-      throw error;
-    } finally { if (scene?.pin !== pin) await pin.release(); }
-  }
-  if (selected) {
-    const { locator, disclosure } = selected;
-    if (!disclosure) return use(locator);
-    const summary = await locator.evaluateHandle((node, source) => {
-      const owner = (0, eval)(source)(node) as HTMLElement | null;
-      if (!owner) throw new Error('CLICK: 展开控件已变化');
-      return owner;
-    }, DISCLOSURE_OWNER);
-    try { return await use(summary, `(${DISCLOSURE_OWNER})(pinned)`); }
-    finally { await summary.dispose().catch(() => {}); }
-  }
-  // Explicit crops may read a visible background. A click preview must identify the actual recipient.
-  const source = exactClickOperationSource(loc, 'return el;', purpose !== 'inspect');
-  const element = await acquireClickSubject(async () => {
-    const handle = await page.evaluateHandle<HTMLElement | SVGElement | null>(source);
-    const subject = handle.asElement();
-    if (!subject) await handle.dispose();
-    return subject;
-  }, purpose !== 'inspect' && hasRecordedButtonPosition(loc));
-  try { return await use(element, source); }
-  finally { await element.dispose().catch(() => {}); }
+    }
+    // Wait only for the click. A preview still needs to show the disabled state.
+    if (purpose === 'dispatch' && pin.waitForEnabled) {
+      await pin.subject.waitForElementState('enabled', { timeout: 4000 });
+      await verify();
+    }
+    return await use(pin.subject, pin.readPoint);
+  } catch (error) {
+    // Once pressed, a missing acknowledgement must remain an unconfirmed result.
+    if ((structural || scene?.pin) && !(error instanceof ClickTargetError || error instanceof UnconfirmedActionError)) {
+      await verify();
+      if (purpose === 'dispatch') throw new ClickTargetError(error);
+    }
+    throw error;
+  } finally { if (scene?.pin !== pin) await pin.release(); }
 }
 
 /** Only race the current input. A late move acknowledgement must never resume a pending press. */
@@ -571,7 +585,7 @@ async function clickAtPointer(mouse: Mouse): Promise<void> {
 }
 
 /** Preserve the established fallback order for scripts without a scoped exact text requirement. */
-async function resolveClickOnPage(page: Page | Frame, loc: Locator): Promise<{ locator: PwLocator; disclosure: boolean } | ScopedClick> {
+async function resolveClickOnPage(page: Page | Frame, loc: Locator): Promise<ScopedClick> {
   const l = loc ?? {};
   // Keep the whole scoped query for the picture, the press and the checks on both sides of hover.
   // A missing or renamed row must never fall through to a different row or a page-wide label.
@@ -619,14 +633,13 @@ async function resolveClickOnPage(page: Page | Frame, loc: Locator): Promise<{ l
   }
 
   let lastErr: unknown;
-  let chosen: { locator: PwLocator; disclosure: boolean } | undefined;
   for (const cand of candidates) {
     let n: number;
     try { n = await cand.count(); }
     catch (err) { if (l.testId) throw err; lastErr = err; continue; }
     if (n === 0) continue;
     // A repeated key still requires a unique visible match within the original CSS scope.
-    if ((l.testId && n > 1) || (l.css && cand === candidates[0] && (l.testId || n === 1))) {
+    if (l.testId || n === 1 && l.css) {
       return { scope: cand, kind: 'named', match: visibleSubjectSource(l) };
     }
     // A partial name or role alone can still match a different action after pointer movement.
@@ -645,36 +658,22 @@ async function resolveClickOnPage(page: Page | Frame, loc: Locator): Promise<{ l
     let blockedByModal = false;
     try {
       for (let i = 0; i < n; i++) {
-        // Keep the singleton strict so a second match introduced during hover also stops dispatch.
-        const el = l.testId ? cand : cand.nth(i);
-        const subject = await el.evaluate((node, { disclosureOwner, scope, testId }) => {
-          if (testId && node.getAttribute('data-testid') !== testId) throw new Error('CLICK: CSS 与测试标识不匹配');
+        // Only a legacy multi-match CSS selector uses document order.
+        const el = cand.nth(i);
+        const subject = await el.evaluate((node, scope) => {
           if (!(0, eval)(scope)(node.ownerDocument).allows(node)) return 'modal';
-          if (node.getAttribute('aria-hidden') === 'true' || node.hasAttribute('inert')) return 'blocked';
-          // Native controls keep their own action. A text descendant may reach a disclosure through a projected ancestor.
-          if (/^(BUTTON|INPUT|SELECT|TEXTAREA)$/.test(node.tagName)) return 'element';
-          return (0, eval)(disclosureOwner)(node) ? 'disclosure' : 'element';
-        }, { disclosureOwner: DISCLOSURE_OWNER, scope: MODAL_SCOPE_SOURCE, testId: l.testId });
+          return node.getAttribute('aria-hidden') === 'true' || node.hasAttribute('inert') ? 'blocked' : 'element';
+        }, MODAL_SCOPE_SOURCE);
         if (subject === 'modal') { blockedByModal = true; continue; }
-        if (subject === 'blocked') continue;
-        const vis = await el.isVisible().catch(() => false);
-        if (!vis) continue;
-        // Preserve the legacy ordering, but pin the chosen row and command across hover.
-        if (l.css && n > 1 && cand === candidates[0]) {
-          return { scope: el, kind: 'named', match: visibleSubjectSource({ css: l.css }) };
-        }
-        chosen = { locator: el, disclosure: subject === 'disclosure' };
-        break;
+        if (subject === 'blocked' || !await el.isVisible().catch(() => false)) continue;
+        return { scope: el, kind: 'named', match: visibleSubjectSource({ css: l.css }) };
       }
     } catch (err) {
       lastErr = err;
     }
-    if (chosen) break;
     if (blockedByModal) throw new Error('CLICK: ' + MODAL_BLOCKED);
-    if (l.testId) break;
   }
-  if (!chosen) throw lastErr instanceof Error ? lastErr : new Error('CLICK: 未找到元素');
-  return chosen;
+  throw lastErr instanceof Error ? lastErr : new Error('CLICK: 未找到元素');
 }
 
 /** The element handle is for scrolling only. Re-resolve the pinned object and its hit point in one renderer turn. */
@@ -709,42 +708,6 @@ async function moveToOwnedPoint(
     ),
   );
   return mouse;
-}
-
-/** Hover can reveal a different action. Dispatch only at the offset that still belongs to this subject. */
-async function pressOwnedPoint(
-  page: Page | Frame, el: ClickRecipient, source: string,
-  verifySelection?: () => Promise<void>, verifyTarget?: () => Promise<void>,
-): Promise<void> {
-  const mouse = await moveToOwnedPoint(page, el, async () => {
-    await verifySelection?.();
-    return el.evaluate((node, expression) => (0, eval)(expression)(node) as ClickPoint, source);
-  }, verifyTarget);
-  // A second move can reveal another action after our last hit test.
-  await clickAtPointer(mouse);
-}
-
-/** Delegated rows and cards can contain other actions, even when the row itself has a button role. */
-async function clickLocatedSubject(
-  page: Page | Frame, el: ClickRecipient, verifyTarget?: () => Promise<void>, testId?: string,
-): Promise<void> {
-  const route = await el.evaluate((node, { nativeHandlerSource, scope }) => {
-    (0, eval)(scope)(node.ownerDocument).require(node);
-    if (/^(INPUT|SELECT|TEXTAREA)$/.test(node.tagName)) return 'surface';
-    if ((0, eval)(nativeHandlerSource)(node)) return 'card';
-    return 'surface';
-  }, { nativeHandlerSource: `el => { ${CLICK_HANDLER_SOURCE} return hasClickHandler(el); }`, scope: MODAL_SCOPE_SOURCE });
-  const pinned = await el.evaluateHandle(node => node);
-  try {
-    await pinned.waitForElementState('enabled', { timeout: 4000 });
-    const verifySelection = async () => {
-      const same = await el.evaluate((current, expected) => current === expected, pinned, { timeout: 4000 });
-      if (!same || (testId && await pinned.evaluate(node => node.getAttribute('data-testid')) !== testId)) {
-        throw new Error('CLICK: 定位所指的对象已变化');
-      }
-    };
-    await pressOwnedPoint(page, pinned, route === 'card' ? CARD_CLICK_POINT_SOURCE : ELEMENT_CLICK_POINT_SOURCE, verifySelection, verifyTarget);
-  } finally { await pinned.dispose(); }
 }
 
 /** Replace the located native/contenteditable or EditContext buffer without retrying a dispatched action. */

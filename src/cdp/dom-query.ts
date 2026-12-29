@@ -501,6 +501,8 @@ const CHECK_PATH_COMMAND = `
 /** Body shared by pointer operations that resolve a structural path in the renderer. */
 export const VERIFY_COMMAND_SOURCE = `{
   const subject = el;
+  if (context.node && context.node !== subject) throw new Error('CLICK: 定位所指的对象已变化');
+  context.node = subject;
   ${CLICK_SUBJECT_SOURCE}
   ${CHECK_PATH_COMMAND}
 }`;
@@ -510,7 +512,10 @@ export const COMMAND_GUARD = `(el, exactCaption) => {
   ${DISCLOSURE_SUMMARY_SOURCE}
   ${ELEMENT_NAME_SOURCE}
   const context = { exactCaption };
-  const verify = () => ${VERIFY_COMMAND_SOURCE};
+  const verify = () => {
+    if (!el.isConnected || el.ownerDocument !== document) throw new Error('CLICK: 原点击对象已从页面移除');
+    ${VERIFY_COMMAND_SOURCE}
+  };
   verify();
   return verify;
 }`;
@@ -524,7 +529,6 @@ export function hoverSubjectReader(locator: Locator): string {
       if (!visibleCandidate(frame)) throw new Error('HOVER: 子页面宿主不可见');
     }
     ${VERIFY_COMMAND_SOURCE}
-    context.node = el;
     return el;
   `, { modalScope: true, requireUnique: true, visibleOnly: true, strictIdentity: true, intersectXPath: true });
   return `(() => { const context = {}; return () => ${lookup}; })()`;

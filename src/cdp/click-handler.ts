@@ -102,7 +102,7 @@ export const DISCLOSURE_OWNER = `el => {
 
 /** Find a point owned by the subject, even when its center belongs to a nested action. */
 function ownedClickPointSource(requireCardHandler: boolean): string {
-  return `el => {
+  return `(el, match) => {
   const scope = (${MODAL_SCOPE_SOURCE})(el.ownerDocument);
   scope.require(el);
   // The browser forwards a label click to its associated control, even outside the dialog.
@@ -133,7 +133,10 @@ function ownedClickPointSource(requireCardHandler: boolean): string {
     for (let node = hit; node; node = composedParent(node)) {
       if (node === el) return true;
       // A list may delegate different operations to separately addressable descendants.
-      if (independentAction(node) || Element.prototype.matches.call(node, '[data-testid],[data-action]')) return false;
+      if (independentAction(node) || Element.prototype.matches.call(node, '[data-action]')) return false;
+      // A directly requested caption can carry its own test id and still activate its summary.
+      // Never grant that exception to an adjacent or nested control.
+      if (Element.prototype.matches.call(node, '[data-testid]') && !(node === match && isDisclosureSummary(el))) return false;
     }
     return false;
   };
