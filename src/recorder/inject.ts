@@ -1013,10 +1013,9 @@ function paintRegionSource(confirmFrame = false): string {
     const r = visual.rect;
     if (![r.left, r.top, r.width, r.height].every(Number.isFinite)) return false;
     if (r.right <= 0 || r.bottom <= 0 || r.left >= window.innerWidth || r.top >= window.innerHeight) return false;
-    // Do not replace an application's unrelated element with our private overlay id.
-    if (document.getElementById('__atgHl')) return false;
     const d = document.createElement('div');
-    d.id = '__atgHl';
+    // The name is optional. Alignment and removal both use the owned node reference.
+    if (!document.getElementById('__atgHl')) d.id = '__atgHl';
     d.setAttribute('data-atg-highlight', 'true');
     d.style.position = 'fixed';
     d.style.left = r.left + 'px';
