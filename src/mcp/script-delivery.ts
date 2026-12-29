@@ -3,7 +3,7 @@ import { link, open, readFile, unlink } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { decodeScriptBytes, exportScript, importScript, parseLoadScriptArg } from '../script/io';
-import { validateScript } from '../script/validate';
+import { validateExecutionFields, validateScript } from '../script/validate';
 import type { RunExport } from '../session/run-export';
 import type { Script } from '../types/step';
 import { omitted } from './json-args';
@@ -128,25 +128,31 @@ async function writeDraft(path: string, script: Script) {
 
 export async function exportDraft(args: Args, deps: ScriptDelivery) {
   const fromRun = Object.hasOwn(args, 'runId');
-  if (!fromRun && !Object.hasOwn(args, 'path')) {
-    // A misspelled destination must not cause a potentially sensitive draft to be echoed.
-    if (Object.hasOwn(args, 'script') && Object.keys(args).length !== 1) {
-      throw new Error('仅获取 JSON 时只传 script，另存文件请同时提供 path');
-    }
+  const save = Object.hasOwn(args, 'path');
+  if (!fromRun && !save && !Object.hasOwn(args, 'script')) {
+    // In a legacy flat draft requireRunnable can be user metadata.
     return { json: exportScript(readScriptArg(args)) };
   }
 
-  // Only the explicit tool envelope can authorize a file write. A flat draft may contain metadata.
+  // Reject unknown keys before returning JSON. A misspelled path must not expose the draft.
   const source = fromRun ? 'runId' : 'script';
-  if (!Object.hasOwn(args, source) || Object.keys(args).some(key => key !== source && key !== 'path')) {
-    throw new Error('另存脚本需要 path 和唯一来源，请在 script 和 runId 中选一项');
+  const allowed = fromRun ? ['runId', 'path'] : ['script', 'path', 'requireRunnable'];
+  if (!Object.hasOwn(args, source) || Object.keys(args).some(key => !allowed.includes(key))) {
+    throw new Error('导出脚本需要唯一来源，请传 {script, path?, requireRunnable?} 或 {runId, path}，不能混用');
   }
-  const path = filePath(args.path);
   if (!fromRun) {
-    await writeDraft(path, parseLoadScriptArg(args.script));
+    if (Object.hasOwn(args, 'requireRunnable') && typeof args.requireRunnable !== 'boolean') {
+      throw new Error('requireRunnable 需要布尔值 true 或 false');
+    }
+    const script = parseLoadScriptArg(args.script);
+    if (args.requireRunnable) validateExecutionFields(script);
+    if (!save) return { json: exportScript(script) };
+    const path = filePath(args.path);
+    await writeDraft(path, script);
     return { path };
   }
 
+  const path = filePath(args.path);
   const { runId } = args;
   if (typeof runId !== 'string' || !runId.trim()) throw new Error('runId 需要使用本次运行返回的非空标识');
   if (!deps.exportRun) throw new Error('当前工作台不支持按运行导出');

@@ -248,6 +248,12 @@ export function validateScript(v: unknown): Script {
 /** Entire-tree preflight is shared by CLI, WS and the executor; no action has been dispatched yet. */
 export function validateRunnableScript(v: unknown, fromStepId?: string): Script {
   const script = validateScript(v);
+  validateExecutionFields(script, fromStepId);
+  return script;
+}
+
+/** A decoded draft has already passed validateScript. Check all routes without opening the application. */
+export function validateExecutionFields(script: Script, fromStepId?: string): void {
   let found = fromStepId === undefined;
   const stack = script.steps.map((step, i) => ({ step, path: `steps[${i}]` })).reverse();
   while (stack.length) {
@@ -266,7 +272,12 @@ export function validateRunnableScript(v: unknown, fromStepId?: string): Script 
       switch (s.type) {
         case 'click': case 'fill': case 'select': case 'selectFile': case 'hover':
           if (s.type === 'selectFile' && !p?.files?.length) fail(`${path}.params.files`, `步骤 ${s.id} 缺少测试文件`, s.id);
-          if (!hasLocator(s.locator)) fail(`${path}.locator`, '缺少有效定位', s.id);
+          if (!hasLocator(s.locator)) {
+            const hint = p && Object.hasOwn(p, 'locator')
+              ? '请把 params.locator 移到步骤的 locator 字段，与 params 并列'
+              : '缺少有效定位';
+            fail(`${path}.locator`, hint, s.id);
+          }
           if (s.type === 'fill' && p?.value === undefined) {
             fail(`${path}.params.value`, `步骤 ${s.id} 必须显式提供输入值，空串表示清空`, s.id);
           }
@@ -288,5 +299,4 @@ export function validateRunnableScript(v: unknown, fromStepId?: string): Script 
     for (let i = (s.children?.length ?? 0) - 1; i >= 0; i--) stack.push({ step: s.children![i], path: `${path}.children[${i}]` });
   }
   if (!found) fail('fromStepId', `未找到起点 ${fromStepId}`);
-  return script;
 }

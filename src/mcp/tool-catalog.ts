@@ -53,7 +53,7 @@ const observationLocator = (description: string) => ({
  */
 const SCRIPT_JSON_RULES =
   `步骤 type 是封闭集合，只接受: ${STEP_TYPE_LIST}；不在列表内的一律在导入期拒绝。`
-  + `这是本平台自有的 Script JSON 格式，不是 Playwright API —— 不要写 press/type/dblclick/check/uncheck/tap 这类 Playwright 方法名。`
+  + `用自有 Script JSON，勿写 Playwright 的 press/type/dblclick/check/uncheck/tap。最小稿 {schema:"electron-auto-test/step/v2",app:{name:"示例"},steps:[{id:"open",type:"click",source:"agent",locator:{role:"button",name:"打开"}}]}。动作的 locator 与 params 并列。变化需要时间时用 waitUntil 的 params.assertion 等待，assert 只检查当前状态。`
   + `唯一主界面可省略 target。点击后新建的同源详情子页可用 target:{frameText:"订单 A17"}，填 page.read_text 中持续可见的唯一业务整行，条件和动作分别指定。首次等 5 秒，target 内可加 timeoutMs。`
   + `输入值用 fill，勾选用 click，原生下拉先用 page.read_options，select 步骤的 params.value 填实际值或 params.optionText 填唯一显示标签，等待用 wait/waitUntil。`
   + `选择组用 control.kind="if" 和 control.condition，步骤的 children[0] 对应真，children[1] 对应假，可省略假分支。多步用 sequence 组。不要另写 thenChildren 或 elseChildren。`
@@ -249,11 +249,13 @@ export const TOOL_DEFS: ToolDef[] = [
   {
     name: 'script.export',
     description: '按用户指定位置保存新的 UTF-8 脚本文件，不覆盖已有文件。传 {script,path} 保存手中稿并返回绝对路径 path。'
+      + '交付前用 {script,requireRunnable:true} 检查全部步骤必填字段，可加 path 同时保存。不会执行或验证业务效果。省略开关可保存未完成稿。'
       + '传 {runId,path} 保存当前已结束的整稿及本轮配图，另返回 runId、capturedStepIds、missingStepIds、notRunStepIds 和 noTargetStepIds。'
       + '用 actions.execute_steps 开启 includeProgress 取得 runId。勿为配图重跑。'
       + '只传 {script} 时，把返回的 json 字段原样写入 UTF-8 脚本文件。报告另存，勿包装响应或再次编码。用 script.import({path}) 读回刚保存的文件并核对 steps。' + SCRIPT_JSON_RULES,
     inputSchema: obj({
       script: { type: ['object', 'string'], description: 'Script 对象或 JSON 字符串，与 runId 互斥' },
+      requireRunnable: { type: 'boolean', description: '只和 script 同用，检查每个分支和循环的执行字段' },
       runId: { type: 'string', pattern: '\\S', description: '当前整稿的运行标识，必须同时提供 path' },
       path: { type: 'string', pattern: '\\S', description: 'MCP 所在主机上的新文件路径，包含文件名' },
     }),
