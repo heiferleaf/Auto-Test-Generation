@@ -15,6 +15,16 @@ function exactId(target?: StepTarget): string | undefined {
   return typeof target === 'string' ? target : undefined;
 }
 
+/** IDs are unique after validation. Map iteration also visits children appended during the walk. */
+function indexSteps(steps: readonly Step[]): ReadonlyMap<string, Step> {
+  const index = new Map<string, Step>();
+  for (const step of steps) index.set(step.id, step);
+  for (const step of index.values()) {
+    if (step.children) for (const child of step.children) index.set(child.id, child);
+  }
+  return index;
+}
+
 /** One server owns the operation, progress and terminal evidence for every connected client. */
 export class KernelSession {
   readonly state: SessionSnapshot = { sessionId: randomUUID(), revision: 0, connected: false, targets: [], mode: 'idle' };
@@ -60,13 +70,14 @@ export class KernelSession {
     return withRootRun(this.adapter, async () => {
       const trace = kind === 'script' && receipt === 'trace' ? new StepTrace() : undefined;
       const run: SharedRun = { id: randomUUID(), kind, status: 'running', fromStepId, steps: Object.create(null) };
-      this.state.mode = 'running'; this.state.run = run;
       const shots: Script['shots'] = kind === 'script' ? Object.assign(Object.create(null), script.shots ?? {}) : undefined;
-      if (shots) this.state.script = { ...script, shots };
-      const index = new Map<string, Step>();
+      const draft = shots ? { ...script, shots } : undefined;
+      const index = indexSteps(script.steps);
       const pendingActions = new Map<string, { shot?: string; error?: string }>();
-      const stack = [...script.steps];
-      while (stack.length) { const step = stack.pop()!; index.set(step.id, step); stack.push(...(step.children ?? [])); }
+      // Nothing above this line may replace the last visible run if preparation fails.
+      this.state.mode = 'running';
+      this.state.run = run;
+      if (draft) this.state.script = draft;
       try {
         onAccepted?.(run.id);
         this.publish();
@@ -124,7 +135,9 @@ export class KernelSession {
         run.status = result.ok ? 'passed' : 'failed';
         if (subject?.phase === 'action-acknowledgement') run.status = 'unknown';
         if (result.error) run.error = run.error ? `${result.error}；${run.error}` : result.error;
-        if (!result.ok && result.failedStepId) run.failure = await this.failureScene(script, result.failedStepId, subject);
+        if (!result.ok && result.failedStepId) {
+          run.failure = await this.failureScene(result.failedStepId, index.get(result.failedStepId), subject);
+        }
         // Bind the reply to its own completed run before publishing idle to the next caller.
         if (!receipt || kind !== 'script') return result;
         const progress = { ...run.steps };
@@ -174,10 +187,7 @@ export class KernelSession {
     return opts?.highlight ? this.adapter.captureRunScene(opts, 'required') : this.adapter.captureRunScene(opts);
   }
 
-  private async failureScene(script: Script, stepId: string, subject?: FailureSubject): Promise<NonNullable<SharedRun['failure']>> {
-    const stack = [...script.steps];
-    let step: Step | undefined;
-    while (stack.length) { const candidate = stack.pop()!; if (candidate.id === stepId) { step = candidate; break; } stack.push(...(candidate.children ?? [])); }
+  private async failureScene(stepId: string, step: Step | undefined, subject?: FailureSubject): Promise<NonNullable<SharedRun['failure']>> {
     const confirmed = subject?.stepId === stepId ? subject : undefined;
     const target = confirmed ? confirmed.target : step?.target;
     const id = exactId(target);

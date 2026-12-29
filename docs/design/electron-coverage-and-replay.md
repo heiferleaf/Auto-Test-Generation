@@ -974,6 +974,10 @@ MCP 的内部 WebSocket 连接只消费会话标识、连接信息和当前目�
 
 失败截图、失败区域和说明绑定原运行、步骤、图片和舞台。鼠标移到别的步骤时清除相关说明和图框，移回再恢复。迟到的解码、定位和加载回执不得在不同步骤、已换图或已清空的舞台重复画框。全局失败原因仍可查看。
 
+### 5.121 执行准备与大组
+
+按已验证的步骤 ID 单次建立查找表，接纳运行前完成准备。遍历时不依赖函数参数个数上限。进度和失败定位共用索引，执行准备为 O(n) 时间与 O(n) 空间，查表均摊 O(1)。准备失败不得发布开始、冲掉旧结果或锁住会话，已接纳之后的异常仍经统一终态处理。
+
 ## 6 外部依据
 
 - [HTML 标签激活](https://html.spec.whatwg.org/multipage/forms.html#the-label-element)与[表单提交配置](https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#attr-fs-action)用于核对真实接收方、提交覆盖项及最终地址。
