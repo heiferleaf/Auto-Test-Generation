@@ -18,8 +18,8 @@ import { Recorder, type InteractionEvent, type RecordingUpdate, sameRecordingFil
 import { isIncompleteRecording } from '../session/recording-status';
 import { checkedRecording } from '../session/recording-status';
 import { formatCoverage } from '../recorder/coverage';
-import { ScriptEditor, isAtomicGroup } from '../editor/editor';
-import { findStep, flattenSteps } from '../script/edit';
+import { ScriptEditor, isAtomicGroup, wrapEditorSelection } from '../editor/editor';
+import { findStep, flattenSteps, unpackSelection } from '../script/edit';
 import { parseShotsMap, readScriptText, shotToBase64, shotToDataUrl } from '../script/io';
 import { StepImageRequests } from './step-image-requests';
 import { reopenWorkbench, type WorkbenchIdentity } from './workbench-reconnect';
@@ -643,11 +643,7 @@ export class UiShell {
         break;
       case 'wrap-sequence': {
         const ids = this.packOverlayIds();
-        if (ids.length >= 2) {
-          this.selectedIds = new Set(ids);
-          this.packMenuIds = undefined;
-          this.wrapSelection('sequence');
-        }
+        if (ids.length >= 2) this.wrapSelection('sequence', ids);
         break;
       }
       case 'edit': {
@@ -657,9 +653,12 @@ export class UiShell {
       }
       case 'unpack': {
         const id = el.getAttribute('data-step-id') ?? this.selectedStepId ?? [...this.selectedIds][0] ?? '';
-        const step = id ? this.findStep(id) : undefined;
-        if (id && step && !isAtomicGroup(step)) {
-          this.script = ScriptEditor.unpack(this.script, id);
+        if (!id) break;
+        const result = unpackSelection(this.script, id);
+        if (result === 'branch') {
+          this.syncBanner('不能直接拆开选择组的真假分支。请在分支内选择要拆开的组。');
+        } else if (typeof result !== 'string') {
+          this.script = result;
           this.render();
         }
         break;
@@ -680,11 +679,7 @@ export class UiShell {
       }
       case 'pack-choice': {
         const kind = (el.getAttribute('data-pack-choice') ?? el.getAttribute('data-pack-kind')) as 'sequence' | 'if' | 'while' | null;
-        if (kind && this.packMenuIds?.length) {
-          this.selectedIds = new Set(this.packMenuIds);
-          this.packMenuIds = undefined;
-          this.wrapSelection(kind);
-        }
+        if (kind && this.packMenuIds?.length) this.wrapSelection(kind, this.packMenuIds);
         break;
       }
       case 'import': {
@@ -1297,13 +1292,15 @@ export class UiShell {
     else this.render();
   }
 
-  private syncBanner(): void {
+  /** 选区错误只提示到下一次重绘，重选后仍保留原有的运行或连接提示。 */
+  private syncBanner(selectionError?: string): void {
     const old = this.mount.querySelector<HTMLElement>('[data-banner]');
-    if (!this.bannerText) { old?.remove(); return; }
+    const text = selectionError ?? this.bannerText;
+    if (!text) { old?.remove(); return; }
     const bar = old ?? document.createElement('div');
-    bar.className = 'ui-shell-banner' + (this.bannerDemo ? ' banner--demo' : '');
+    bar.className = 'ui-shell-banner' + (!selectionError && this.bannerDemo ? ' banner--demo' : '');
     bar.dataset.banner = 'true';
-    bar.textContent = this.bannerText;
+    bar.textContent = text;
     if (!old) this.mount.querySelector('[data-app-field]')?.after(bar);
   }
 
@@ -2047,7 +2044,7 @@ export class UiShell {
       this.render();
       return;
     }
-    this.wrapSelection(kind);
+    this.wrapSelection(kind, ids);
   }
 
   private selectedIdsForGroup(): string[] {
@@ -2057,16 +2054,16 @@ export class UiShell {
   }
 
   /** 把当前多选的步骤整体包成控制流组（spec §2.5）。空选集不操作（边界安全）。 */
-  private wrapSelection(kind: 'sequence' | 'if' | 'while', typedName?: string): void {
-    const ids = this.selectedIdsForGroup();
-    if (ids.length === 0) return;
-    const name = (typedName ?? defaultGroupName(kind)).trim() || defaultGroupName(kind);
-    const groupId = `grp-${kind}-${Date.now().toString(36)}-${ids.length}`;
-    this.script = ScriptEditor.wrap(this.script, ids, kind, groupId);
-    this.script = ScriptEditor.renameGroup(this.script, groupId, name);
-    this.selectedStepId = groupId;
-    this.selectedIds.clear();
-    if (this.selectedStepId) this.selectedIds.add(this.selectedStepId);
+  private wrapSelection(kind: 'sequence' | 'if' | 'while', ids: string[]): void {
+    const result = wrapEditorSelection(this.script, ids, kind, { name: defaultGroupName(kind) });
+    if (typeof result === 'string') {
+      if (result === 'branch') this.syncBanner('不能直接打包选择组的真假分支。请选择分支内的步骤或整个选择组。');
+      if (result === 'scope') this.syncBanner('不能跨分支、循环或带结束校验的组打包。请在同一执行范围内重选。');
+      return;
+    }
+    this.script = result.script;
+    this.selectedStepId = result.groupId;
+    this.selectedIds = new Set([result.groupId]);
     this.packMenuIds = undefined;
     this.detailOpen = kind !== 'sequence';
     this.cfgPrimary = true;

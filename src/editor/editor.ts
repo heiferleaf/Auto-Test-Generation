@@ -3,9 +3,9 @@
 // 便于撤销/重做，也契合 M5 Agent 改写脚本"生成新脚本"的语义）。
 // 导入/导出校验复用 src/script/io.ts（单一真相源，避免重复 schema 检查逻辑）。
 
-import type { Script, Step } from '../types/step';
+import type { ControlKind, Script, Step } from '../types/step';
 import { isLeafStep } from '../types/step';
-import { findStep, flattenSteps, removeFromTree, removeSubtree, tryUnwrap } from '../script/edit';
+import { findStep, flattenSteps, groupSelection, removeFromTree, removeSubtree, tryUnwrap } from '../script/edit';
 import { importScript, exportScript } from '../script/io';
 
 /** 原子顺序组：一步一组、没有可提升的 children。这种节点不能拆包。 */
@@ -37,6 +37,30 @@ function groupBody(group: Step): Step[] {
     }];
   }
   return group.children ?? [];
+}
+
+/** 工作台在同一次编辑中指定组名、取得选中标识或拒绝原因。 */
+export function wrapEditorSelection(
+  script: Script, ids: string[], kind: ControlKind, options: { groupId?: string; name?: string } = {},
+) {
+  if (kind !== 'sequence' && kind !== 'if' && kind !== 'while') throw new Error('wrap: 仅支持 sequence/if/while 包组');
+  return groupSelection(script, ids, (picked, availableId) => {
+    if (options.groupId !== undefined && !options.groupId.trim()) return undefined;
+    const base = options.groupId ?? `grp-${kind}-${Date.now().toString(36)}-${picked.length}`;
+    const id = availableId(base, kind === 'if' ? '-seq' : undefined);
+    // 显式指定的标识可能被后续编辑引用，不能擅自换成其他值。
+    if (options.groupId !== undefined && id !== options.groupId) return undefined;
+    const name = options.name ?? `组 ${picked.length}`;
+    if (kind === 'if') {
+      const body: Step = {
+        id: `${id}-seq`, type: 'wait', source: 'manual',
+        control: { kind: 'sequence' }, children: picked,
+      };
+      return { id, type: 'assert', source: 'manual', control: { kind, name }, children: [body] };
+    }
+    const control = kind === 'while' ? { kind, loopCount: 1, name } : { kind, name };
+    return { id, type: 'wait', source: 'manual', control, children: picked };
+  });
 }
 
 export class ScriptEditor {
@@ -113,68 +137,11 @@ export class ScriptEditor {
    *   - if：children[0] = 含选中步骤的顺序组（True）；Else 默认不创建。
    *     **不得**把 N 叶直接塞进 children 当「第 1 条 then、第 2 条 else、其余丢弃」
    *     （spec §2.5 反复强调的最危险缺陷：图与真实执行相反）。
-   * 空集合或不含合法 id 时原样返回。
+   * 空集合、不含合法 id 或越过执行范围时原样返回。
    */
-  static wrap(script: Script, ids: string[], kind: 'sequence' | 'if' | 'while', groupId?: string): Script {
-    if (kind !== 'sequence' && kind !== 'if' && kind !== 'while') throw new Error('wrap: 仅支持 sequence/if/while 包组');
-    if (ids.length === 0) return script;
-
-    const idSet = new Set(ids);
-    // 按原树顺序收集被选中的步骤（深度优先展平后过滤，保留相对序）。
-    const picked: Step[] = ScriptEditor.flatten(script).filter((s) => idSet.has(s.id));
-    if (picked.length === 0) return script;
-
-    const dropPicked = (steps: Step[]): Step[] =>
-      steps
-        .filter((s) => !idSet.has(s.id))
-        .map((s) => (s.children ? { ...s, children: dropPicked(s.children) } : s));
-
-    const gid = groupId ?? `grp-${kind}-${Date.now().toString(36)}-${picked.length}`;
-    const seqBody: Step = {
-      id: `${gid}-seq`,
-      type: 'wait', source: 'manual',
-      control: { kind: 'sequence' },
-      children: picked,
-    };
-    let group: Step;
-    if (kind === 'if') {
-      group = {
-        id: gid, type: 'assert', source: 'manual',
-        control: { kind: 'if', name: `组 ${picked.length}` }, children: [seqBody],
-      };
-    } else if (kind === 'while') {
-      group = {
-        id: gid, type: 'wait', source: 'manual',
-        control: { kind: 'while', loopCount: 1, name: `组 ${picked.length}` }, children: picked,
-      };
-    } else {
-      group = {
-        id: gid, type: 'wait', source: 'manual',
-        control: { kind: 'sequence', name: `组 ${picked.length}` }, children: picked,
-      };
-    }
-
-    // 新组插在「第一个被选中兄弟」的原位，不得挪到整棵 CFG 的第一步。
-    const insertHere = (steps: Step[]): Step[] => {
-      const hasDirect = steps.some((s) => idSet.has(s.id));
-      if (hasDirect) {
-        const out: Step[] = [];
-        let placed = false;
-        for (const s of steps) {
-          if (idSet.has(s.id)) {
-            if (!placed) {
-              out.push(group);
-              placed = true;
-            }
-            continue;
-          }
-          out.push(s.children ? { ...s, children: dropPicked(s.children) } : s);
-        }
-        return out;
-      }
-      return steps.map((s) => (s.children ? { ...s, children: insertHere(s.children) } : s));
-    };
-    return { ...script, steps: insertHere(script.steps) };
+  static wrap(script: Script, ids: string[], kind: ControlKind, groupId?: string): Script {
+    const result = wrapEditorSelection(script, ids, kind, { groupId });
+    return typeof result === 'string' ? script : result.script;
   }
 
   /**

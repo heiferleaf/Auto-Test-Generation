@@ -136,108 +136,126 @@ export function moveStep(script: Script, stepId: string, toIndex: number): Scrip
   return { ...script, steps: base };
 }
 
-/**
- * 不可变 wrap：把选中步骤包成一个控制流组。
- * children 按原树**前序遍历顺序**排列（符合「框选一段→打包」预期，跨父组也成立）。
- * 新组替换这些步骤在原树中的第一个出现位置（其余选中项从原父级摘除）。
- * - sequence：children = 选中步骤。
- * - while：children = 选中步骤，loopCount 默认 1。
- * - if：children = [then 顺序组(含选中步骤), else 空顺序组]。
- * 找不到任何选中 id 抛错。
- */
+type AvailableId = (base: string, childSuffix?: string) => string;
+
+/** 先核对整份选区，再由入口生成组名和标识。只复制包含选中子树的祖先。 */
+export function groupSelection(
+  script: Script, ids: string[], makeGroup: (picked: Step[], availableId: AvailableId) => Step | undefined,
+): { script: Script; groupId: string } | 'missing' | 'branch' | 'scope' | 'id' {
+  if (!ids.length) return 'missing';
+  const selected = new Set(ids);
+  const used = new Set(Object.keys(script.shots ?? {}));
+  const picked: Step[] = [];
+  const affected = new Set<Step[]>();
+  let firstScope: Step | undefined;
+
+  // 普通顺序组继承外层范围。分支、循环和带结束校验的组各自划定新的范围。
+  const collect = (steps: Step[], scope?: Step, branches = false, covered = false): 'branch' | 'scope' | undefined => {
+    const before = picked.length;
+    for (const step of steps) {
+      // 选中整组后，后代只登记标识，避免新组与它们或已有配图重名。
+      used.add(step.id);
+      const pick = !covered && selected.has(step.id);
+      if (pick) {
+        if (branches) return 'branch';
+        if (picked.length && scope !== firstScope) return 'scope';
+        firstScope = scope;
+        picked.push(step);
+      }
+      if (!step.children?.length) continue;
+      const boundary = branches || step.control?.kind === 'while' || step.expect;
+      const conflict = collect(step.children, boundary ? step : scope, step.control?.kind === 'if', covered || pick);
+      if (conflict) return conflict;
+    }
+    if (picked.length !== before) affected.add(steps);
+  };
+  const conflict = collect(script.steps);
+  if (conflict) return conflict;
+  if (!picked.length) return 'missing';
+
+  // 同一毫秒可能连续生成同类组。组标识与由它派生的分支标识必须同时可用。
+  const availableId: AvailableId = (base, childSuffix) => {
+    let id = base;
+    let suffix = 1;
+    while (used.has(id) || (childSuffix && used.has(id + childSuffix))) id = `${base}-${suffix++}`;
+    return id;
+  };
+  const group = makeGroup(picked, availableId);
+  if (!group) return 'id';
+  const replace = (steps: Step[]): Step[] => {
+    const out: Step[] = [];
+    for (const step of steps) {
+      if (selected.has(step.id)) {
+        if (step === picked[0]) out.push(group);
+        continue;
+      }
+      out.push(step.children && affected.has(step.children) ? { ...step, children: replace(step.children) } : step);
+    }
+    return out;
+  };
+  return { script: { ...script, steps: replace(script.steps) }, groupId: group.id };
+}
+
+/** 按原树前序原位编组。脚本入口的选择组同时创建空 Else，工作台可稍后添加。 */
 export function wrap(script: Script, stepIds: string[], kind: ControlKind): Script {
   if (!(kind === 'sequence' || kind === 'if' || kind === 'while')) {
     throw new Error(`wrap: 不支持的 kind: ${String(kind)}`);
   }
   if (stepIds.length === 0) throw new Error('wrap: stepIds 为空');
-  const idSet = new Set(stepIds);
-  // 前序遍历收集，保持原树相对序。
-  const picked = flattenSteps(script.steps).filter((s) => idSet.has(s.id));
-  if (picked.length === 0) throw new Error(`step not found: ${stepIds.join(', ')}`);
-
-  const groupId = genId('grp');
-  let group: Step;
-  if (kind === 'if') {
-    const thenId = genId('then');
-    const elseId = genId('else');
-    group = {
-      id: groupId,
-      type: 'assert',
-      source: 'manual',
-      control: { kind: 'if', name: `选择组 ${picked.length}` },
-      children: [
-        { id: thenId, type: 'wait', source: 'manual', control: { kind: 'sequence' }, children: picked },
-        { id: elseId, type: 'wait', source: 'manual', control: { kind: 'sequence' }, children: [] },
-      ],
-    };
-  } else if (kind === 'while') {
-    group = {
-      id: groupId,
-      type: 'wait',
-      source: 'manual',
-      control: { kind: 'while', loopCount: 1, name: `循环组 ${picked.length}` },
-      children: picked,
-    };
-  } else {
-    group = {
-      id: groupId,
-      type: 'wait',
-      source: 'manual',
-      control: { kind: 'sequence', name: `顺序组 ${picked.length}` },
-      children: picked,
-    };
-  }
-
-  // 计算第一个被选中步骤所在的兄弟列表位置，作为新组插入点。
-  let insertAt = -1;
-  const locate = (steps: Step[], idx: number): void => {
-    if (insertAt !== -1) return;
-    for (let i = 0; i < steps.length; i++) {
-      if (idSet.has(steps[i].id)) {
-        insertAt = idx + i;
-        return;
-      }
-      const kids = steps[i].children;
-      if (kids) locate(kids, 0);
+  const result = groupSelection(script, stepIds, (picked, availableId) => {
+    const id = availableId(genId('grp'));
+    if (kind === 'if') {
+      return {
+        id, type: 'assert', source: 'manual',
+        control: { kind, name: `选择组 ${picked.length}` },
+        children: [
+          { id: availableId(genId('then')), type: 'wait', source: 'manual', control: { kind: 'sequence' }, children: picked },
+          { id: availableId(genId('else')), type: 'wait', source: 'manual', control: { kind: 'sequence' }, children: [] },
+        ],
+      };
     }
-  };
-  locate(script.steps, 0);
-
-  // 从原树（任意深度）摘除所有选中项，再在插入点放入新组。
-  const without = (steps: Step[]): Step[] =>
-    steps
-      .filter((s) => !idSet.has(s.id))
-      .map((s) => (s.children ? { ...s, children: without(s.children) } : s));
-  const base = without(script.steps);
-  if (insertAt < 0 || insertAt > base.length) insertAt = base.length;
-  base.splice(insertAt, 0, group);
-  return { ...script, steps: base };
+    const control = kind === 'while'
+      ? { kind, loopCount: 1, name: `循环组 ${picked.length}` }
+      : { kind, name: `顺序组 ${picked.length}` };
+    return { id, type: 'wait', source: 'manual', control, children: picked };
+  });
+  if (result === 'missing') throw new Error(`step not found: ${stepIds.join(', ')}`);
+  if (result === 'branch') throw new Error('wrap: 不能直接打包选择组的真假分支');
+  if (result === 'scope') throw new Error('wrap: 不能跨分支、循环或带结束校验的组打包');
+  if (result === 'id') throw new Error('wrap: 组标识已被占用');
+  return result.script;
 }
 
-/** 只复制目标到根的路径。undefined 表示未找到，两个入口各自处理。 */
-export function tryUnwrap(script: Script, groupId: string): Script | undefined {
-  const lift = (steps: Step[], parent?: Step): Step[] | undefined => {
+/** 只复制目标到根的路径，保留不能拆组的原因供工作台提示。 */
+export function unpackSelection(script: Script, groupId: string): Script | 'branch' | 'empty' | 'missing' {
+  const lift = (steps: Step[], parent?: Step): Step[] | 'branch' | 'empty' | 'missing' => {
     for (let i = 0; i < steps.length; i++) {
       const step = steps[i];
       if (step.id === groupId) {
         // 选择组的两个固定位置代表真假分支。直接摊开会把动作放到另一个条件下。
-        if (parent?.control?.kind === 'if' || !step.children?.length) return steps;
+        if (parent?.control?.kind === 'if') return 'branch';
+        if (!step.children?.length) return 'empty';
         // 传数组给 concat，避免把大型分组展开成数万个函数参数。
         return steps.slice(0, i).concat(step.children, steps.slice(i + 1));
       }
       if (!step.children?.length) continue;
       const children = lift(step.children, step);
-      if (!children) continue;
-      if (children === step.children) return steps;
+      if (children === 'missing') continue;
+      if (typeof children === 'string') return children;
       const updated = steps.slice();
       updated[i] = { ...step, children };
       return updated;
     }
-    return undefined;
+    return 'missing';
   };
   const steps = lift(script.steps);
-  if (!steps) return undefined;
-  return steps === script.steps ? script : { ...script, steps };
+  return typeof steps === 'string' ? steps : { ...script, steps };
+}
+
+export function tryUnwrap(script: Script, groupId: string): Script | undefined {
+  const result = unpackSelection(script, groupId);
+  if (result === 'missing') return undefined;
+  return typeof result === 'string' ? script : result;
 }
 
 export function unwrap(script: Script, groupId: string): Script {
