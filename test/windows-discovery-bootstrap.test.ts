@@ -3,7 +3,8 @@ import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:chil
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import {
-  lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, symlinkSync, unlinkSync, writeFileSync,
+  constants, copyFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, symlinkSync,
+  unlinkSync, writeFileSync,
 } from 'node:fs';
 import { createServer, type AddressInfo } from 'node:net';
 import { dirname, join, relative } from 'node:path';
@@ -487,6 +488,7 @@ describe.runIf(process.platform === 'win32')('UC-01 registered entry and differe
   }), 30000);
 
   it('requires three matching nonempty fields for a release inferred from version metadata (§5.93)', withFixture(async () => {
+    const release = readFileSync(executable);
     const decoys = [
       { ...identity, product: product + ' Plus' }, { ...identity, publisher: publisher + ' Two' },
       { ...identity, description: description + ' Preview' }, { ...identity, publisher: '' },
@@ -500,9 +502,14 @@ describe.runIf(process.platform === 'win32')('UC-01 registered entry and differe
     // directory would also pass the negative half without checking identity.
     await drain(scope());
     scope();
+    // Each path already has a cleanup hook. Give it a separate copy of the
+    // suite's verified release, including its embedded asInvoker manifest.
     for (const path of paths) {
       unlinkSync(path);
-      compile(path);
+      expect(lstatSync(path, { throwIfNoEntry: false }), path + ' found a stale target').toBeUndefined();
+      copyFileSync(executable, path, constants.COPYFILE_EXCL);
+      expect(lstatSync(path).isFile(), path).toBe(true);
+      expect(readFileSync(path).equals(release), path + ' release copy').toBe(true);
     }
     const ports = await startGroup(...paths);
     const verified = await discover();
