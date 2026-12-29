@@ -1,6 +1,6 @@
 import type { InteractionEvent } from '../recorder/recorder';
 import type { Script } from '../types/step';
-import type { TargetInfo, VisualRect } from '../cdp/adapter';
+import type { TargetInfo, VisualRect } from '../cdp/contracts';
 import type { RunProgress, RunResult } from '../types/run';
 
 export type SharedRun = {

@@ -7,7 +7,7 @@
 
 import type { UiKernel, PlaybackResult, StepShotPlan } from './shell';
 import type { Script, Locator } from '../types/step';
-import type { ConnectOptions, VisualRect, TargetInfo, SerializedNode, SelectOptions } from '../cdp/adapter';
+import type { ConnectOptions, VisualRect, TargetInfo, SerializedNode, SelectOptions } from '../cdp/contracts';
 import type { InteractionEvent } from '../recorder/recorder';
 import type { RecordingCoverage } from '../recorder/coverage';
 import { RpcClient, type RpcOptions } from '../transport/rpc-client';

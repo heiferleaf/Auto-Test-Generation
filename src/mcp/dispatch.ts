@@ -2,12 +2,12 @@
 // 每个 case 入口 `args = args ?? {}`；targetId 的 null 当缺省。
 
 import { randomUUID } from 'node:crypto';
-import type { CdpAdapter, ScreenshotOptions, TargetInfo } from '../cdp/adapter';
+import type { CdpAdapter, ScreenshotOptions, TargetInfo } from '../cdp/contracts';
 import { appName, type AppMatches } from './app-discovery';
 import { restoreTargetWindow } from '../cdp/window-restore';
 import { readTargetOptions } from '../cdp/option-observation';
 import { readTargetText } from '../cdp/text-observation';
-import { readTargetSnapshot } from '../cdp/adapter';
+import { readTargetSnapshot } from '../cdp/target-snapshot';
 import type { Assertion, Locator, Script, Step, StepType } from '../types/step';
 import type { RunProgress, RunResult, RunResultWithProgress, RunResultWithTrace } from '../types/run';
 import { StepTrace } from '../session/step-trace';

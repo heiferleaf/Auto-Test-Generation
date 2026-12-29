@@ -1,7 +1,7 @@
 // 步骤执行器（M1-C）：按 Script.steps 顺序驱动 CdpAdapter 执行操作与断言。
 // 设计依据：docs/design/design.md §6；错误需带 stepId，便于 CLI 输出结构化错误（§8-5）。
 
-import type { CdpAdapter } from '../cdp/adapter';
+import type { CdpAdapter } from '../cdp/contracts';
 import { ClickTargetError, UnconfirmedActionError } from '../cdp/action-outcome';
 import type { Assertion, Script, Step, Locator } from '../types/step';
 import { isLeafStep, isPureTimer, needsOriginalScene } from '../types/step';

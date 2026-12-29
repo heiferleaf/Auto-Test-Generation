@@ -10,7 +10,7 @@ import { randomUUID } from 'node:crypto';
 import { actionReceipt, MissingReplyError, UnconfirmedActionError } from './action-outcome';
 import WebSocket from 'ws';
 import type { TargetType } from './targets';
-import type { SerializedNode } from './adapter';
+import type { SerializedNode } from './contracts';
 import type { Page, Frame, JSHandle } from 'playwright';
 import { asPlaywrightExpression } from '../recorder/inject';
 import { expressionRequest, expressionResult, readPageExpression } from './expression-read';

@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { isAbsolute, relative, resolve } from 'node:path';
 import { DEFAULT_SCREENSHOT_BASELINE, isValidBaselineName } from '../script/baseline-name';
-import type { CdpAdapter, VisualCapable } from '../cdp/adapter';
+import type { CdpAdapter, VisualCapable } from '../cdp/contracts';
 import type { Assertion } from '../types/step';
 import { decodePng, equalPngSamples, MAX_ENCODED_BYTES } from './png-decoder';
 

@@ -3,7 +3,7 @@
 
 import WebSocket from 'ws';
 import type { Script } from '../types/step';
-import { parseLoadScriptArg } from '../ui/bridge-server';
+import { parseLoadScriptArg } from '../script/io';
 
 export function httpToKernelWs(httpUrl: string): string {
   const u = new URL(httpUrl);

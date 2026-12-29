@@ -1,5 +1,5 @@
-import type { CdpAdapter, ConnectOptions, TargetInfo, ScreenshotOptions, SelectOptions, CdpConnectionState, VisualCapable, VisualRect } from '../cdp/adapter';
-import { DEFAULT_CDP_PORT } from '../cdp/adapter';
+import type { CdpAdapter, ConnectOptions, TargetInfo, ScreenshotOptions, SelectOptions, CdpConnectionState, VisualCapable, VisualRect } from '../cdp/contracts';
+import { DEFAULT_CDP_PORT } from '../cdp/contracts';
 import { chooseFreePort } from '../cdp/launch-process';
 import type { RestoreWindowRequest, WindowState } from '../cdp/window-restore';
 import type { OptionsRequest, OptionsPage } from '../cdp/option-observation';

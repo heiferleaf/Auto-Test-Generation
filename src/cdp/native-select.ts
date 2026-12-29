@@ -1,5 +1,5 @@
 import { validTextLocator, type Locator } from '../types/step';
-import type { SelectOptions } from './adapter';
+import type { SelectOptions } from './contracts';
 import { elementOperationSource } from './dom-query';
 import { OPTION_POINTS, OPTION_ROWS } from './option-observation';
 

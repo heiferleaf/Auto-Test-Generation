@@ -8,7 +8,9 @@
 import { WebSocketServer, type WebSocket } from 'ws';
 import { randomUUID } from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
-import { CdpError, PlaywrightCdpAdapter, readTargetSnapshot } from '../cdp/adapter';
+import { PlaywrightCdpAdapter } from '../cdp/adapter';
+import { CdpError, DEFAULT_CDP_PORT } from '../cdp/contracts';
+import { readTargetSnapshot } from '../cdp/target-snapshot';
 import { runAssertion } from '../executor/assert';
 import { SCRIPT_CAPABILITIES } from '../script/capabilities';
 import { restoreTargetWindow } from '../cdp/window-restore';
@@ -19,7 +21,7 @@ import type { SessionSnapshot, SharedRun } from '../session/shared-state';
 import { WORKBENCH_MESSAGE_BYTES } from '../session/transfer-limit';
 import type { Script, Locator } from '../types/step';
 import { validateScript, validateRunnableScript } from '../script/validate';
-import { importScript as loadScriptJson } from '../script/io';
+import { parseLoadScriptArg } from '../script/io';
 import { KernelSession } from '../session/kernel-session';
 import { exportRun } from '../session/run-export';
 import { RecordingBridge } from './recording-bridge';
@@ -52,23 +54,10 @@ export function sanitizeArgs(args: unknown[]): unknown[] {
   return (args ?? []).map((a) => (a === null ? undefined : a));
 }
 
-const describeValue = (v: unknown): string => v === null ? 'null' : typeof v;
+export { parseLoadScriptArg };
 
 // Share the same whole-script preflight as CLI and direct executor entry.
 export const assertRunnableScript = validateRunnableScript;
-
-/**
- * 解析 loadScript 入参（对象或 JSON 字符串）。
- * 跨 WS 的 null 还原成 {} 后再走 importScript，缺 schema 会明确失败，不会推进 UI。
- */
-export function parseLoadScriptArg(raw: unknown): Script {
-  const v = raw ?? {};
-  if (typeof v === 'string') return loadScriptJson(v);
-  if (typeof v !== 'object') {
-    throw new Error(`loadScript 需要 script 对象或 JSON 字符串（实际: ${describeValue(raw)}）`);
-  }
-  return validateScript(v);
-}
 
 /** 桥端所需的 adapter 能力（DIP：桥只依赖此抽象，不绑定 Playwright 实现）。 */
 export type BridgeAdapter = KernelAdapter;
@@ -113,7 +102,7 @@ function playbackOptions(raw: unknown): {
  */
 export function attachKernelBridge(
   server: import('node:http').Server,
-  port = 9222,
+  port: number = DEFAULT_CDP_PORT,
   // 直接赋值（不用 as unknown as 强转）：若将来 BridgeAdapter 收窄而
   // PlaywrightCdpAdapter 未跟上，此处会**编译期报错**，而非被强转静默掩盖。
   adapter: BridgeAdapter = new PlaywrightCdpAdapter(),
@@ -231,7 +220,7 @@ export function attachKernelBridge(
           }
           if (recording.active) throw new Error('SESSION_BUSY: 录制期间不能切换应用连接');
           // The standard default stays implicit, allowing the adapter to discover the actual endpoint.
-          await adapter.connect(opts.port === undefined && port !== 9222 ? { ...opts, port } : opts);
+          await adapter.connect(opts.port === undefined && port !== DEFAULT_CDP_PORT ? { ...opts, port } : opts);
           session.state.connected = true; session.publish();
           send({ id: req.id, ok: true, result: undefined });
           return;

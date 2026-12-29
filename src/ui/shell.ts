@@ -9,7 +9,7 @@
 //
 // 设计依据：docs/plan/plan.md §M3.3；docs/test/visual-overlay-ui.md（UI 规格）。
 
-import type { CdpAdapter, VisualCapable, Recordable, ConnectOptions, Locator, VisualRect } from '../cdp/adapter';
+import type { CdpAdapter, VisualCapable, Recordable, ConnectOptions, Locator, VisualRect } from '../cdp/contracts';
 import type {
   Script, Step, StepType, Assertion, AssertionKind,
   StepRunStatus, StepProgressEvent,

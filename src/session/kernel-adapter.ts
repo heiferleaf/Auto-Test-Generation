@@ -1,5 +1,5 @@
 import type { InteractionEvent } from '../recorder/recorder';
-import type { CdpAdapter, TargetInfo, VisualRect } from '../cdp/adapter';
+import type { CdpAdapter, TargetInfo, VisualRect } from '../cdp/contracts';
 import type { Locator, Script } from '../types/step';
 import type { StepProgress } from '../executor/executor';
 import type { RunResult } from '../types/run';

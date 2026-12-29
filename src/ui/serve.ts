@@ -12,11 +12,12 @@ import { fileURLToPath } from 'node:url';
 import { dirname, join, normalize } from 'node:path';
 import * as esbuild from 'esbuild';
 import { attachKernelBridge } from './bridge-server';
+import { DEFAULT_CDP_PORT } from '../cdp/contracts';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const UI_DIR = __dirname; // 本文件位于 src/ui/，index.html 与 app.ts 同目录
 const PORT = Number(process.env.UI_PORT ?? 5173);
-const CDP_PORT = Number(process.env.CDP_PORT ?? 9222);
+const CDP_PORT = Number(process.env.CDP_PORT ?? DEFAULT_CDP_PORT);
 
 async function transformApp(): Promise<string> {
   // bundle：把 app.ts 及其依赖（shell.ts 等）打包成单一 ESM，浏览器无需逐个请求 .ts。

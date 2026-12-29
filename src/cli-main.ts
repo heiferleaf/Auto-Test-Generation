@@ -7,7 +7,8 @@
 
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { dirname, parse } from 'node:path';
-import { PlaywrightCdpAdapter, CdpError } from './cdp/adapter';
+import { PlaywrightCdpAdapter } from './cdp/adapter';
+import { CdpError, DEFAULT_CDP_PORT } from './cdp/contracts';
 import { runCli } from './cli';
 import { parseScriptJson } from './script/io';
 import { ScriptError } from './script/validate';
@@ -34,13 +35,13 @@ function parseArgs(argv: string[]): {
     out?: string;
     auto: boolean;
     waitMs: number;
-  } = { mode: 'replay' as Mode, port: 9222, auto: false, waitMs: 3000 };
+  } = { mode: 'replay' as Mode, port: DEFAULT_CDP_PORT, auto: false, waitMs: 3000 };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === 'record') out.mode = 'record';
     else if (a === 'replay') out.mode = 'replay';
     else if (a === '--app') out.app = argv[++i];
-    else if (a === '--port') out.port = Number(argv[++i] ?? 9222);
+    else if (a === '--port') out.port = Number(argv[++i] ?? DEFAULT_CDP_PORT);
     else if (a === '--script') out.script = argv[++i];
     else if (a === '--out') out.out = argv[++i];
     else if (a === '--auto') out.auto = true;

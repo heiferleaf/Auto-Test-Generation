@@ -4,7 +4,7 @@
 // 同时偿还 M1 占位债：visible/titleIs/urlMatches/expr 真实判定，消除"假绿"。
 
 import { stepTargetVerifier } from '../session/run-context';
-import type { CdpAdapter, VisualCapable } from '../cdp/adapter';
+import type { CdpAdapter, VisualCapable } from '../cdp/contracts';
 import type { Assertion, AssertionKind, Locator } from '../types/step';
 import { judgeOf, UnavailableVisionResult, type AssertionContext as JudgeContext, type VisionJudgeResult } from '../vision/judge';
 import { createOpenAICompatibleJudge } from '../vision/openai-compatible';

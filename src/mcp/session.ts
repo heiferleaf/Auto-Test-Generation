@@ -13,7 +13,7 @@ import { RpcClient, type RpcSocket } from '../transport/rpc-client';
 import { WORKBENCH_MESSAGE_BYTES } from '../session/transfer-limit';
 import { WorkbenchAdapter } from './workbench-adapter';
 import { httpToKernelWs } from './bridge-rpc';
-import { parseLoadScriptArg } from '../ui/bridge-server';
+import { parseLoadScriptArg } from '../script/io';
 import type { McpDeps } from './dispatch';
 
 const here = dirname(fileURLToPath(import.meta.url));

@@ -2,7 +2,7 @@
 // 仅承载"调用转发"，不含控制流（控制流在 executor.ts）。
 // OCP 重构（M1.5）：以策略注册表取代 switch，新增动作类型只需追加一项，executor 不变。
 
-import type { CdpAdapter } from '../cdp/adapter';
+import type { CdpAdapter } from '../cdp/contracts';
 import type { Step, Locator, StepType } from '../types/step';
 import { DEFAULT_WAIT_UNTIL_TIMEOUT_MS } from '../types/step';
 import { runAssertion } from './assert';

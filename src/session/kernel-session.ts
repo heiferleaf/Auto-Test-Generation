@@ -1,7 +1,7 @@
 import { StepTrace } from './step-trace';
 import { randomUUID } from 'node:crypto';
 import type { KernelAdapter, RunSceneOptions } from './kernel-adapter';
-import { CdpError } from '../cdp/adapter';
+import { CdpError } from '../cdp/contracts';
 import type { Script, Step, StepTarget } from '../types/step';
 import type { SessionSnapshot, SharedRun } from './shared-state';
 import { assertIdle, SessionBusyError } from './activity';

@@ -11,7 +11,7 @@
 //   显式 ?demo=1 用模拟内核。?preview=1 只打开脚本查看器，不创建执行内核。
 
 import { UiShell, type UiKernel } from './shell';
-import type { Locator } from '../cdp/adapter';
+import type { Locator } from '../cdp/contracts';
 import { WsKernel } from './ws-kernel';
 import { resolveCdpPort } from './cdp-port';
 import { playIntro } from './intro';

@@ -2,11 +2,10 @@ import { randomUUID } from 'node:crypto';
 import { link, open, readFile, unlink } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { decodeScriptBytes, exportScript, importScript } from '../script/io';
+import { decodeScriptBytes, exportScript, importScript, parseLoadScriptArg } from '../script/io';
 import { validateScript } from '../script/validate';
 import type { RunExport } from '../session/run-export';
 import type { Script } from '../types/step';
-import { parseLoadScriptArg } from '../ui/bridge-server';
 import { omitted } from './json-args';
 
 type Args = Record<string, unknown>;

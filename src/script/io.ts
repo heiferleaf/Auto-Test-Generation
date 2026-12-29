@@ -71,6 +71,16 @@ export function importScript(json: string): Script {
   }
 }
 
+/** Accept the in-memory draft or its serialized form under the same rules at both entry points. */
+export function parseLoadScriptArg(raw: unknown): Script {
+  if (typeof raw === 'string') return importScript(raw);
+  // Missing WS arguments follow the normal empty-object validation path.
+  if (raw != null && typeof raw !== 'object') {
+    throw new Error(`loadScript 需要 script 对象或 JSON 字符串（实际: ${typeof raw}）`);
+  }
+  return validateScript(raw ?? {});
+}
+
 export function exportScript(script: Script): string {
   return JSON.stringify(script, null, 2);
 }
