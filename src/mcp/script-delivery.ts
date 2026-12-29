@@ -7,7 +7,7 @@ import { validateScript } from '../script/validate';
 import type { RunExport } from '../session/run-export';
 import type { Script } from '../types/step';
 import { parseLoadScriptArg } from '../ui/bridge-server';
-import { asOptionalString, omitted } from './json-args';
+import { omitted } from './json-args';
 
 type Args = Record<string, unknown>;
 export type ScriptDelivery = {
@@ -16,11 +16,25 @@ export type ScriptDelivery = {
   observeFileDestination?: () => Promise<boolean>;
 };
 
-/** Legacy execution and in-memory export also accept the Script fields at the top level. */
-export function readScriptArg(args: Args): Script {
-  if (!omitted(args.script)) return parseLoadScriptArg(args.script);
-  if (typeof args.schema === 'string' || Array.isArray(args.steps)) return parseLoadScriptArg(args);
+// Decide by the envelope keys, before reading a file or parsing either draft.
+// An invalid/empty source must never implicitly authorize a different one.
+function draftSource(args: Args) {
+  const sources = ['script', 'json', 'path'].filter(key => Object.hasOwn(args, key));
+  if (Object.hasOwn(args, 'schema') || Object.hasOwn(args, 'steps')) sources.push('flat');
+  if (sources.length > 1) throw new Error('不能混用脚本来源，请只提供一份稿件');
+  return sources[0];
+}
+
+/** The online bridge parses its own input. Preserve legacy top-level Script fields. */
+export function inlineDraft(args: Args): unknown {
+  const source = draftSource(args);
+  if (source === 'script' && !omitted(args.script)) return args.script;
+  if (source === 'flat') return args;
   throw new Error('需要 script 对象或 JSON 字符串');
+}
+
+export function readScriptArg(args: Args): Script {
+  return parseLoadScriptArg(inlineDraft(args));
 }
 
 function filePath(value: unknown): string {
@@ -35,14 +49,16 @@ async function readDraftFile(path: unknown): Promise<Script> {
 }
 
 export async function importDraft(args: Args): Promise<Script> {
+  const source = draftSource(args);
   const { includeShots } = args;
   if (includeShots !== undefined && typeof includeShots !== 'boolean') {
     throw new Error('includeShots 必须为布尔值');
   }
-  const json = asOptionalString(args.json);
-  if (!json && omitted(args.path)) throw new Error('script.import 需要 json 或 path');
   // Both sources produce a fresh validated object. Leave the original file and the online draft intact.
-  const script = json ? importScript(json) : await readDraftFile(args.path);
+  let script: Script;
+  if (source === 'path') script = await readDraftFile(args.path);
+  else if (source === 'json' && typeof args.json === 'string' && args.json.trim()) script = importScript(args.json.trim());
+  else throw new Error('script.import 需要 json 或 path');
   if (includeShots === false) delete script.shots;
   return script;
 }

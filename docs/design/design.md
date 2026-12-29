@@ -144,6 +144,8 @@ Windows 目录启动保留应用自身的窗口显示设置。遇到常驻引导
 | `script.preview` | 传 `path` 或 `script`，返回独立预览的 `url` 和顶层条数 `steps`。无需连接目标。 |
 | `actions.execute_steps` | 传 `script` 或 `path` 执行整稿。按路径读取时跳过历史图传输，遵守步骤的 `target`。`fromStepId` 精确引用起点，后续组仍可执行。只复验一组时传入仅含该组的独立 Script。省略或 null 从头执行。空白或不存在的 ID 在派发前报错。可选 `includeProgress: true` 在原结果上附本次 `runId` 和按步骤 ID 记录最后实际状态的 `progress`。`includeTrace: true` 同时返回进度和[最近的步骤顺序、条件结果与累计次数](electron-coverage-and-replay.md#558-本次运行的步骤顺序与判断结果)。 |
 
+**脚本来源必须唯一。** 在读取文件、解析正文、切换工作台或派发动作前，按调用者实际提供的字段判定来源。导入时 `json` 和 `path` 互斥。打开和执行支持 `script` 中的对象或字符串，旧调用也可直接传顶层 Script，不能与顶层 `steps` 或 `schema` 混用。执行还可单独指定文件。空串、空数组或无效稿不允许退回另一来源。执行选项和 `includeShots` 按各自工具读取，不参与选稿。保留稿件内的自定义元数据。预览仍只取一个来源，导出的 `path` 是写入目的地。拒绝时不返回任一份正文，不改变在线草稿和运行状态。
+
 ### 5.3 可选单步探针（与脚本步骤同一套原子）
 
 `page.click` / `page.fill` / `page.wait` / `page.waitUntil`、`assert.run`、`record.start` / `record.stop` / `record.get_steps`。

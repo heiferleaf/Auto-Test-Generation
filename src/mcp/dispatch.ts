@@ -15,7 +15,7 @@ import { DEFAULT_WAIT_UNTIL_TIMEOUT_MS, SCRIPT_SCHEMA } from '../types/step';
 import { runCli } from '../cli';
 import { runAssertion } from '../executor/assert';
 import { validateRunnableAssertion } from '../script/validate';
-import { exportDraft, importDraft, previewDraft, readExecutionDraft, type ScriptDelivery } from './script-delivery';
+import { exportDraft, importDraft, inlineDraft, previewDraft, readExecutionDraft, type ScriptDelivery } from './script-delivery';
 import { Recorder, type InteractionEvent } from '../recorder/recorder';
 import { checkedRecording, isIncompleteRecording } from '../session/recording-status';
 import { resolveHostJudge } from '../vision/host';
@@ -319,13 +319,7 @@ async function dispatchRequest(name: string, rawArgs: unknown, deps: McpDeps): P
       case 'script.export':
         return ok(await exportDraft(args, deps));
       case 'script.open': {
-        const hasWrapped = !omitted(args.script);
-        const looksLikeScript = typeof args.schema === 'string' || Array.isArray(args.steps);
-        if (!hasWrapped && !looksLikeScript) {
-          return fail('script.open 需要 script 对象或 JSON 字符串');
-        }
-        const raw = hasWrapped ? args.script : args;
-        const opened = await deps.loadScript(raw);
+        const opened = await deps.loadScript(inlineDraft(args));
         return ok({ opened: true, steps: opened.steps?.length ?? 0 });
       }
       case 'assert.run': {

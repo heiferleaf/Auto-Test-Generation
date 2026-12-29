@@ -227,7 +227,7 @@ export const TOOL_DEFS: ToolDef[] = [
   },
   {
     name: 'script.import',
-    description: '用 path 读取脚本文件，或用 json 传入文件原文。返回校验后的 Script 对象。只看稿件用 script.preview，需要在线编辑时用 script.open。' + SCRIPT_JSON_RULES,
+    description: '用 path 读取脚本文件，或用 json 传入文件原文。两者只能选一项。返回校验后的 Script 对象。只看稿件用 script.preview，需要在线编辑时用 script.open。' + SCRIPT_JSON_RULES,
     inputSchema: obj({
       json: { type: 'string' },
       path: { type: 'string' },
@@ -261,7 +261,7 @@ export const TOOL_DEFS: ToolDef[] = [
   {
     name: 'script.open',
     description:
-      '把 Script JSON 推进当前工作台会话（桥 loadScript + WS 广播 load-script）。不是文件导入，也不替代 UI 导入按钮。'
+      '用 script 传入唯一的 Script 对象或 JSON 字符串，载入当前在线工作台。会替换共享稿件，请先确认没有未保存的编辑。只看稿件用 script.preview。'
       + SCRIPT_JSON_RULES,
     inputSchema: obj({
       script: { description: 'Script 对象或 JSON 字符串' },
