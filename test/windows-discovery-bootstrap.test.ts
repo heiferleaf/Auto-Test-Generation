@@ -2,7 +2,9 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { lstatSync, mkdirSync, mkdtempSync, realpathSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import {
+  lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, symlinkSync, unlinkSync, writeFileSync,
+} from 'node:fs';
 import { createServer, type AddressInfo } from 'node:net';
 import { dirname, join, relative } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -48,10 +50,20 @@ if ($control.MainWindowHandle -ne [IntPtr]991 -or $control.MainWindowTitle -ne '
 `;
   return {
     ...actual,
-    inspectWindows: (script: string, variables?: Record<string, string>) => {
+    inspectWindows: async (script: string, variables?: Record<string, string>) => {
       const fixture = scope();
       const prefix = fixture.variables.ATG_VISIBLE_PID ? mainWindow : '';
-      return actual.inspectWindows(prefix + script, { ...variables, ...fixture.variables });
+      const at = Date.now();
+      try {
+        return await actual.inspectWindows(prefix + script, { ...variables, ...fixture.variables });
+      } catch (error) {
+        // Keep the original failure. Do not print command text or environment.
+        const os = error as NodeJS.ErrnoException & { killed?: boolean; signal?: string };
+        console.error('Windows inspection failed', {
+          elapsedMs: Date.now() - at, code: os?.code, killed: os?.killed, signal: os?.signal,
+        });
+        throw error;
+      }
     },
   };
 });
@@ -106,12 +118,14 @@ function scope() {
   return fixture;
 }
 
-// Compile each installation target in place with its own default manifest.
-// Windows reported SideBySide activation errors on copied listener binaries.
-function compile(path: string, metadata = identity) {
+// Windows reported SideBySide event 59 even for freshly compiled listeners.
+// Keep the compiler's normal asInvoker privileges and verify the manifest
+// embedded in each executable before making it available for a test.
+function compile(path: string, metadata = identity, parked?: string) {
   const fixture = scope();
   const source = join(fixture.directory, 'listener.cs');
   const label = 'compile ' + relative(fixtureRoot, path);
+  let complete = false;
   mkdirSync(dirname(path), { recursive: true });
   expect(lstatSync(path, { throwIfNoEntry: false }), label + ' found a stale target').toBeUndefined();
   // Register each per-case destination before invoking csc, including partial
@@ -122,8 +136,16 @@ function compile(path: string, metadata = identity) {
       const output = lstatSync(path, { throwIfNoEntry: false });
       if (!output) return;
       expect(output.isFile(), label).toBe(true);
-      unlinkSync(path);
+      if (parked && complete) {
+        expect(lstatSync(parked, { throwIfNoEntry: false }), parked).toBeUndefined();
+        renameSync(path, parked);
+      } else unlinkSync(path);
     });
+  }
+  if (parked && lstatSync(parked, { throwIfNoEntry: false })?.isFile()) {
+    renameSync(parked, path);
+    complete = true;
+    return;
   }
   writeFileSync(source, `
 using System;
@@ -141,29 +163,57 @@ class Listener {
     return String.Join("|", info.ProductName.Trim(), info.CompanyName.Trim(), info.FileDescription.Trim());
   }
   static void Main() {
+    Console.OutputEncoding = new System.Text.UTF8Encoding(false);
     var server = new TcpListener(IPAddress.Loopback, int.Parse(Environment.GetEnvironmentVariable("ATG_BIND")));
     server.Start();
     try {
-      Console.WriteLine("{0}|{1}|{2}|{3}", Process.GetCurrentProcess().Id, ((IPEndPoint)server.LocalEndpoint).Port,
-        Identity(Environment.GetEnvironmentVariable("ATG_ENTRY")), Identity(Assembly.GetExecutingAssembly().Location));
+      var location = Assembly.GetExecutingAssembly().Location;
+      Console.WriteLine("{0}|{1}|{2}|{3}|{4}", location, Process.GetCurrentProcess().Id, ((IPEndPoint)server.LocalEndpoint).Port,
+        Identity(Environment.GetEnvironmentVariable("ATG_ENTRY")), Identity(location));
       using (var deadline = new System.Threading.Timer(_ => Environment.Exit(1), null, 90000, -1)) {
         Console.ReadLine();
       }
     } finally { server.Stop(); }
   }
 }`);
+  const manifest = join(fixture.directory, 'listener.manifest');
+  const xml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity name="Discovery.Listener.${randomUUID()}" version="1.0.0.0" type="win32"/>
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v2">
+    <security><requestedPrivileges xmlns="urn:schemas-microsoft-com:asm.v3">
+      <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+    </requestedPrivileges></security>
+  </trustInfo>
+</assembly>`;
+  writeFileSync(manifest, xml, 'utf8');
   const compiler = join(process.env.SystemRoot!, 'Microsoft.NET', 'Framework', 'v4.0.30319', 'csc.exe');
-  const result = spawnSync(compiler, ['/nologo', '/target:exe', '/out:' + path, source], {
+  const result = spawnSync(compiler, ['/nologo', '/target:exe', '/win32manifest:' + manifest, '/out:' + path, source], {
     windowsHide: true, encoding: 'utf8', timeout: 15000,
   });
   expect(result.error, label).toBeUndefined();
   expect(result.status, label + ': ' + result.stdout + result.stderr).toBe(0);
   expect(lstatSync(path, { throwIfNoEntry: false })?.isFile(), label).toBe(true);
+  expect(readFileSync(path).includes(xml), label + ' embedded manifest').toBe(true);
+  complete = true;
 }
 
-async function start(path: string, options: {
+// The same six auxiliaries recur at different paths, never concurrently.
+// Move each binary with its original manifest back out of the installation
+// after its listener closes. Every independent registration remains a new file.
+function auxiliary(directory: string, name: string) {
+  const path = join(directory, name + '.exe');
+  const parked = join(fixtureRoot, 'unused', name + '.exe');
+  mkdirSync(dirname(parked), { recursive: true });
+  compile(path, identity, parked);
+  return path;
+}
+
+type StartOptions = {
   extra?: string[]; declared?: number | null; metadata?: typeof identity; entryMetadata?: typeof identity;
-} = {}) {
+};
+
+async function start(path: string, options: StartOptions = {}) {
   const fixture = scope();
   const started = Date.now();
   const label = 'listener #' + ++launch + ' ' + relative(fixtureRoot, path);
@@ -209,9 +259,11 @@ async function start(path: string, options: {
       });
       scope();
       stage = 'identity';
+      const [location] = line.split('|');
+      expect(realpathSync(location)).toBe(realpathSync(path));
       expect(child.pid).toBeGreaterThan(0);
       expect(line).toBe([
-        child.pid, port, ...Object.values(options.entryMetadata ?? identity), ...Object.values(options.metadata ?? identity),
+        location, child.pid, port, ...Object.values(options.entryMetadata ?? identity), ...Object.values(options.metadata ?? identity),
       ].join('|'));
     } finally {
       lines.close();
@@ -221,6 +273,22 @@ async function start(path: string, options: {
       ((cause as NodeJS.ErrnoException).code ?? String(cause)), { cause });
   }
   return port;
+}
+
+async function startGroup(...members: (string | (StartOptions & { path: string }))[]) {
+  const ports: number[] = [];
+  for (let index = 0; index < members.length; index += 3) {
+    // Do not start another batch or enter cleanup with launches in flight.
+    const group = members.slice(index, index + 3);
+    const results = await Promise.allSettled(group.map(member =>
+      typeof member === 'string' ? start(member) : start(member.path, member)));
+    for (const result of results) {
+      if (result.status === 'rejected') throw result.reason;
+      ports.push(result.value);
+    }
+  }
+  expect(new Set(ports).size).toBe(members.length);
+  return ports;
 }
 
 async function discover(name = product) {
@@ -248,15 +316,19 @@ function closeFixture(fixture: Fixture) {
 async function stopListeners(owner: Listener[]) {
   const results = await Promise.allSettled(owner.map(async item => {
     const { child, label } = item;
-    const closed = () => expect(item.closed, label + ' close PID=' + child.pid).toBe(true);
+    const waitForClose = async (timeout: number) => {
+      if (!item.closed) await once(child, 'close', { signal: AbortSignal.timeout(timeout) });
+      expect(item.closed, label + ' close PID=' + child.pid).toBe(true);
+    };
     try {
-      if (!item.closed) child.stdin.end();
-      await vi.waitFor(closed, { timeout: 2500 });
+      // ReadLine can finish without waiting for EOF on every pipe handle.
+      if (!item.closed) child.stdin.end('\n');
+      await waitForClose(2500);
     } catch (cause) {
       try {
         if ((child.exitCode ?? child.signalCode) === null) child.kill();
       } finally {
-        await vi.waitFor(closed, { timeout: 5000 });
+        await waitForClose(5000);
       }
       throw new Error(label + ' did not shut down normally', { cause });
     }
@@ -322,11 +394,12 @@ describe.runIf(process.platform === 'win32')('UC-01 registered entry and differe
   });
 
   it('does not count branded Helper and Updater listeners in a release directory as the main program', withFixture(async () => {
-    for (const suffix of ['Helper', 'Updater']) {
+    const helpers = ['Helper', 'Updater'].map(suffix => {
       const helper = join(dirname(executable), product + suffix + '.exe');
       compile(helper);
-      await start(helper);
-    }
+      return helper;
+    });
+    await startGroup(...helpers);
     expect.soft(await discover()).toEqual(expected());
     // Refusing all concurrent processes could also yield the empty set. The
     // genuine main PID must still qualify beside both auxiliary listeners.
@@ -335,11 +408,8 @@ describe.runIf(process.platform === 'win32')('UC-01 registered entry and differe
   }), 30000);
 
   it.each(['install', 'release'])('excludes launcher and runtime auxiliary listeners in the %s folder with identical metadata', withFixture(async place => {
-    for (const name of relatedNames) {
-      const helper = join(dirname(place === 'install' ? first : executable), name + '.exe');
-      compile(helper);
-      await start(helper);
-    }
+    const directory = dirname(place === 'install' ? first : executable);
+    await startGroup(...relatedNames.map(name => auxiliary(directory, name)));
     expect.soft(await discover()).toEqual(expected());
     const main = await start(executable);
     expect(await discover()).toEqual(expected([main]));
@@ -348,8 +418,7 @@ describe.runIf(process.platform === 'win32')('UC-01 registered entry and differe
   it.each(relatedNames)('keeps only the independent registration for "%s" beside an identically named auxiliary process', withFixture(async name => {
     const entry = join(scope().directory, 'independent', name, name + '.exe');
     const metadata = { ...identity, product: name };
-    const helper = join(dirname(executable), name + '.exe');
-    compile(helper);
+    const helper = auxiliary(dirname(executable), name);
     const foreign = await start(helper);
     if (name === relatedNames[0]) {
       // No independent application exists yet. A listener alone cannot make
@@ -370,9 +439,7 @@ describe.runIf(process.platform === 'win32')('UC-01 registered entry and differe
   }), 30_000);
 
   it('excludes a renderer port on the exact registered executable while preserving each main PID', withFixture(async () => {
-    const renderer = await start(first, { extra: ['--type=renderer'] });
-    const left = await start(first);
-    const right = await start(second);
+    const [renderer, left, right] = await startGroup({ path: first, extra: ['--type=renderer'] }, first, second);
     expect(new Set([renderer, left, right]).size).toBe(3);
     expect(await discover()).toEqual(expected([left], true, [right]));
   }), 25_000);
@@ -407,19 +474,15 @@ describe.runIf(process.platform === 'win32')('UC-01 registered entry and differe
   it('separates two simultaneous releases of the same product at different locations', withFixture(async () => {
     const other = join(dirname(second), 'current', runtime);
     compile(other);
-    const right = await start(other);
-    const left = await start(executable);
+    const [right, left] = await startGroup(other, executable);
     expect(await discover()).toEqual(expected([left], true, [right]));
   }), 25000);
 
   it('rejects prefix siblings, installers, helpers, renderers and listeners without a declared port', withFixture(async () => {
     const adjacent = join(fixtureRoot, 'A Desk Preview', runtime);
-    for (const path of [adjacent, join(dirname(executable), 'Setup.exe'), join(dirname(executable), 'Canvas Helper.exe')]) {
-      compile(path);
-      await start(path);
-    }
-    await start(executable, { extra: ['--type=renderer'] });
-    await start(executable, { declared: null });
+    const paths = [adjacent, join(dirname(executable), 'Setup.exe'), join(dirname(executable), 'Canvas Helper.exe')];
+    for (const path of paths) compile(path);
+    await startGroup(...paths, { path: executable, extra: ['--type=renderer'] }, { path: executable, declared: null });
     expect(await discover()).toEqual(expected());
   }), 30000);
 
@@ -429,22 +492,19 @@ describe.runIf(process.platform === 'win32')('UC-01 registered entry and differe
       { ...identity, description: description + ' Preview' }, { ...identity, publisher: '' },
     ];
     const paths = decoys.map((_, index) => join(dirname(first), 'decoy-' + index, runtime));
-    for (const [index, metadata] of decoys.entries()) {
-      compile(paths[index], metadata);
-      await start(paths[index], { metadata });
-    }
+    for (const [index, metadata] of decoys.entries()) compile(paths[index], metadata);
+    await startGroup(...paths.map((path, index) => ({ path, metadata: decoys[index] })));
     expect(await discover()).toEqual(expected());
 
     // Correct the metadata at the exact same paths. Ignoring every decoy
     // directory would also pass the negative half without checking identity.
     await drain(scope());
     scope();
-    const ports: number[] = [];
     for (const path of paths) {
       unlinkSync(path);
       compile(path);
-      ports.push(await start(path));
     }
+    const ports = await startGroup(...paths);
     const verified = await discover();
     expect(verified).toEqual(expected(expect.arrayContaining(ports), true));
     expect(verified.matches[0].ports).toHaveLength(paths.length);
