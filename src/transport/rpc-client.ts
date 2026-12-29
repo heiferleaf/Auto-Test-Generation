@@ -89,11 +89,11 @@ export class RpcClient {
       try { listener(data); } catch { /* A subscriber cannot suppress another subscriber or an RPC result. */ }
     }
   }
-  async call<T>(method: string, args: unknown[] = [], timeoutMs = this.requestTimeout): Promise<T> {
+  async call<T>(method: string, args: unknown[] = [], timeoutMs = this.requestTimeout, expectedPort?: number): Promise<T> {
     await this.ready;
     if (this.closed) throw new RpcTransportError(this.closed, 'not-sent', method);
     const id = ++this.seq;
-    const payload = JSON.stringify({ id, method, args: args ?? [] });
+    const payload = JSON.stringify({ id, method, args: args ?? [], expectedPort });
     this.validateRequest?.(method, payload);
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {

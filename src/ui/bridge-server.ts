@@ -24,11 +24,12 @@ import { validateScript, validateRunnableScript } from '../script/validate';
 import { parseLoadScriptArg } from '../script/io';
 import { KernelSession } from '../session/kernel-session';
 import { assertConnectionStable } from '../session/activity';
+import { assertResume } from '../session/connection-resume';
 import { exportRun } from '../session/run-export';
 import { RecordingBridge } from './recording-bridge';
 import type { KernelAdapter, RunSceneOptions } from '../session/kernel-adapter';
 
-type RpcReq = { id: number; method: keyof UiKernel | 'loadScript' | 'previewScript' | 'exportRun' | 'script.capabilities' | 'session.state' | 'refreshTargets' | 'snapshotTarget' | 'readText' | 'readOptions' | 'restoreWindow' | 'playbackTrace'; args: unknown[] };
+type RpcReq = { id: number; method: keyof UiKernel | 'loadScript' | 'previewScript' | 'exportRun' | 'script.capabilities' | 'session.state' | 'refreshTargets' | 'snapshotTarget' | 'readText' | 'readOptions' | 'restoreWindow' | 'playbackTrace'; args: unknown[]; expectedPort?: number };
 type RpcRes = { id: number; ok: true; result?: unknown } | { id: number; ok: false; error: string };
 /** 服务端主动推送消息（非请求/响应），用于录制增量事件、运行进度等。 */
 type WsEvent = { type: 'event'; event: string; data: unknown };
@@ -117,6 +118,8 @@ export function attachKernelBridge(
   const connectionOnly = new WeakSet<WebSocket>();
   // Count actual destination changes, not script revisions or ordinary refreshes.
   let previous: number | undefined | false = false;
+  let previousPort: number | undefined;
+  let connecting = false;
   let connectionGeneration = 0;
   const connectionView = ({ sessionId, connected, connectedPort, targets }: SessionSnapshot) =>
     ({ sessionId, connected, connectedPort, targets, connectionGeneration });
@@ -132,6 +135,7 @@ export function attachKernelBridge(
     if (event === 'session-state') {
       const state = data as SessionSnapshot;
       const destination = state.connected ? state.connectedPort : false;
+      if (state.connected) previousPort = state.connectedPort;
       if (destination !== previous) connectionGeneration++;
       previous = destination;
     }
@@ -157,6 +161,7 @@ export function attachKernelBridge(
   // A borrowed adapter can already be connected when the first client joins.
   // Publishing the first page list must not look like switching applications.
   previous = session.state.connected ? session.state.connectedPort : false;
+  previousPort = session.state.connectedPort;
   const recording = new RecordingBridge(session, pushEvent);
 
   server.on('upgrade', (req: IncomingMessage, socket, head) => {
@@ -203,6 +208,12 @@ export function attachKernelBridge(
       };
       try {
         const method = req.method;
+        // The page can still be displaying the previous application while a switch
+        // notification is in flight. Reject stale operations before touching the adapter.
+        if (req.expectedPort !== undefined &&
+            (!session.state.connected || session.state.connectedPort !== req.expectedPort)) {
+          throw new Error('被测软件连接已变更，本次操作未执行。请重新打开正确的工作台。');
+        }
         if (method === 'script.capabilities') {
           const features = SCRIPT_CAPABILITIES.filter(feature => feature !== 'readExpression' || typeof adapter.readExpression === 'function');
           send({ id: req.id, ok: true, result: features });
@@ -218,23 +229,37 @@ export function attachKernelBridge(
         }
         // connect 需真连；其余直接转发到 adapter 实例。
         if (method === 'connect') {
+          if (connecting) throw new Error('SESSION_BUSY: 正在连接软件');
           assertConnectionStable(adapter);
           const opts = (req.args[0] as { port?: number; appPath?: string }) ?? {};
+          if (req.args.length > 1) {
+            assertResume(req.args[1], opts, session.state, previousPort);
+            session.assertIdle();
+          }
           const sameRecording = recording.active && opts.port === session.state.connectedPort;
           if (session.state.connected && !opts.appPath && (opts.port === undefined || sameRecording)) {
             send({ id: req.id, ok: true });
             return;
           }
           if (recording.active) throw new Error('SESSION_BUSY: 录制期间不能切换应用连接');
-          // The standard default stays implicit, allowing the adapter to discover the actual endpoint.
-          await adapter.connect(opts.port === undefined && port !== DEFAULT_CDP_PORT ? { ...opts, port } : opts);
-          session.state.connected = true; session.publish();
+          // Reserve this attempt before the first await, including for borrowed adapters.
+          connecting = true;
+          try {
+            const destination = opts.port === undefined && port !== DEFAULT_CDP_PORT ? { ...opts, port } : opts;
+            await adapter.connect(destination);
+            // An adapter that reports its actual endpoint always takes precedence in publish().
+            if (!adapter.getConnectionState) session.state.connectedPort = destination.port;
+            session.state.connected = true; session.publish();
+          } finally {
+            connecting = false;
+          }
           send({ id: req.id, ok: true, result: undefined });
           return;
         }
         if (method === 'disconnect') {
           if (recording.active) throw new Error('SESSION_BUSY: 请先结束录制再断开应用');
           await adapter.disconnect();
+          delete session.state.connectedPort;
           session.state.connected = false; session.publish();
           send({ id: req.id, ok: true, result: undefined });
           return;

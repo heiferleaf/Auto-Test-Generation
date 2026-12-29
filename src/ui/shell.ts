@@ -21,6 +21,7 @@ import { formatCoverage } from '../recorder/coverage';
 import { ScriptEditor, isAtomicGroup } from '../editor/editor';
 import { parseShotsMap, readScriptText, shotToBase64, shotToDataUrl } from '../script/io';
 import { StepImageRequests } from './step-image-requests';
+import { reopenWorkbench, type WorkbenchIdentity } from './workbench-reconnect';
 import { DEFAULT_WAIT_UNTIL_TIMEOUT_MS, isLeafStep, isLoopCount, isPureTimer, SCRIPT_SCHEMA, stepLocator } from '../types/step';
 import { CfgView, SHOT_HINT_NONE } from './cfg-view';
 import { TYPE_LABEL, atomicGroupName, compactLabel, describeLocator, describeStepBrief, stepAssertion } from './step-label';
@@ -137,6 +138,10 @@ export type { StepRunStatus, StepProgressEvent } from '../types/step';
  * （`JSON.stringify(fn)` → undefined，真机上必然丢失），只能走 `on/off` 推送通道。
  */
 export type UiKernel = CdpAdapter & VisualCapable & Recordable & {
+  /** Restore the same service and application on an explicit user request. */
+  reconnect?(expected: WorkbenchIdentity): Promise<SessionSnapshot>;
+  /** Retire this page's socket without disconnecting the shared application. */
+  retireConnection?(): void;
   /** 按脚本回放（内核职责：真机驱动 adapter / 演示返回假结果）。
    *  fromStepId 可选「从此处运行」起点（spec §2.7），不传为从头跑（向后兼容）。
    *  shotPlan 可选逐步截图计划（见 StepShotPlan）：执行到某步、**执行该步之前**拍一张。 */
@@ -532,6 +537,8 @@ export class UiShell {
    * 入参经 JSON 可能是 null，不能依赖默认参数。
    */
   private onLoadScript = (data: unknown): void => {
+    // The paired session snapshot carries the run and draft identity needed for recovery.
+    if (this.reconnecting || this.recoveryConflict || this.interrupted || this.initialPortConflict) return;
     try {
       this.loadScript(data);
       if (this.connected && this.externalMode === 'idle') void this.backfillStepShots();
@@ -612,6 +619,9 @@ export class UiShell {
   /** 统一动作分发（操作栏 / 插入菜单 / 建组按钮的 data-action 均走此）。 */
   private handleAction(action: string, el: HTMLElement): void {
     switch (action) {
+      case 'reconnect':
+        void this.reconnect();
+        break;
       case 'insert':
         if (!this.insertMenuOpen) this.insertAtEnd = !this.selectedStepId;
         this.insertMenuOpen = !this.insertMenuOpen;
@@ -716,7 +726,9 @@ export class UiShell {
       case 'run-all':
         if (!this.connected) {
           const message = '未连接靶机，无法运行';
-          if (this.stoppedStep || this.runNoticeText) this.setBanner(message);
+          if (this.stoppedStep || this.runNoticeText) {
+            if (!this.bannerText) this.setBanner(message);
+          }
           else {
             this.runNoticeText = message;
             this.syncRunNotice();
@@ -804,6 +816,11 @@ export class UiShell {
   isRecording(): boolean { return this.recording && !this.pendingRecording; }
   private running = false;
   private sharedSnapshot?: SessionSnapshot;
+  private lastPort?: number;
+  private initialPortConflict = false;
+  private reconnecting = false;
+  private interrupted?: { runId?: string; fromStepId?: string };
+  private recoveryConflict = false;
   private externalMode: SessionSnapshot['mode'] = 'idle';
   private activeRunId?: string;
   private requestedStart?: string;
@@ -872,6 +889,12 @@ export class UiShell {
     const captureEnded = this.endDisconnectedCapture() || preparing;
     this.clearActionPreview();
     if ((this.running && !this.completedLocalRun) || (awaitingResult && this.sharedRunMatchesScript)) {
+      // Acceptance may reach the page just before the first running snapshot is lost.
+      const accepted = this.running && this.playbackOrigin?.local ? this.playbackOrigin.runId : undefined;
+      this.interrupted = {
+        runId: this.activeRunId ?? accepted,
+        fromStepId: this.running ? this.requestedStart : run?.fromStepId,
+      };
       for (const [id, status] of this.stepStatus) {
         if (status === 'running') this.setStepStatus(id, 'pending');
       }
@@ -890,7 +913,7 @@ export class UiShell {
 
   private onPlaybackOrigin = (data: unknown): void => {
     const origin = data as { runId?: unknown; local?: unknown } | null;
-    if (typeof origin?.runId === 'string' && typeof origin.local === 'boolean') {
+    if (this.running && typeof origin?.runId === 'string' && typeof origin.local === 'boolean') {
       this.playbackOrigin = { runId: origin.runId, local: origin.local };
     }
   };
@@ -903,15 +926,40 @@ export class UiShell {
     this.onProgress(data);
   };
 
-  private onSessionState = (raw: unknown): void => {
+  private onSessionState = (raw: unknown, restoring = false): void => {
+    // The recovery handshake returns a verified snapshot including any connect event.
+    if (this.reconnecting) return;
     const snapshot = raw as SessionSnapshot | null;
     if (!snapshot?.sessionId || typeof snapshot.revision !== 'number' || !Array.isArray(snapshot.targets)) return;
     if (this.sharedSnapshot?.sessionId === snapshot.sessionId && snapshot.revision < this.sharedSnapshot.revision) return;
+    // The first server greeting can describe a different application before connect resolves.
+    // Never adopt its script or replace a port the user explicitly selected.
+    // Older peers omit the endpoint on ordinary progress/target updates. Only a still-live,
+    // confirmed session can keep its existing binding. A greeting or recovery must establish it.
+    const continuing = snapshot.connectedPort === undefined && !restoring && this.connected &&
+      this.sharedSnapshot?.connected && snapshot.sessionId === this.sharedSnapshot.sessionId;
+    if (snapshot.connected && !continuing && this.lastPort !== undefined && snapshot.connectedPort !== this.lastPort) {
+      if (!this.sharedSnapshot && !this.connected) {
+        this.initialPortConflict = true;
+        return;
+      }
+      this.kernel.retireConnection?.();
+      this.setBanner(reopenWorkbench);
+      return;
+    }
+    if (snapshot.connected) this.initialPortConflict = false;
+    const returning = this.sharedSnapshot?.connected === false && this.lastPort !== undefined && snapshot.connected;
+    if (returning && snapshot.sessionId !== this.sharedSnapshot?.sessionId) {
+      this.kernel.retireConnection?.();
+      this.setBanner(reopenWorkbench);
+      return;
+    }
     const previousRun = this.sharedSnapshot?.run;
     const wasPicking = this.sharedSnapshot?.mode === 'picking';
     this.sharedSnapshot = snapshot;
     if (this.connected && !snapshot.connected) this.cancelPendingShots();
     this.connected = snapshot.connected;
+    if (snapshot.connected && snapshot.connectedPort) this.lastPort = snapshot.connectedPort;
     if (!snapshot.connected && this.endDisconnectedCapture()) {
       this.externalMode = snapshot.mode;
       this.syncActivityControls(); return;
@@ -925,6 +973,25 @@ export class UiShell {
     }
     const run = snapshot.run;
     const scriptKey = snapshot.script ? sharedDraftKey(snapshot.script) : undefined;
+    const recovering = restoring || returning || this.recoveryConflict || !!this.interrupted;
+    if (recovering) {
+      const changed = snapshot.script && scriptKey !== sharedDraftKey(this.script);
+      const unrelated = this.interrupted && (!snapshot.script || !this.interrupted.runId ||
+        run?.kind !== 'script' || run.id !== this.interrupted.runId || run.fromStepId !== this.interrupted.fromStepId);
+      if (changed || unrelated) {
+        this.recoveryConflict = true;
+        this.externalMode = snapshot.mode;
+        this.sharedRunMatchesScript = false;
+        if (changed) this.setBanner('工作台的脚本与当前稿件不同。已保留本地稿和未应用的修改。');
+        this.syncActivityControls();
+        return;
+      }
+      this.recoveryConflict = false;
+      if (this.interrupted) {
+        this.localDraft = false;
+        if (run?.status !== 'running') this.interrupted = undefined;
+      }
+    }
     if (this.running) {
       this.externalMode = snapshot.mode;
       // 另一客户端可能先占用会话。记住已见的共享稿，只有本地稿对应的新运行才能接收进度。
@@ -949,7 +1016,7 @@ export class UiShell {
     // 新旧由会话实际见过的运行区分。被拒绝的本地请求没有运行编号。
     const newRun = !!run && run.id !== previousRun?.id;
     this.externalMode = 'idle';
-    if (snapshot.script && ((scriptKey !== this.sharedScriptKey && scriptKey !== sharedDraftKey(this.script)) || (newRun && run?.kind === 'script'))) {
+    if (!recovering && snapshot.script && ((scriptKey !== this.sharedScriptKey && scriptKey !== sharedDraftKey(this.script)) || (newRun && run?.kind === 'script'))) {
       this.replaceScript(JSON.stringify(snapshot.script), 'unknown');
       // 刷新恢复尚未运行的 Agent 草稿可补图；已运行稿的缺图不能用后来的软件状态冒充。
       if (!run && snapshot.mode === 'idle' && snapshot.connected) void this.backfillStepShots();
@@ -958,6 +1025,14 @@ export class UiShell {
     if (this.localDraft) {
       this.syncActivityControls();
       return;
+    }
+    if (recovering && newRun && run.kind === 'script') {
+      // Unlike an ordinary load, a resumed draft keeps its inspector and image cache.
+      // Invalidate the old failure before importing this run's evidence for the same id.
+      this.retireRunSources();
+      this.failureScene = undefined;
+      this.stoppedStep = undefined;
+      this.runNoticeText = undefined;
     }
     if (snapshot.script) this.sharedScriptKey = scriptKey;
     if (run) this.activeRunId = run.id;
@@ -977,9 +1052,18 @@ export class UiShell {
     if (run.status !== 'running' && this.completedRunId !== run.id) {
       this.applySharedRunNotice(run);
     }
-    this.render();
     if (run.status !== 'running' && run.failure) this.applySharedFailure(run.failure);
+    else this.refreshRunDisplay();
   };
+
+  /** Restoring execution evidence must not recreate native fields from last saved values. */
+  private refreshRunDisplay(): void {
+    if (!this.detailOpen) { this.render(); return; }
+    this.syncAllCfgStatuses();
+    this.syncRunNotice();
+    this.syncActivityControls();
+    this.applyPreview();
+  }
   private recordingStopping = false;
   private recordingStart?: Promise<void>;
   /** Only commit early owner events once the server has confirmed whose capture won. */
@@ -1012,7 +1096,11 @@ export class UiShell {
     const edits = new Set(['insert', 'insert-type', 'import', 'clear', 'remove', 'save-edit', 'wrap-sequence', 'wrap-if', 'wrap-while', 'pack-choice', 'unpack', 'add-else', 'remove-else', 'add-loop-condition', 'remove-loop-condition']);
     for (const button of this.mount.querySelectorAll<HTMLButtonElement>('button[data-action]')) {
       const action = button.dataset.action;
-      if (action === 'run-all') button.disabled = this.running || this.externalMode !== 'idle' || this.recording || this.pickMode || this.recordingStopping;
+      if (action === 'reconnect') {
+        button.hidden = this.connected;
+        button.disabled = this.connected || this.reconnecting || this.running;
+        button.textContent = this.reconnecting ? '正在连接…' : '重新连接';
+      } else if (action === 'run-all') button.disabled = this.running || this.externalMode !== 'idle' || this.recording || this.pickMode || this.recordingStopping;
       else if (action === 'toggle-record') button.disabled = !!this.pendingRecording || this.running || this.externalMode !== 'idle' || this.pickMode || this.recordingStopping || (!this.connected && !this.recording);
       else if (action === 'pick') button.disabled = this.running || this.externalMode !== 'idle' || this.recording || this.recordingStopping || !this.connected || !this.kernel.startPick || !this.kernel.cancelPick;
       else if (action === 'append-recording') button.disabled = editingLocked || this.recording || !this.observed.ready;
@@ -1035,8 +1123,16 @@ export class UiShell {
   // ---- 连接 ----
 
   async connect(opts?: ConnectOptions): Promise<void> {
+    // An explicit first destination still constrains this page if connection fails.
+    // Only the server's own history can authorize an actual resume attempt.
+    if (opts?.port !== undefined) this.lastPort = opts.port;
     const wasMounted = this.mount.isConnected;
-    await this.kernel.connect(opts);
+    try {
+      await this.kernel.connect(opts);
+      if (this.initialPortConflict) throw new Error(reopenWorkbench);
+    } finally {
+      if (this.initialPortConflict) this.kernel.retireConnection?.();
+    }
     if (wasMounted && !this.mount.isConnected) return;
     this.connected = this.sharedSnapshot?.connected ?? this.kernel.getConnectionState?.().connected ?? true;
     // Initial connection can finish after a restored terminal snapshot; retain its execution evidence.
@@ -1046,6 +1142,33 @@ export class UiShell {
     }
     if (this.mount.querySelector('[data-header]')) this.syncActivityControls();
     else this.render();
+  }
+
+  private async reconnect(): Promise<void> {
+    if (this.connected || this.running || this.reconnecting || !this.kernel.reconnect) return;
+    const previous = this.sharedSnapshot;
+    if (!previous?.sessionId) { this.setBanner(reopenWorkbench); return; }
+    this.reconnecting = true;
+    this.syncActivityControls();
+    try {
+      const restored = await this.kernel.reconnect({
+        sessionId: previous.sessionId, revision: previous.revision, connectedPort: this.lastPort,
+      });
+      if (!this.mount.isConnected) return;
+      this.kernel.on?.('recording-preview', this.onRecordingPreview);
+      this.reconnecting = false;
+      this.setBanner('');
+      if (this.runNoticeText === '未连接靶机，无法运行') {
+        this.runNoticeText = undefined;
+        this.syncRunNotice();
+      }
+      this.onSessionState(restored, true);
+    } catch (error) {
+      if (this.mount.isConnected) this.setBanner(error instanceof Error ? error.message : reopenWorkbench);
+    } finally {
+      this.reconnecting = false;
+      if (this.mount.isConnected) this.syncActivityControls();
+    }
   }
 
   async disconnect(): Promise<void> {
@@ -2373,6 +2496,9 @@ export class UiShell {
 
   private resetRunStatus(): void {
     this.retireRunSources();
+    this.playbackOrigin = undefined;
+    this.interrupted = undefined;
+    this.recoveryConflict = false;
     this.localDraft = true;
     this.sharedRunMatchesScript = false;
     this.stepStatus.clear();
@@ -2450,11 +2576,13 @@ export class UiShell {
   private applySharedFailure(failure: NonNullable<SharedRun['failure']>): void {
     const stepId = failure.stepId;
     this.shotRequests.delete(stepId);
-    this.selectedStepId = stepId; this.selectedIds = new Set([stepId]);
-    this.previewStepId = stepId; this.previewFromHover = false;
+    if (!this.detailOpen) {
+      this.selectedStepId = stepId; this.selectedIds = new Set([stepId]);
+      this.previewStepId = stepId; this.previewFromHover = false;
+    }
     const shot: StoredShot | undefined = failure.pngBase64 ? { png: failure.pngBase64, source: 'run' } : undefined;
     this.failureScene = { stepId, shot, state: shot ? 'ready' : 'unavailable', rect: failure.rect, error: failure.error };
-    this.render();
+    this.refreshRunDisplay();
   }
 
   private ownsPreviewImage(stage: HTMLElement, stepId: string, image: HTMLImageElement): boolean {
@@ -2877,6 +3005,10 @@ export class UiShell {
   private replaceScript(json: string, source: 'file' | 'unknown', sidecarJson?: string): void {
     if (this.running || this.recording || this.pickMode || this.recordingStopping) throw new Error('SESSION_BUSY: 请结束当前操作后再替换脚本');
     this.script = ScriptEditor.load(json);
+    this.playbackOrigin = undefined;
+    this.activeRunId = undefined;
+    this.interrupted = undefined;
+    this.recoveryConflict = false;
     this.localDraft = source === 'file';
     this.renderedScriptKey = undefined;
     this.sharedRunMatchesScript = false;
@@ -3506,6 +3638,7 @@ export class UiShell {
       actions.appendChild(rec);
     }
     const insertBtn = addBtn('插入步骤 ▾', 'insert');
+    if (this.kernel.reconnect) addBtn('重新连接', 'reconnect');
     const insertWrap = document.createElement('div');
     insertWrap.className = 'ui-shell-insert-wrap';
     insertWrap.setAttribute('data-insert-wrap', 'true');

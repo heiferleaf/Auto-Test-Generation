@@ -11,44 +11,90 @@ import type { ConnectOptions, VisualRect, TargetInfo, SerializedNode, SelectOpti
 import type { InteractionEvent } from '../recorder/recorder';
 import type { RecordingCoverage } from '../recorder/coverage';
 import { RpcClient, type RpcOptions } from '../transport/rpc-client';
+import type { SessionSnapshot } from '../session/shared-state';
+import { ApplicationOffline, checkService, ConnectionMismatch, reopenWorkbench, restoreWorkbench, type WorkbenchIdentity } from './workbench-reconnect';
 
-type RpcReq = { id: number; method: string; args: unknown[] };
-type RpcRes = { id: number; ok: true; result?: unknown } | { id: number; ok: false; error: string };
-type WsEventMsg = { type: 'event'; event: string; data: unknown };
+type Listener = (data: unknown) => void;
 
 export class WsKernel implements UiKernel {
   private transport: RpcClient;
+  private readonly subscriptions = new Map<string, Set<Listener>>();
+  private candidate?: RpcClient;
+  private expectedPort?: number;
+  private disposed = false;
   private get ws() { return this.transport.socket; }
   constructor(private url: string, private options: RpcOptions = {}) {
     this.transport = new RpcClient(url, options);
-    this.transport.on('transport-close', () => { this.targetsCache = []; });
-    this.transport.on('session-state', data => {
-      const state = data as { targets?: unknown } | null;
+    this.on('transport-close', () => { this.targetsCache = []; });
+    this.on('session-state', data => {
+      const state = data as SessionSnapshot | null;
+      if (state?.connected) this.expectedPort ??= state.connectedPort;
       if (Array.isArray(state?.targets)) this.targetsCache = state.targets;
     });
   }
 
   /** 订阅服务端主动推送的事件（如 'recording' 增量步骤、'step-progress' 运行进度）。 */
-  on(event: string, cb: (data: unknown) => void): void {
+  on(event: string, cb: Listener): void {
+    if (!this.subscriptions.has(event)) this.subscriptions.set(event, new Set());
+    this.subscriptions.get(event)!.add(cb);
     this.transport.on(event, cb);
   }
 
   /** 退订：一次性订阅（如单次运行的进度）必须在结束时退订，否则多次运行回调叠加。 */
-  off(event: string, cb: (data: unknown) => void): void {
+  off(event: string, cb: Listener): void {
+    this.subscriptions.get(event)?.delete(cb);
     this.transport.off(event, cb);
   }
 
   private call<T>(method: string, ...args: unknown[]): Promise<T> {
-    return this.transport.call<T>(method, args, method === 'playback' ? (this.options.playbackTimeoutMs ?? 900_000) : undefined);
+    const timeoutMs = method === 'playback' ? (this.options.playbackTimeoutMs ?? 900_000) : undefined;
+    return this.transport.call<T>(method, args, timeoutMs, this.expectedPort);
   }
-  close(): void { this.transport.close(); }
+  close(): void {
+    this.disposed = true;
+    this.candidate?.close();
+    this.transport.close();
+  }
+
+  retireConnection(): void { this.transport.close(); }
+
+  /** Attach live subscribers only after the service and its application have been verified. */
+  async reconnect(expected: WorkbenchIdentity): Promise<SessionSnapshot> {
+    if (this.disposed || !expected.sessionId) throw new Error(reopenWorkbench);
+    if (this.candidate) throw new Error('正在重新连接工作台。');
+    const next = this.transport.isClosed ? new RpcClient(this.url, this.options) : this.transport;
+    this.candidate = next;
+    try {
+      const snapshot = await restoreWorkbench(next, expected);
+      if (next.isClosed || this.disposed) throw new Error(checkService);
+      if (next !== this.transport) {
+        for (const [event, callbacks] of this.subscriptions) {
+          for (const cb of callbacks) next.on(event, cb);
+        }
+        this.transport = next;
+      }
+      this.expectedPort = snapshot.connectedPort;
+      this.targetsCache = snapshot.targets;
+      return snapshot;
+    } catch (err) {
+      // A live socket can also become untrustworthy while the application is down.
+      // Retire it before late events can re-enable playback on a different destination.
+      if (next !== this.transport || !(err instanceof ApplicationOffline)) next.close();
+      if (err instanceof ConnectionMismatch || err instanceof ApplicationOffline) throw err;
+      throw new Error(checkService);
+    } finally {
+      this.candidate = undefined;
+    }
+  }
 
   // ---- CdpAdapter ----
   // 同步方法（listTargets）在 WS 异步环境下用连接后的缓存满足接口签名。
   private targetsCache: TargetInfo[] = [];
 
   async connect(opts?: ConnectOptions): Promise<void> {
-    await this.call('connect', opts);
+    this.expectedPort = opts?.port;
+    // This is the operation that establishes a destination, not an operation on it.
+    await this.transport.call('connect', [opts]);
     // 连接后立即拉取一次目标列表缓存（供同步 listTargets 返回）
     this.targetsCache = (await this.call<TargetInfo[]>('listTargets')) ?? [];
   }

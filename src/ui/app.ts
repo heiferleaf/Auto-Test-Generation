@@ -13,6 +13,8 @@
 import { UiShell, type UiKernel } from './shell';
 import type { Locator } from '../cdp/contracts';
 import { WsKernel } from './ws-kernel';
+import { RpcTransportError } from '../transport/rpc-client';
+import { checkApplication, checkService } from './workbench-reconnect';
 import { resolveCdpPort } from './cdp-port';
 import { playIntro } from './intro';
 import { openScriptPreview } from './script-preview';
@@ -137,9 +139,9 @@ function boot() {
       .then(() => { refreshHeader(); })
       .catch((e) => {
         if (!mount.isConnected) return; // A delayed bridge rejection belongs to the closed workbench.
-        // 不用 alert（jsdom/无头环境无实现，且不符合 spec 交互）；以横幅提示替代。
-        console.error('[UiShell] 连接靶机失败:', e instanceof Error ? e.message : e);
-        shell.setBanner(`未连接靶机：调试端口 ${cdpPort} 及自动探测的本机 /json 均无 DevTools。请先用启动脚本打开靶机。当前面板仅可手动插入/编辑步骤。`);
+        // A failed socket handshake tells us nothing about the application or its ports.
+        console.error('[UiShell] 连接失败:', e instanceof Error ? e.message : e);
+        shell.setBanner(e instanceof RpcTransportError ? checkService : checkApplication);
       });
   }
 
