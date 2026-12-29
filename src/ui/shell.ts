@@ -69,6 +69,13 @@ const shotSourceLabel = {
 };
 type ShotSource = keyof typeof shotSourceLabel;
 type StoredShot = { png: string; source: ShotSource; unreadable?: boolean };
+type FailureScene = {
+  stepId: string;
+  state: 'capturing' | 'ready' | 'unavailable';
+  shot?: StoredShot;
+  rect?: VisualRect;
+  error?: string;
+};
 
 /** 预演单步结论。**只有两种**：找到了 / 当前状态下不存在。后者不是失败。 */
 export type DryRunOutcome = 'found' | 'notYetPresent';
@@ -497,6 +504,8 @@ export class UiShell {
   private bannerDemo = false;
   /** 每步一张靶机截图（不进 Step JSON）。key = step.id。 */
   private stepShots = new Map<string, StoredShot>();
+  /** Only an accepted run image belongs to the script. The current action may still be rejected. */
+  private actionPreview?: { stepId: string; shot: StoredShot };
   private displayedShots = new WeakMap<HTMLImageElement, StoredShot>();
   private invalidatedShots = new Map<string, string>();
   private missingRunShots = new Set<string>();
@@ -705,9 +714,12 @@ export class UiShell {
         break;
       case 'run-all':
         if (!this.connected) {
-          this.runNoticeText = '未连接靶机，无法运行';
-          this.stoppedStep = undefined;
-          this.render();
+          const message = '未连接靶机，无法运行';
+          if (this.stoppedStep || this.runNoticeText) this.setBanner(message);
+          else {
+            this.runNoticeText = message;
+            this.syncRunNotice();
+          }
           break;
         }
         void this.runAll().catch((err) => {
@@ -740,12 +752,31 @@ export class UiShell {
     if (runId && (runId !== this.activeRunId || runId === this.completedRunId)) return;
     if (!stepId || !status) return;
     // 运行中先展示桥端预拍；同一次运行结束后的共享现场优先。
-    if (status === 'running' && typeof d.shot === 'string' && d.shot) {
-      this.shotRequests.delete(stepId);
-      this.storedStepShot(stepId, d.shot, 'preview');
+    if (status === 'running') {
+      this.clearActionPreview();
+      if (typeof d.shot === 'string' && d.shot) {
+        this.shotRequests.delete(stepId);
+        this.actionPreview = { stepId, shot: { png: d.shot, source: 'preview' } };
+        this.cfgView?.setShot(stepId, true);
+      }
+    } else if (this.actionPreview?.stepId === stepId) {
+      // Standalone kernels only acknowledge progress. A shared run supplies its own final images.
+      if (status === 'pass' && !runId && !this.activeRunId) {
+        this.storedStepShot(stepId, this.actionPreview.shot.png, 'preview');
+      }
+      this.clearActionPreview();
     }
     this.setStepStatus(stepId, status);
   };
+
+  private clearActionPreview(): void {
+    if (!this.actionPreview) return;
+    const { stepId } = this.actionPreview;
+    this.actionPreview = undefined;
+    const saved = this.stepShots.get(stepId);
+    this.cfgView?.setShot(stepId, !!saved && !saved.unreadable);
+    if ((this.previewStepId ?? this.selectedStepId) === stepId) this.applyPreview();
+  }
 
   /** 图片与来源共同替换、失效或删除，步骤是否通过另由执行回执决定。 */
   private storedStepShot(stepId: string, png: string, source: ShotSource): void {
@@ -781,7 +812,7 @@ export class UiShell {
   // 导入、改稿或本地请求未被接纳时，即使内容改回原样，仍不能恢复上轮执行证据。
   private localDraft = false;
   private sharedRunMatchesScript = false;
-  private sharedFailure?: SharedRun['failure'];
+  private completedLocalRun?: SharedRun;
   /** 换稿或开始执行后，停止上一份共享草稿的逐步观察。 */
   private shotBackfillGen = 0;
   private captureGeneration = 0;
@@ -804,6 +835,17 @@ export class UiShell {
     this.bannerText = wasRecording
       ? '调试连接已断开，录制已停止。已保留收到的步骤；尾部未取回，录制可能不完整，请核对后再运行。'
       : '调试连接已断开，点选已取消；请明确重新连接后再点选。';
+    this.mount.querySelector('[data-recording-banner]')?.remove();
+    this.mount.querySelector('[data-pick-mode]')?.remove();
+    this.mount.querySelector('.ui-shell-recording-label')?.remove();
+    this.mount.querySelector('.rec-dot')?.classList.remove('on');
+    const record = this.mount.querySelector<HTMLButtonElement>('[data-action="toggle-record"]');
+    if (record) this.syncRecordButton(record);
+    this.mount.setAttribute('data-layout', this.layoutMode());
+    const subtitle = this.mount.querySelector<HTMLElement>('[data-cfg] .ui-shell-pane-subtitle');
+    if (subtitle) subtitle.textContent = this.flowSubtitle();
+    this.updatePreviewContext(this.previewStepId ?? this.selectedStepId);
+    this.syncBanner();
     return true;
   }
 
@@ -811,32 +853,39 @@ export class UiShell {
     // A pending start can overlap another owner's live preview. Neither
     // subscription may consume messages queued on the closed transport.
     this.kernel.off?.('recording-preview', this.onRecordingPreview);
+    const run = this.sharedSnapshot?.run;
+    const awaitingResult = run?.kind === 'script' && run.status === 'running';
+    this.connected = false;
+    this.externalMode = 'idle';
+    this.cancelPendingShots();
     const preparing = !!this.pendingRecording;
     if (preparing) this.endDisconnectedCapture();
     if ((this.observed.live || this.observed.completed) && !this.running && !this.pickMode && !this.recording) {
-      this.connected = false;
-      this.externalMode = 'idle';
-      this.shotRequests.clear();
       if (this.observed.live) this.clearObservedRecording();
-      if (preparing) this.render();
-      else this.syncActivityControls();
+      this.syncActivityControls();
       this.setBanner(this.observed.completed
         ? '工作台连接已断开。本轮完整录制已收到，可以追加或忽略。'
         : '工作台连接中断，本轮录制未完成。已保留当前脚本。');
       return;
     }
-    this.endDisconnectedCapture();
-    this.connected = false;
-    this.recording = false;
-    this.recordingStopping = false;
-    this.pickMode = false;
-    this.pickTarget = undefined;
-    this.kernel.off?.('recording', this.onRecordingPush);
-    this.kernel.off?.('pick', this.onPick);
-    this.shotRequests.clear();
-    this.runNoticeText = '连接已断开，已发送操作的执行结果未确认；请重新连接核实，勿自动重试。';
-    this.render();
+    const captureEnded = this.endDisconnectedCapture() || preparing;
+    this.clearActionPreview();
+    if ((this.running && !this.completedLocalRun) || (awaitingResult && this.sharedRunMatchesScript)) {
+      for (const [id, status] of this.stepStatus) {
+        if (status === 'running') this.setStepStatus(id, 'pending');
+      }
+      this.runNoticeText = '工作台连接已断开，执行结果未确认。请重新连接核实，勿自动重试。';
+      this.syncRunNotice();
+    }
+    // A status change must not rebuild the inspector from its last saved copy.
+    this.syncActivityControls();
+    if (!captureEnded) this.setBanner('工作台连接已断开。已保留当前脚本。');
   };
+
+  private cancelPendingShots(): void {
+    ++this.shotBackfillGen;
+    this.shotRequests.clear();
+  }
 
   private onPlaybackOrigin = (data: unknown): void => {
     const origin = data as { runId?: unknown; local?: unknown } | null;
@@ -860,10 +909,11 @@ export class UiShell {
     const previousRun = this.sharedSnapshot?.run;
     const wasPicking = this.sharedSnapshot?.mode === 'picking';
     this.sharedSnapshot = snapshot;
+    if (this.connected && !snapshot.connected) this.cancelPendingShots();
     this.connected = snapshot.connected;
     if (!snapshot.connected && this.endDisconnectedCapture()) {
       this.externalMode = snapshot.mode;
-      this.render(); return;
+      this.syncActivityControls(); return;
     }
     if (wasPicking && this.pickMode && snapshot.mode === 'idle') {
       // A successful pick is delivered before the idle snapshot. No hit here means capture was lost.
@@ -887,7 +937,7 @@ export class UiShell {
         this.localDraft = false;
         this.sharedRunMatchesScript = true;
         if (run.status !== 'running') {
-          this.sharedFailure = run.failure;
+          this.completedLocalRun = run;
           this.applySharedRunNotice(run);
           this.syncRunNotice();
         }
@@ -919,8 +969,7 @@ export class UiShell {
       this.syncActivityControls();
       return;
     }
-    this.stepStatus.clear();
-    for (const [id, status] of Object.entries(run.steps)) this.stepStatus.set(id, status);
+    this.restoreRunSteps(run);
     if ((run.status === 'passed' || run.status === 'failed') && run.result) {
       this.applyRunSummary(run.result, run.fromStepId);
     }
@@ -934,6 +983,12 @@ export class UiShell {
   private recordingStart?: Promise<void>;
   /** Only commit early owner events once the server has confirmed whose capture won. */
   private pendingRecording?: InteractionEvent[];
+
+  private restoreRunSteps(run: SharedRun): void {
+    this.actionPreview = undefined;
+    this.stepStatus.clear();
+    for (const [id, status] of Object.entries(run.steps)) this.stepStatus.set(id, status);
+  }
 
   /** Keep the stopping position and the server's assessment together across later renders. */
   private applySharedRunNotice(run: SharedRun): void {
@@ -995,7 +1050,8 @@ export class UiShell {
   async disconnect(): Promise<void> {
     await this.kernel.disconnect();
     this.connected = false;
-    this.render();
+    this.cancelPendingShots();
+    this.syncActivityControls();
   }
 
   // ---- 录制 ----
@@ -2026,7 +2082,7 @@ export class UiShell {
   private stepStatus = new Map<string, StepRunStatus>();
   /** A step can stop playback even when its action's outcome is still unknown. */
   private stoppedStep?: { id: string; failed: boolean };
-  private failureScene?: { stepId: string; state: 'capturing' | 'ready' | 'unavailable'; rect?: VisualRect; error?: string };
+  private failureScene?: FailureScene;
   /** 未连接点运行全部等：不依赖 failedStepId 的提醒文案。 */
   private runNoticeText?: string;
 
@@ -2114,7 +2170,7 @@ export class UiShell {
   private syncAllCfgShots(): void {
     if (!this.cfgView) return;
     for (const s of this.flattenSteps()) {
-      const shot = this.stepShots.get(s.id);
+      const shot = this.previewShot(s.id);
       this.cfgView.setShot(s.id, !!shot && !shot.unreadable);
     }
   }
@@ -2162,8 +2218,7 @@ export class UiShell {
     if (this.running || this.externalMode !== 'idle' || this.recording || this.pickMode || this.recordingStopping) return { ok: false };
     this.running = true;
     this.requestedStart = fromStepId;
-    ++this.shotBackfillGen;
-    this.shotRequests.clear();
+    this.cancelPendingShots();
     this.resetRunStatus();
     this.render();
     try { return await this.runCurrentScript(fromStepId); }
@@ -2191,7 +2246,8 @@ export class UiShell {
       // playback 抛错（桥校验失败、WS 断开、if 条件崩）以前会让 res 未赋值，
       // 后面读 res.ok 再抛一次，void runAll() 吞掉 → 用户点「运行全部」零反馈。
       const msg = err instanceof Error ? err.message : String(err);
-      this.runNoticeText = `运行失败：${msg}`;
+      const uncertain = err instanceof Error && 'delivery' in err && err.delivery === 'unknown';
+      this.runNoticeText = uncertain ? msg : `运行失败：${msg}`;
       res = { ok: false };
     } finally {
       // 退订必须与订阅配对，否则多次 runAll 的回调会叠加。
@@ -2202,10 +2258,14 @@ export class UiShell {
       this.runIndex = undefined;
     }
 
+    // A terminal publication for this exact request survives a lost RPC reply.
+    const sharedRun = this.completedLocalRun;
+    if (sharedRun) {
+      this.restoreRunSteps(sharedRun);
+      res = sharedRun.result ?? res;
+    } else this.clearActionPreview();
     this.applyRunSummary(res, fromStepId, runSteps);
-    const sharedRun = this.sharedSnapshot?.run;
-    // The terminal event may precede the RPC reply, which carries no certainty about the action.
-    if (sharedRun?.kind === 'script' && sharedRun.id === this.activeRunId && sharedRun.status !== 'running') {
+    if (sharedRun) {
       this.applySharedRunNotice(sharedRun);
     } else if (res.ok) {
       this.stoppedStep = undefined;
@@ -2221,7 +2281,7 @@ export class UiShell {
     // 失败高亮（spec §2.7）：把失败步滚入视口，让用户一眼定位到崩点。
     if (!res.ok && res.failedStepId) {
       this.scrollStepIntoView(res.failedStepId);
-      if (this.sharedFailure?.stepId === res.failedStepId) this.applySharedFailure(this.sharedFailure);
+      if (sharedRun?.failure?.stepId === res.failedStepId) this.applySharedFailure(sharedRun.failure);
       else await this.captureFailureScene(res.failedStepId);
     }
     return res;
@@ -2318,7 +2378,8 @@ export class UiShell {
     this.stoppedStep = undefined;
     this.runNoticeText = undefined;
     this.failureScene = undefined;
-    this.sharedFailure = undefined;
+    this.completedLocalRun = undefined;
+    this.actionPreview = undefined;
     this.activeRunId = undefined;
     // 重建回调从已清空的状态表和现存图片中恢复两类标记。
     this.cfgView?.update(this.script);
@@ -2342,17 +2403,22 @@ export class UiShell {
     return plan;
   }
 
-  /** Replace the recording image with this run's failure scene; never substitute another target. */
+  /** A failure is evidence for this run only. It must never replace a saved step illustration. */
+  private previewShot(stepId: string): StoredShot | undefined {
+    if (this.actionPreview?.stepId === stepId) return this.actionPreview.shot;
+    return this.failureScene?.stepId === stepId ? this.failureScene.shot : this.stepShots.get(stepId);
+  }
+
   private async captureFailureScene(stepId: string): Promise<void> {
     const step = this.findStep(stepId);
     if (!step) return;
-    const scene: NonNullable<UiShell['failureScene']> = { stepId, state: 'capturing' };
+    const scene: FailureScene = { stepId, state: 'capturing' };
     this.failureScene = scene;
     this.selectedStepId = stepId;
     this.selectedIds = new Set([stepId]);
     this.previewStepId = stepId;
     this.previewFromHover = false;
-    this.stepShots.delete(stepId);
+    this.shotRequests.delete(stepId);
     this.render();
     if (typeof step.target === 'object') {
       // The client cannot recover a run-local Frame from the current observation cursor.
@@ -2361,9 +2427,9 @@ export class UiShell {
       this.showFailureScene(scene);
       return;
     }
-    await this.captureStepShot(stepId, 'run', undefined, step.target);
+    await this.captureStepShot(stepId, scene, undefined, step.target);
     if (this.failureScene !== scene) return;
-    const stored = this.stepShots.get(stepId);
+    const stored = scene.shot;
     scene.state = stored && !stored.unreadable ? 'ready' : 'unavailable';
     const locator = shotLocatorOf(step);
     if (scene.state === 'ready' && locator) {
@@ -2385,23 +2451,22 @@ export class UiShell {
     this.shotRequests.delete(stepId);
     this.selectedStepId = stepId; this.selectedIds = new Set([stepId]);
     this.previewStepId = stepId; this.previewFromHover = false;
-    if (failure.pngBase64) this.storedStepShot(stepId, failure.pngBase64, 'run');
-    else this.stepShots.delete(stepId);
-    this.failureScene = { stepId, state: failure.pngBase64 ? 'ready' : 'unavailable', rect: failure.rect, error: failure.error };
+    const shot: StoredShot | undefined = failure.pngBase64 ? { png: failure.pngBase64, source: 'run' } : undefined;
+    this.failureScene = { stepId, shot, state: shot ? 'ready' : 'unavailable', rect: failure.rect, error: failure.error };
     this.render();
   }
 
   private ownsPreviewImage(stage: HTMLElement, stepId: string, image: HTMLImageElement): boolean {
-    const stored = this.stepShots.get(stepId);
+    const stored = this.previewShot(stepId);
     return !!stored && !stored.unreadable && this.displayedShots.get(image) === stored &&
       image.parentElement === stage && stage.dataset.previewStep === stepId && this.mount.contains(stage);
   }
 
-  private showFailureScene(scene: NonNullable<UiShell['failureScene']>): void {
+  private showFailureScene(scene: FailureScene): void {
     const stage = this.mount.querySelector<HTMLElement>('[data-stage]');
     if (!stage || stage.dataset.previewStep !== scene.stepId || this.failureScene !== scene) return;
     stage.querySelector('[data-scene-notice]')?.remove();
-    if (this.stepShots.get(scene.stepId)?.unreadable) {
+    if (scene.shot?.unreadable) {
       stage.dataset.failureCapture = 'unavailable';
       return;
     }
@@ -2577,7 +2642,7 @@ export class UiShell {
     await this.captureStepShot(step.id, 'observation', shotLocatorOf(step), target);
   }
 
-  private async captureStepShot(stepId: string, source: ShotSource, loc?: Locator, target?: string): Promise<void> {
+  private async captureStepShot(stepId: string, source: ShotSource | FailureScene, loc?: Locator, target?: string): Promise<void> {
     const ticket = ++this.nextShotRequest;
     this.shotRequests.set(stepId, ticket);
     const capture = this.captureStepShotNow(stepId, source, loc, target, ticket);
@@ -2590,7 +2655,7 @@ export class UiShell {
   }
 
   /** 抓当前靶机画面，绑到该 step.id。有 locator 时先在靶机上画框再拍；target 用步骤上的窗口，不看下拉。 */
-  private async captureStepShotNow(stepId: string, source: ShotSource, loc: Locator | undefined, target: string | undefined, ticket: number): Promise<void> {
+  private async captureStepShotNow(stepId: string, source: ShotSource | FailureScene, loc: Locator | undefined, target: string | undefined, ticket: number): Promise<void> {
     if (!this.connected) return;
     try {
       const opts: { highlight?: Locator; target?: string } = {};
@@ -2602,7 +2667,12 @@ export class UiShell {
       const png = pngBase64(buf);
       if (this.shotRequests.get(stepId) !== ticket) return;
       if (!png || png.length < 8) return;
-      this.storedStepShot(stepId, png, source);
+      if (typeof source === 'string') this.storedStepShot(stepId, png, source);
+      else {
+        if (this.failureScene !== source) return;
+        source.shot = { png, source: 'run' };
+        this.cfgView?.setShot(stepId, true);
+      }
       if ((this.previewStepId ?? this.selectedStepId) === stepId) this.applyPreview();
     } catch (err) {
       if (this.shotRequests.get(stepId) === ticket && this.invalidatedShots.has(stepId)) {
@@ -2642,7 +2712,7 @@ export class UiShell {
     context.textContent = failure ? '本次失败现场' : this.recording ? '最近录制步骤 · 截图'
       : !stepId ? '选择步骤查看截图' : status === 'pass' ? '选中步骤 · 已通过'
       : status === 'fail' ? '选中步骤 · 执行失败' : status === 'running' ? '当前步骤 · 执行中' : '选中步骤 · 本轮未执行';
-    const shot = stepId && this.stepShots.get(stepId);
+    const shot = stepId && this.previewShot(stepId);
     if (shot && !shot.unreadable && !failure && !this.recording) {
       context.textContent += ' · ' + shotSourceLabel[shot.source];
       if ((status === 'running' || this.externalMode === 'running') && shot.source !== 'preview' && shot.source !== 'run') {
@@ -2664,7 +2734,7 @@ export class UiShell {
     stage.querySelector('[data-scene-notice]')?.remove();
     if (this.failureScene?.stepId !== stepId) stage.removeAttribute('data-failure-capture');
     stage.removeAttribute('data-preview-empty');
-    const shot = this.stepShots.get(stepId);
+    const shot = this.previewShot(stepId);
     const hint = stage.querySelector('[data-frame]') as HTMLElement | null;
     const previous = stage.querySelector<HTMLImageElement>('img.ui-shell-frame-img');
     if (!shot || shot.unreadable) {
@@ -2832,6 +2902,7 @@ export class UiShell {
     this.previewFromHover = false;
     this.bannerText = '';
     this.stepShots.clear();
+    this.actionPreview = undefined;
     this.invalidatedShots.clear();
     this.missingRunShots.clear();
     this.hydrateShots(parseShotsMap(this.script), source);
@@ -3310,6 +3381,18 @@ export class UiShell {
     return field;
   }
 
+  private flowSubtitle(): string {
+    return this.pendingRecording ? '准备录制' : this.recording ? '正在捕获操作'
+      : this.script.note || '拖拽调序 · 框选打包 · 单选编辑';
+  }
+
+  private syncRecordButton(rec: HTMLButtonElement): void {
+    rec.textContent = this.pendingRecording ? '准备中…' : this.recording ? '停止录制' : '开始录制';
+    rec.prepend(workbenchIcon('toggle-record'));
+    rec.dataset.recording = this.pendingRecording ? 'pending' : String(this.isRecording());
+    rec.classList.toggle('danger', this.isRecording());
+  }
+
   // ---- 渲染（全量重渲染，步骤规模小，简单优先）----
 
   render(): void {
@@ -3328,7 +3411,8 @@ export class UiShell {
       this.stoppedStep = undefined;
       this.runNoticeText = undefined;
       this.failureScene = undefined;
-      this.sharedFailure = undefined;
+      this.completedLocalRun = undefined;
+      this.actionPreview = undefined;
     }
     this.renderedScriptKey = currentScriptKey;
     this.indexPreviewSteps();
@@ -3426,13 +3510,8 @@ export class UiShell {
     };
     {
       const rec = document.createElement('button');
-      rec.textContent = this.pendingRecording ? '准备中…' : this.recording ? '停止录制' : '开始录制';
-      rec.prepend(workbenchIcon('toggle-record'));
       rec.setAttribute('data-action', 'toggle-record');
-      rec.setAttribute('data-recording', this.pendingRecording ? 'pending' : String(this.isRecording()));
-      rec.disabled = !this.connected && !this.recording;
-      if (this.isRecording()) rec.className = 'danger';
-      else rec.className = '';
+      this.syncRecordButton(rec);
       actions.appendChild(rec);
     }
     const insertBtn = addBtn('插入步骤 ▾', 'insert');
@@ -3476,8 +3555,7 @@ export class UiShell {
     const cfgTitle = document.createElement('div');
     cfgTitle.className = 'ui-shell-pane-title';
     cfgTitle.innerHTML = '<span class="ui-shell-pane-heading">步骤流图</span><span class="ui-shell-pane-subtitle"></span>';
-    cfgTitle.querySelector('.ui-shell-pane-subtitle')!.textContent = this.pendingRecording
-      ? '准备录制' : this.recording ? '正在捕获操作' : this.script.note || '拖拽调序 · 框选打包 · 单选编辑';
+    cfgTitle.querySelector('.ui-shell-pane-subtitle')!.textContent = this.flowSubtitle();
     cfg.appendChild(cfgTitle);
     this.observed.mount(cfg);
     const cfgTree = document.createElement('div');

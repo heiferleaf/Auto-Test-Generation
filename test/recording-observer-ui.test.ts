@@ -422,7 +422,7 @@ it('旁观工作台自己的 WebSocket 断开时丢弃残稿，发起方仍能�
   expect(ui.actions).toEqual([]);
 });
 
-it.each(['断线后追加', '断线后忽略', '拒绝后追加', '拒绝后忽略', '确认新一轮'])('本机准备开录期间保留上轮完整预览，%s', async outcome => {
+it.each(['断线后追加', '断线后忽略', '拒绝后追加', '拒绝后忽略', '确认新一轮', '编辑中断线'])('本机准备开录期间保留上轮完整预览，%s', async outcome => {
   const ui = await fixture();
   await ui.boot();
   await ui.owner.call('startRecording');
@@ -441,7 +441,22 @@ it.each(['断线后追加', '断线后忽略', '拒绝后追加', '拒绝后忽�
   await vi.waitFor(() => expect(start.held()).toBe(true));
   expect.soft(previous()).toEqual(expected);
   expect(ui.button('toggle-record')?.dataset.recording).not.toBe('true');
-  if (outcome === '确认新一轮') {
+  if (outcome === '编辑中断线') {
+    const value = '  正在修订的备注  ';
+    const field = ui.edit('memo', value);
+    expect(field.matches(':disabled, [readonly]')).toBe(false);
+    field.focus();
+    expect(ui.doc.activeElement).toBe(field);
+    await start.disconnect();
+    await vi.waitFor(() => expect(ui.doc.querySelector('[data-conn-status]')?.textContent).toMatch(/未连接|断开|失联/));
+    expect.soft(ui.doc.activeElement === field, '开录准备中断线仍保留焦点').toBe(true);
+    expect.soft(ui.doc.querySelector<HTMLInputElement>('[data-edit-field="params.value"]')?.value).toBe(value);
+    expect(previous()).toEqual(expected);
+    expect(await ui.exported()).toEqual(draft);
+    ui.click('save-edit');
+    ui.click('append-recording');
+    expect((await ui.exported()).steps).toMatchObject([draft.steps[0], { id: 'memo', params: { value } }, plus]);
+  } else if (outcome === '确认新一轮') {
     start.release();
     await vi.waitFor(() => expect(ui.button('toggle-record')?.dataset.recording).toBe('true'));
     expect(ui.preview()).toBeNull();

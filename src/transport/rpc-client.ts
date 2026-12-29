@@ -64,6 +64,8 @@ export class RpcClient {
       this.socket.onclose = () => end('TRANSPORT_CLOSED');
       this.socket.onerror = () => end('TRANSPORT_ERROR');
       this.socket.onmessage = event => {
+        // Events already queued by a closed socket no longer describe the active session.
+        if (this.closed) return;
         let msg: any;
         try { msg = JSON.parse(String(event.data)); } catch { return; }
         if (msg?.type === 'event' && typeof msg.event === 'string') { this.emit(msg.event, msg.data); return; }

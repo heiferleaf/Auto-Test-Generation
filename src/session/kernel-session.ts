@@ -130,14 +130,16 @@ export class KernelSession {
             } catch (error) { run.error ??= `步骤 ${stepId} 截图缺失：${error instanceof Error ? error.message : String(error)}`; }
           }
         }, fromStepId);
-        run.result = result;
         const subject = failureSubjectOf(result);
-        run.status = result.ok ? 'passed' : 'failed';
-        if (subject?.phase === 'action-acknowledgement') run.status = 'unknown';
+        // A disconnect can publish session state while we are gathering evidence.
+        // Keep the run in progress until the result and its scene can be observed together.
+        const failure = !result.ok && result.failedStepId
+          ? await this.failureScene(result.failedStepId, index.get(result.failedStepId), subject)
+          : undefined;
+        run.result = result;
+        if (failure) run.failure = failure;
         if (result.error) run.error = run.error ? `${result.error}；${run.error}` : result.error;
-        if (!result.ok && result.failedStepId) {
-          run.failure = await this.failureScene(result.failedStepId, index.get(result.failedStepId), subject);
-        }
+        run.status = subject?.phase === 'action-acknowledgement' ? 'unknown' : result.ok ? 'passed' : 'failed';
         // Bind the reply to its own completed run before publishing idle to the next caller.
         if (!receipt || kind !== 'script') return result;
         const progress = { ...run.steps };
