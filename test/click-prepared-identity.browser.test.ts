@@ -1,17 +1,14 @@
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { PNG } from 'pngjs';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import type { RunResultWithProgress } from '../src/types/run';
 import { SCRIPT_SCHEMA, type Locator, type Script, type Step } from '../src/types/step';
-import { useOrderSession } from './helpers/independent-order-session';
+import { surfaces, type Surface, useScopedClickSession } from './helpers/scoped-click-session';
 import { expectReadFailure } from './helpers/read-text-failure';
 
 const executablePath = process.env.ATG_RENDERED_TEXT_ELECTRON;
-const surfaces = ['主页面', '同源子页', '独立内嵌页'] as const;
-type Surface = typeof surfaces[number];
 type Change = '稳定' | '换按钮' | '仅换接收按钮' | '仅换定位文案' | '原件改成删除';
 type Scene = '普通按钮' | '范围精确文字' | '旧选择器失效' | '长标题' | '录制原稿' | '原生折叠面板';
 const prefix = 'Coastal monitoring stations - monthly equipment inspection, maintenance, shipping and delivery review. '.repeat(2);
@@ -185,39 +182,8 @@ function checkPicture(shot: string, surface: Surface, round: number, scene: Scen
 }
 
 describe.runIf(!!executablePath)('预拍后点击仍属于原订单', () => {
-  const fixture = fileURLToPath(new URL('./fixtures/scoped-click/main.cjs', import.meta.url));
-  const session = useOrderSession({ executablePath: executablePath!, fixture });
-  const { call } = session;
+  const { session, call, inspect, mount } = useScopedClickSession(executablePath!);
   let round = 0;
-
-  function inspect(surface: Surface, source: string) {
-    if (surface === '主页面') return session.page.evaluate(source);
-    if (surface === '同源子页') return session.page.frame({ name: 'orders' })!.evaluate(source);
-    return session.page.locator('webview').evaluate((el, code) =>
-      (el as HTMLElement & { executeJavaScript(source: string): Promise<unknown> }).executeJavaScript(code), source);
-  }
-
-  async function mount() {
-    const { page } = session;
-    await page.waitForFunction(() => document.body?.dataset.guestReady === 'yes');
-    await page.evaluate(async () => {
-      const frame = document.createElement('iframe');
-      frame.name = 'orders';
-      frame.style.cssText = 'display:block;width:740px;height:160px;border:0';
-      frame.srcdoc = '<!doctype html><title>订单子页</title><main></main>';
-      const ready = new Promise<void>(resolve => frame.onload = () => resolve());
-      document.querySelector('webview')!.before(frame);
-      await ready;
-      if (!frame.contentDocument?.querySelector('main')) throw new Error('缺少同源订单页');
-    });
-    const targets = await call<Array<{ id: string; type: string; title: string }>>('app.list_targets');
-    const id = (type: string, title: string) => {
-      const matches = targets.filter(t => t.type === type && t.title === title);
-      expect(matches).toHaveLength(1);
-      return matches[0].id;
-    };
-    return { 主页面: id('page', 'Scoped ledger'), 同源子页: id('webview', '订单子页'), 独立内嵌页: id('webview', 'Scoped guest ledger') };
-  }
 
   async function userClick(surface: Surface, panel: boolean) {
     const { page } = session;

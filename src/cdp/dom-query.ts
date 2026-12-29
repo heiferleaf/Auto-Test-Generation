@@ -1,4 +1,5 @@
 import { MODAL_SCOPE_SOURCE } from './modal-scope';
+import { CHECK_MENU_OWNER } from './menu-owner';
 import { hasLongExactCaption, LONG_CAPTION_SUBJECT_SOURCE } from './long-caption';
 import type { Locator } from '../types/step';
 import { EDIT_CONTEXT_VISUAL_OWNER_SOURCE } from './edit-context-visual-owner';
@@ -451,6 +452,7 @@ const CHECK_PATH_COMMAND = `
   ${SUBMISSION_OWNER_SOURCE}
   ${RENDERED_TEXT_SOURCE}
   ${COMMAND_CAPTION_SOURCE}
+  ${CHECK_MENU_OWNER}
   let command = subject;
   for (let node = subject; node; node = composedParent(node)) {
     if (independentAction(node) || attrOf(node, 'data-action') !== null) { command = node; break; }
@@ -511,6 +513,7 @@ export const VERIFY_COMMAND_SOURCE = `{
 export const COMMAND_GUARD = `(el, exactCaption) => {
   ${DISCLOSURE_SUMMARY_SOURCE}
   ${ELEMENT_NAME_SOURCE}
+  ${VISIBILITY_SOURCE}
   const context = { exactCaption };
   const verify = () => {
     if (!el.isConnected || el.ownerDocument !== document) throw new Error('CLICK: 原点击对象已从页面移除');
@@ -596,6 +599,7 @@ export function componentClickSource(locator: Locator): string {
     const loc = ${JSON.stringify(locator)};
     ${CLICK_SUBJECT_SOURCE}
     ${ELEMENT_NAME_SOURCE}
+    ${VISIBILITY_SOURCE}
     ${identityMatcherSource(false)}
     const modal = (${MODAL_SCOPE_SOURCE})(document);
     const candidates = nodes.filter(matchesIdentity);
