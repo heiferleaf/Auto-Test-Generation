@@ -118,6 +118,7 @@ function checkAction(steps: Step[], action: string, expected: string | null, rea
 
 describe('WorkBuddy draft protection', () => {
   const generate = office('generate-report');
+  const model = '<button>Select model: Hy4 flash</button>';
   const editor = (text: string) => `<div contenteditable="true" role="textbox">${text}</div>`;
   const send = '<button aria-label="发送" disabled>发送</button>';
 
@@ -126,24 +127,24 @@ describe('WorkBuddy draft protection', () => {
     expect(actions.map(s => s.id)).toEqual(['write-material', 'dispatch-once']);
     const write = actions[0];
     expect(write).toMatchObject({ type: 'fill', target: '{{HOST_TARGET_ID}}' });
-    show('<input value="保留原备注">' + editor('') + send);
+    show(model + '<input value="保留原备注">' + editor('') + send);
     const fields = targets(write.locator!);
     expect(fields).toHaveLength(1);
     expect(fields[0]).toBe(window.document.querySelector('[contenteditable]'));
-    show(editor(write.params!.value!) + '<button>发送给联系人</button><button id="submit" aria-label="发送"></button>');
+    show(model + editor(write.params!.value!) + '<button>发送给联系人</button><button id="submit" aria-label="发送"></button>');
     checkAction(generate, 'dispatch-once', 'submit');
   });
 
   it('requires a single empty editor before filling even with Send disabled', () => {
     const guards = between(generate, 'selected-model', 'write-material');
     for (const body of [editor(''), editor('<p>用户的输入</p>'), editor('') + editor('别的草稿'), '']) {
-      show(body + send);
+      show(model + body + send);
       expect.soft(guards.every(passes), body).toBe(body === editor(''));
     }
   });
 
   it('does not treat a blank nested textbox as an empty editing host', () => {
-    show('<div contenteditable="true"><p>尚未发出的采购草稿</p>' + editor('') + '</div>' + send);
+    show(model + '<div contenteditable="true"><p>尚未发出的采购草稿</p>' + editor('') + '</div>' + send);
     const guards = between(generate, 'selected-model', 'write-material');
     expect(guards.every(passes)).toBe(false);
     expect(window.document.querySelector('p')!.textContent).toBe('尚未发出的采购草稿');
@@ -154,10 +155,10 @@ describe('WorkBuddy draft protection', () => {
     const prompt = generate.find(s => s.id === 'write-material')!.params!.value!;
     expect(prompt).toContain(word);
     for (const text of [prompt, prompt.replaceAll(caseId, 'WB-OLD'), prompt + ' 同时分享给联系人']) {
-      show(editor(text) + send.replace(' disabled', ''));
+      show(model + editor(text) + send.replace(' disabled', ''));
       expect.soft(guards.every(passes), text).toBe(text === prompt);
     }
-    show(editor('别的草稿') + editor(prompt) + send.replace(' disabled', ''));
+    show(model + editor('别的草稿') + editor(prompt) + send.replace(' disabled', ''));
     expect(guards.every(passes)).toBe(false);
   });
 
