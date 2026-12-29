@@ -58,7 +58,7 @@ export const LONG_CAPTION_SUBJECT_SOURCE = String.raw`
       && renderedTextOf(el) === loc.text && hasCompleteCaption(el, action) && visibleOf(action)) {
       if (limitToModal && !modal.allows(action)) blockedCaption = action;
       else {
-        if (subject) throw new Error('LOCATOR_AMBIGUOUS: 多个可操作对象具有相同的可见标题');
+        if (subject) throw new Error('LOCATOR_AMBIGUOUS: 多个可操作对象具有相同的可见标题。请核对所属区域或唯一的 testId');
         subject = action;
       }
     }

@@ -541,8 +541,15 @@ export function hoverSubjectReader(locator: Locator): string {
 // a name must compete in one scan, including after hover and before input.
 export const namedSubjects = 'button,a[href],input,select,textarea,option,summary,[role],[aria-label],[aria-labelledby],[title],[alt]';
 
+// Only static advice enters the renderer. A recheck can fail after the first interaction.
+export function disambiguation(locator?: Locator): string {
+  return !locator?.textExact && (locator?.name || locator?.text)
+    ? '；请核对完整名称或文字，用 textExact: true 精确匹配。仍有同名项时用所属区域或 testId 区分'
+    : '；请核对所属区域，用唯一的 testId 或区域内的 CSS 选择器区分';
+}
+
 /** Playwright supplies a structural candidate set. Recheck all business clues even after it shrinks to one. */
-export function visibleSubjectSource(identity?: Locator, action: 'CLICK' | 'FILL' = 'CLICK'): string {
+export function visibleSubjectSource(identity?: Locator, action: 'CLICK' | 'FILL' = 'CLICK', hint = identity): string {
   const checkCommand = action === 'CLICK';
   // Older recordings used the form key or the leading caption of an unlabelled clickable card.
   // Never let those hints override a real accessible name or an explicitly exact name.
@@ -576,7 +583,9 @@ export function visibleSubjectSource(identity?: Locator, action: 'CLICK' | 'FILL
         : identity ? 'if (!matchesIdentity(node)) continue;' : ''}
       if (!modal.allows(node)) { background = node; continue; }
       if (!visible(node)${action === 'FILL' ? ' && !editContextVisualOwnerOf(node)' : ''}) continue;
-      if (subject) throw new Error('LOCATOR_AMBIGUOUS: ' + (rechecking ? '定位结果已变化，' : '') + '定位信息匹配多个可见控件');
+      if (subject) throw new Error('LOCATOR_AMBIGUOUS: ' + (rechecking
+        ? '定位结果已变化，定位信息匹配多个可见控件'
+        : '定位信息匹配多个可见控件' + ${JSON.stringify(disambiguation(hint))}));
       subject = node;
     }
     if (!subject) modal.require(background);
@@ -605,7 +614,8 @@ export function componentClickSource(locator: Locator): string {
     const candidates = nodes.filter(matchesIdentity);
     const matches = candidates.filter(modal.allows);
     if (!matches.length) modal.require(candidates[0]);
-    if (matches.length > 1) throw new Error('LOCATOR_AMBIGUOUS: CSS 匹配多个元素');
+    if (matches.length > 1) throw new Error('LOCATOR_AMBIGUOUS: CSS 匹配多个元素' +
+      (context?.node ? '' : ${JSON.stringify(disambiguation(locator))}));
     const el = matches[0];
     if (!el || attrOf(el, 'aria-hidden') === 'true' || attrOf(el, 'inert') !== null) throw new Error('CLICK: 未找到可操作的元素');
     const subject = el;
@@ -728,14 +738,14 @@ export function elementOperationSource(locator: Locator, operation: string, opti
           nodes = nodes.filter(node => node.nodeType === 1 && (!scoped || scoped.has(node)) && matchesIdentity(node));
         ` : options?.modalScope ? 'if (modal.active && nodes.length > 1) nodes = nodes.filter(matchesIdentity);' : ''}
         const allowed = inScope(nodes);
-        if (allowed.length > 1) throw new Error('LOCATOR_AMBIGUOUS: XPath${options?.intersectXPath ? ' 与其他定位条件仍' : ' '}匹配多个元素');
+        if (allowed.length > 1) throw new Error('LOCATOR_AMBIGUOUS: XPath${options?.intersectXPath ? ' 与其他定位条件仍' : ' '}匹配多个元素' + ${JSON.stringify(disambiguation(locator))});
         el = allowed[0] || null;
       } else {
         el = document.evaluate(xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
       }
     } else if (loc.css) {
       const matches = inScope(matchingCssCandidates());
-      if (matches.length > 1) throw new Error('LOCATOR_AMBIGUOUS: CSS 匹配多个元素');
+      if (matches.length > 1) throw new Error('LOCATOR_AMBIGUOUS: CSS 匹配多个元素' + ${JSON.stringify(disambiguation(locator))});
       el = matches[0] || null;
     } else {
       const findMatch = (selector) => {
@@ -757,7 +767,7 @@ export function elementOperationSource(locator: Locator, operation: string, opti
             continue;
           }
           if (!requireUnique) return candidate;
-          if (found) throw new Error('LOCATOR_AMBIGUOUS: 语义定位匹配多个元素');
+          if (found) throw new Error('LOCATOR_AMBIGUOUS: 语义定位匹配多个元素' + ${JSON.stringify(disambiguation(locator))});
           found = candidate;
         }
         return found || background || hidden;

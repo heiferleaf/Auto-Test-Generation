@@ -196,6 +196,8 @@ npm.cmd run test:desktop -- test/desktop-start-visibility.electron.test.ts test/
 
 ## 完整定位与可见性
 
+从公开 MCP 的工具列表核实点击、填写、等待、观察的定位说明。以两个名字互相包含的业务对象和完全同名的对象对照，分别检查从快照取得的原名、未指定匹配方式、完整匹配、歧义提示和可行的消歧方法。公开单步与导入的脚本都检查真实事件、目标和次数。已完整匹配时不得仍建议只加完整匹配，不能把“目标已变化”或“提交结果未确认”说成已安全重试。使用独立界面避免软件名和业务词特化。
+
 - `npm test -- test/condition-identity-transport.test.ts` 测损坏响应、未命中、隐藏和可见状态，并在工作台上比较断言、等待和脚本分支。核对查询次数、未执行路径和副作用。
 - 设置 `CONDITION_IDENTITY_LIVE=1` 与 `INDEPENDENT_CHROME_EXE`，运行 `test/condition-identity-live.browser.test.ts`。另设 `ATG_RENDERED_TEXT_ELECTRON` 覆盖独立内嵌页。比较长标题、独立可访问名称、结构限定和同页干扰项，以实际点击为准。
 

@@ -10,7 +10,7 @@ import type { WebSocket as WsType } from 'ws';
 import type { Locator } from '../types/step';
 import { isNonActionableName, isNonActionableRole } from '../recorder/inject';
 import { acquireClickSubject, CARD_CLICK_POINT_SOURCE, CLICK_HANDLER_SOURCE, DISCLOSURE_OWNER, ELEMENT_CLICK_POINT_SOURCE, hoverOwnedPoint, UnconfirmedClickError, type ClickPoint } from './click-handler';
-import { COMMAND_GUARD, hasScopedExactText, visibleSubjectSource, componentClickSource, elementOperationSource, exactClickOperationSource, hasExactClickSubject, hasRecordedButtonPosition, hoverSubjectReader, namedSubjects } from './dom-query';
+import { COMMAND_GUARD, disambiguation, hasScopedExactText, visibleSubjectSource, componentClickSource, elementOperationSource, exactClickOperationSource, hasExactClickSubject, hasRecordedButtonPosition, hoverSubjectReader, namedSubjects } from './dom-query';
 import { discoverEmbeddedFrames } from './embedded-frames';
 import { draftLookup, editContextSelectionSource, fillPinnedDraft, fillPinnedField, type EditContextSelection } from './draft-fill';
 import { topLevelHitPoint } from './frame-hit-point';
@@ -645,7 +645,8 @@ async function resolveClickOnPage(page: Page | Frame, loc: Locator): Promise<Sco
     // A partial name or role alone can still match a different action after pointer movement.
     // Retain the matched query and the original command on both sides of hover.
     if ((l.name || l.text) && !l.css && !l.xpath && !l.testId) {
-      return { scope: cand, kind: 'named', match: visibleSubjectSource() };
+      // Playwright already matched the label or text. Retain the clue only for guidance.
+      return { scope: cand, kind: 'named', match: visibleSubjectSource(undefined, 'CLICK', l) };
     }
     // A selector can be unique inside each component and still match unrelated actions.
     // Never fall through to a page-wide label when the supplied scope is ambiguous.
@@ -769,7 +770,7 @@ export async function fillOnPage(page: Page | Frame, loc: Locator, value: string
         const { targets } = await resolveFillTargets(identities[0], references);
         if (targets.length > 1 || (targets.length === 1 &&
           !await targets[0].element.evaluate((node, pinned) => node === pinned, editor, { timeout: 1500 }))) {
-          throw new Error('FILL: locator 无法确定唯一编辑目标，请补充名称或定位信息');
+          throw new Error('FILL: locator 无法确定唯一编辑目标' + disambiguation(l));
         }
         await fillPinnedDraft(editor, identity, value, verifyTarget);
         return;
@@ -803,7 +804,10 @@ export async function fillOnPage(page: Page | Frame, loc: Locator, value: string
         const scoped = await resolveFillTargets(narrowed, references);
         targets = scoped.targets;
         if (!targets.length && (scoped.blockedByModal || resolution.blockedByModal)) throw new Error('FILL: ' + MODAL_BLOCKED);
-        if (targets.length !== 1) throw new Error('FILL: locator 无法确定唯一编辑目标，请补充名称或定位信息');
+        if (targets.length !== 1) {
+          const help = targets.length ? disambiguation(l) : '，请核对名称和定位信息是否一致';
+          throw new Error('FILL: locator 无法确定唯一编辑目标' + help);
+        }
       }
       // Keep the complete query, not just its nth result. A new match must not go unnoticed.
       chosen = { ...targets[0], candidate: narrowed };

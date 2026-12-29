@@ -106,6 +106,10 @@ Script 的叶步骤和 if、while 条件可把 `target` 写成 `{"frameText":"�
 
 ## 5 MCP：会话、观察、回放
 
+### 从快照选择控件
+
+工具声明共用定位字段定义，明确 `name` 和 `text` 的包含匹配与 `textExact: true` 完整匹配。后者同时约束两项，适合直接使用完整快照名称。保留已有脚本、参数位置和省略时的兼容规则。点击和填写仍按同一执行器处理。遇到语义定位歧义，保留原失败类型和步骤归属。只有包含匹配才提示用完整文字收紧。完整名称也重复时提示核对所属区域或稳定标识。任一路径都不重试、不自动选第一项、不回显无关文本。
+
 入口：`package.json` 的 `npm run mcp` → `src/mcp/main.ts`。Codex 项目配置为 `.codex/config.toml`，`command` 为 `npm`、`args` 为 `["--silent", "run", "mcp"]`。打开克隆根目录使用；npm 可从项目子目录向上找到 `package.json`，并在包根执行脚本，因此不用写死 cwd 或本机 Desktop 路径。`--silent` 避免 npm 启动横幅进入协议输出。stdout 只给 JSON-RPC，诊断打 stderr。
 
 Windows 手动入口 `scripts/launch-vscode.cmd`、`scripts/launch-workbuddy.cmd` 与 `scripts/launch-codebuddy.cmd` 按目标名称调用同一启动程序，与 MCP 共用安装发现、端口选择、CDP 就绪及进程归属检查。成功时输出本次实例的实际调试地址，并将控制权交还调用方，应用保持运行供后续 `app.connect` 接入。失败时保留具体原因并返回非零退出码。可分别用 `VSCODE_EXE`、`WORKBUDDY_EXE` 或 `CODEBUDDY_EXE` 指定安装位置，用 `CDP_PORT` 指定端口。

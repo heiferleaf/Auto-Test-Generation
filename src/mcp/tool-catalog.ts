@@ -26,18 +26,23 @@ const obj = (properties: Record<string, unknown> = {}, required?: string[]): Jso
   ...(required && required.length ? { required } : {}),
 });
 
+const matchingHelp = (field: 'locator' | 'highlight') =>
+  `name 和 text 默认包含匹配。在 ${field} 内设 textExact: true 后，两项都要求完整匹配。`;
+const locatorFields = (strict: boolean, field: 'locator' | 'highlight' = 'locator') => ({
+  ...Object.fromEntries(TEXT_CLUES.map(key => [key, strict ? { type: 'string', pattern: '\\S' } : { type: 'string' }])),
+  textExact: { type: 'boolean', description: matchingHelp(field) },
+});
+
 const locatorProp = {
   type: 'object',
-  description: '语义化 locator（role/name/text/testId/css/xpath）',
+  description: '请提供能唯一定位控件的条件。使用 CSS 时优先提供唯一范围和完整文字。',
+  properties: locatorFields(false),
   additionalProperties: true,
 };
 
 const observationLocator = (description: string) => ({
   type: 'object', additionalProperties: false, description,
-  properties: {
-    ...Object.fromEntries(TEXT_CLUES.map(key => [key, { type: 'string', pattern: '\\S' }])),
-    textExact: { type: 'boolean', description: '对 name 和 text 使用完整匹配' },
-  },
+  properties: locatorFields(true),
   anyOf: TEXT_CLUES.map(key => ({ required: [key] })),
 });
 
@@ -54,6 +59,7 @@ const observationLocator = (description: string) => ({
 const SCRIPT_JSON_RULES =
   `步骤 type 是封闭集合，只接受: ${STEP_TYPE_LIST}；不在列表内的一律在导入期拒绝。`
   + `用自有 Script JSON，勿写 Playwright 的 press/type/dblclick/check/uncheck/tap。最小稿 {schema:"electron-auto-test/step/v2",app:{name:"示例"},steps:[{id:"open",type:"click",source:"agent",locator:{role:"button",name:"打开"}}]}。动作的 locator 与 params 并列。变化需要时间时用 waitUntil 的 params.assertion 等待，assert 只检查当前状态。`
+  + matchingHelp('locator')
   + `唯一主界面可省略 target。点击后新建的同源详情子页可用 target:{frameText:"订单 A17"}，填 page.read_text 中持续可见的唯一业务整行，条件和动作分别指定。首次等 5 秒，target 内可加 timeoutMs。`
   + `输入值用 fill，勾选用 click，原生下拉先用 page.read_options，select 步骤的 params.value 填实际值或 params.optionText 填唯一显示标签，等待用 wait/waitUntil。`
   + `选择组用 control.kind="if" 和 control.condition，步骤的 children[0] 对应真，children[1] 对应假，可省略假分支。多步用 sequence 组。不要另写 thenChildren 或 elseChildren。`
@@ -209,7 +215,7 @@ export const TOOL_DEFS: ToolDef[] = [
     description: '截图。targetId 可指定界面，highlight 接收定位对象。返回 pngBase64 和 byteLength。',
     inputSchema: obj({
       targetId: { type: ['string', 'null'] },
-      highlight: locatorProp,
+      highlight: { ...locatorProp, properties: locatorFields(false, 'highlight') },
       fullPage: { type: 'boolean' },
       savePath: { type: 'string' },
     }),
