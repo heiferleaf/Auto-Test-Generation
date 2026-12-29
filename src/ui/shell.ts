@@ -20,6 +20,7 @@ import { checkedRecording } from '../session/recording-status';
 import { formatCoverage } from '../recorder/coverage';
 import { ScriptEditor, isAtomicGroup } from '../editor/editor';
 import { parseShotsMap, readScriptText, shotToBase64, shotToDataUrl } from '../script/io';
+import { StepImageRequests } from './step-image-requests';
 import { DEFAULT_WAIT_UNTIL_TIMEOUT_MS, isLeafStep, isLoopCount, isPureTimer, SCRIPT_SCHEMA, stepLocator } from '../types/step';
 import { CfgView, SHOT_HINT_NONE } from './cfg-view';
 import { TYPE_LABEL, atomicGroupName, compactLabel, describeLocator, describeStepBrief, stepAssertion } from './step-label';
@@ -2036,8 +2037,8 @@ export class UiShell {
 
   /** 导出脚本为 JSON 文件下载。配图写进同一份 JSON 的 shots。 */
   private async downloadScript(): Promise<void> {
-    await Promise.allSettled([...this.pendingShots]);
-    const json = this.exportScript();
+    const draft = await this.shotRequests.forDownload(this.getScript());
+    const json = ScriptEditor.save(draft);
     const blob = new Blob([json], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -2611,10 +2612,7 @@ export class UiShell {
     return this.kernel.screenshot();
   }
 
-  /** Outstanding captures are tracked so an immediate export includes the recording's images. */
-  private pendingShots = new Set<Promise<void>>();
-  private shotRequests = new Map<string, number>();
-  private nextShotRequest = 0;
+  private readonly shotRequests = new StepImageRequests();
 
   private uniquePageId(): string | undefined {
     try {
@@ -2643,20 +2641,9 @@ export class UiShell {
   }
 
   private async captureStepShot(stepId: string, source: ShotSource | FailureScene, loc?: Locator, target?: string): Promise<void> {
-    const ticket = ++this.nextShotRequest;
-    this.shotRequests.set(stepId, ticket);
-    const capture = this.captureStepShotNow(stepId, source, loc, target, ticket);
-    this.pendingShots.add(capture);
-    try { await capture; }
-    finally {
-      this.pendingShots.delete(capture);
-      if (this.shotRequests.get(stepId) === ticket) this.shotRequests.delete(stepId);
-    }
-  }
-
-  /** 抓当前靶机画面，绑到该 step.id。有 locator 时先在靶机上画框再拍；target 用步骤上的窗口，不看下拉。 */
-  private async captureStepShotNow(stepId: string, source: ShotSource | FailureScene, loc: Locator | undefined, target: string | undefined, ticket: number): Promise<void> {
     if (!this.connected) return;
+    const ticket = this.shotRequests.begin(stepId, typeof source === 'string');
+    let accepted: string | undefined;
     try {
       const opts: { highlight?: Locator; target?: string } = {};
       if (loc) opts.highlight = loc;
@@ -2665,21 +2652,25 @@ export class UiShell {
         ? await this.kernel.screenshot(opts)
         : await this.kernel.screenshot();
       const png = pngBase64(buf);
-      if (this.shotRequests.get(stepId) !== ticket) return;
+      if (!this.shotRequests.current(stepId, ticket)) return;
       if (!png || png.length < 8) return;
-      if (typeof source === 'string') this.storedStepShot(stepId, png, source);
-      else {
+      if (typeof source === 'string') {
+        this.storedStepShot(stepId, png, source);
+        accepted = png;
+      } else {
         if (this.failureScene !== source) return;
         source.shot = { png, source: 'run' };
         this.cfgView?.setShot(stepId, true);
       }
       if ((this.previewStepId ?? this.selectedStepId) === stepId) this.applyPreview();
     } catch (err) {
-      if (this.shotRequests.get(stepId) === ticket && this.invalidatedShots.has(stepId)) {
+      if (this.shotRequests.current(stepId, ticket) && this.invalidatedShots.has(stepId)) {
         this.invalidatedShots.set(stepId, `该步截图不可用：${(err instanceof Error ? err.message : String(err)).slice(0, 400)}`);
         if ((this.previewStepId ?? this.selectedStepId) === stepId) this.applyPreview();
       }
       console.warn('[UiShell] 步骤截图失败:', err instanceof Error ? err.message : err);
+    } finally {
+      this.shotRequests.complete(stepId, ticket, accepted);
     }
   }
 
