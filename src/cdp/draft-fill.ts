@@ -5,6 +5,7 @@ import { DISCLOSURE_SUMMARY_SOURCE } from './click-handler';
 import { cssCandidatesSource, ELEMENT_NAME_SOURCE, elementOperationSource, namedSubjects, visibleSubjectSource } from './dom-query';
 import { MODAL_SCOPE_SOURCE } from './modal-scope';
 import { DRAFT_READBACK } from './draft-readback';
+import { UnconfirmedActionError } from './action-outcome';
 
 type DraftStatus = 'applied' | 'declined' | 'pending';
 type DraftEdit = { status(): DraftStatus; release(): void };
@@ -39,14 +40,17 @@ function fieldSelectionSource(identity: Locator): string {
         return select(nodes ?? candidates(), el) === state.subject && state.hostOf(state.subject) === el;
       }
       if (!nodes && !identity.css && !identity.xpath) {
-        // Native fields may gain a visible namesake during focus or beforeinput. A draft's
-        // own text is mutable, so only compare stable field identity before the edit.
-        if (!field || (!identity.name && !identity.role)) return true;
-        const keys = css('input, textarea, [role], [contenteditable]');
+        // Another field can appear during focus or selection, even for role-only drafts.
+        if (!identity.name && !identity.role && !identity.text) return true;
+        const keys = css('input, textarea, label, [role], [contenteditable]');
         const modal = scope(document);
         const alternate = node => {
-          if (node === el || !modal.allows(node) || roleOf(node) !== originalRole) return false;
-          if (identity.text && el.editContext) {
+          if (node === el || !modal.allows(node) || (identity.role && roleOf(node) !== originalRole)) return false;
+          if (!identity.role && state.hostOf) {
+            const host = state.hostOf(node);
+            if (!host || host === el || !modal.allows(host) || !visible(host)) return false;
+          }
+          if (identity.text && (el.editContext || el.isContentEditable)) {
             const text = textOf(node);
             if (identity.textExact ? text !== identity.text : !text.toLowerCase().includes(identity.text.toLowerCase())) return false;
           }
@@ -136,9 +140,17 @@ const TRUSTED_EDIT_GUARD = String.raw`
     const allowsEdit = () => scope(el.ownerDocument).allows(el);
     const deleteKey = el.editContext ? 'Backspace' : 'Delete';
     const listeners = new AbortController();
-    let lostFocus = false, misdirected = false, receivedInput = false, beforeInput;
+    const releaseGuard = () => {
+      win.clearTimeout(timer);
+      listeners.abort();
+    };
+    let lostFocus = false, misdirected = false, receivedInput = false, beforeInput, press;
     const guard = event => {
       if (!event.isTrusted) return;
+      // A disconnected client may never send keyup or dispose its handle. A new
+      // edit belongs to the user or to the next client, even on the same host.
+      if (event.type !== 'keyup' && (receivedInput || beforeInput?.eventPhase === 0 ||
+          (event.type === 'keydown' && press?.eventPhase === 0))) return releaseGuard();
       if (event.type === 'beforeinput') {
         if (value === '' ? !event.inputType.startsWith('delete') : event.data !== value) return;
       } else if (value !== '' || event.key !== deleteKey) return;
@@ -146,8 +158,8 @@ const TRUSTED_EDIT_GUARD = String.raw`
       if (deleteKey === 'Backspace' && event.type === 'keydown' && event.defaultPrevented) return;
       // Controlled editors can cancel the default action and render a new draft in this very
       // callback. Its former text may have been its name. Check the result on the pinned host.
-      if (!field && event === beforeInput && event.defaultPrevented) return;
-      const released = event.type === 'keyup' && (beforeInput || deleteKey === 'Backspace');
+      if (!field && (event === press || event === beforeInput) && event.defaultPrevented) return;
+      const released = event.type === 'keyup' && (beforeInput || press?.defaultPrevented || deleteKey === 'Backspace');
       if (lostFocus || !focused() || !allowsEdit() || !event.composedPath().includes(el) || (!released && !stillSelected())) {
         // An editor may advance focus after accepting the edit. Suppress the trailing Delete
         // release on the next field without reclassifying the completed edit as misdirected.
@@ -155,6 +167,8 @@ const TRUSTED_EDIT_GUARD = String.raw`
         event.preventDefault();
         event.stopImmediatePropagation();
       } else if (event.type === 'beforeinput') beforeInput = event;
+      else if (event.type === 'keydown') press = event;
+      if (event.type === 'keyup') releaseGuard();
     };
     const options = { capture: true, signal: listeners.signal };
     for (const type of ['beforeinput', 'keydown', 'keyup']) win.addEventListener(type, guard, options);
@@ -170,7 +184,9 @@ const TRUSTED_EDIT_GUARD = String.raw`
       win.addEventListener(type, guard, bubble);
     }
     win.addEventListener('input', event => {
-      if (event.isTrusted && event.composedPath().includes(el)) receivedInput = true;
+      if (!event.isTrusted || !event.composedPath().includes(el)) return;
+      receivedInput = true;
+      if (value !== '') releaseGuard();
     }, options);
     win.addEventListener('blur', event => {
       if (event.composedPath().includes(el)) {
@@ -182,7 +198,7 @@ const TRUSTED_EDIT_GUARD = String.raw`
       }
     }, options);
     // A disconnected driver cannot release the renderer handle. Limit the lifetime of the input guard.
-    const timer = win.setTimeout(() => listeners.abort(), 5000);
+    const timer = win.setTimeout(releaseGuard, 5000);
   `;
 
 export type EditContextSelection = {
@@ -223,8 +239,7 @@ export function editContextSelectionSource(identity: Locator, value: string, own
         }
         ${TRUSTED_EDIT_GUARD}
         release = () => {
-          win.clearTimeout(timer);
-          listeners.abort();
+          releaseGuard();
           if (selectionError) throw selectionError;
           if (misdirected) throw new Error('焦点或编辑对象已变化');
         };
@@ -232,6 +247,15 @@ export function editContextSelectionSource(identity: Locator, value: string, own
       release() { release?.(); },
     };
   }`;
+}
+
+// Playwright reports a lost CDP connection as a closed target. Restrict this
+// classification to the write and its receipt, never to a failed locator read.
+function editFailure(cause: unknown): unknown {
+  if (!(cause instanceof Error)) return cause;
+  const [reason] = cause.message.split(/\r?\n/, 1);
+  if (!/(?:Target page, context or browser has been closed|Target closed|Connection closed|Browser disconnected)/i.test(reason)) return cause;
+  return new UnconfirmedActionError(`FILL: 连接已断开，编辑结果未确认，请勿自动重试（${reason}）`, { cause });
 }
 
 /** Pin the resolved control through focus and beforeinput. A focus handler can open a dialog. */
@@ -244,8 +268,7 @@ export async function fillPinnedField(
     ${FOCUS_EDITOR}
     ${TRUSTED_EDIT_GUARD}
     return () => {
-      win.clearTimeout(timer);
-      listeners.abort();
+      releaseGuard();
       if (misdirected || (lostFocus && !receivedInput)) {
         scope(el.ownerDocument).require(el);
         if (selectionError) throw selectionError;
@@ -255,47 +278,119 @@ export async function fillPinnedField(
   }`;
   const finish = await editor.evaluateHandle((node, { source, state }) => (0, eval)(source)(node, state) as () => void,
     { source: prepare, state: selection.subject });
+  let dispatched = false;
   try {
     try {
       await verifySelection?.();
+      dispatched = true;
       await editor.fill(value, { timeout: 1500 });
-    } finally { await finish.evaluate(release => release()); }
+    } catch (error) {
+      await finish.evaluate(release => release()).catch(() => undefined);
+      throw error;
+    }
+    await finish.evaluate(release => release());
+  } catch (error) {
+    throw dispatched ? editFailure(error) : error;
   } finally { await finish.dispose().catch(() => undefined); }
 }
 
-/** Leave selection and beforeinput to the browser so an editor can apply the edit to its own model. */
-export async function fillPinnedDraft(
-  editor: ElementHandle<HTMLElement | SVGElement>, identity: Locator, value: string, verifyTarget?: () => Promise<void>,
-): Promise<void> {
-  const lookup = elementOperationSource(identity, 'return el;', {
+/** Snapshot-based lookup must resolve exactly the same host before and during the edit. */
+export function draftLookup(identity: Locator, operation: string): string {
+  return elementOperationSource(identity, operation, {
     modalScope: true, requireUnique: true, visibleSemanticOnly: true, includeEditContextOwner: true,
   });
-  const prepare = `el => {
-    const sameSelection = () => ${lookup} === el;
-    if (!sameSelection() || !el.isContentEditable) throw new Error('FILL: 已观察的编辑对象已变化');
-    const value = ${JSON.stringify(value)};
-    ${FOCUS_EDITOR}
-    ${DRAFT_READBACK}
-    const hadValue = matches();
+}
 
-    ${TRUSTED_EDIT_GUARD}
-    return {
-      release: () => { win.clearTimeout(timer); listeners.abort(); },
-      status: () => {
-        if (misdirected || !el.isConnected || (lostFocus && !beforeInput && !receivedInput)) {
-          if (selectionError) throw selectionError;
-          throw new Error('FILL: 焦点或编辑对象已变化，未重试');
+// Some editors keep a separate selection model and apply Delete there during beforeinput.
+// Wait for the browser's own notification, not a synthetic change or a repeated deletion.
+const SELECT_DRAFT = String.raw`
+    if (value === '' && !alreadyMatched) {
+      const selection = el.getRootNode().getSelection?.() ?? win.getSelection();
+      const complete = () => selection?.anchorNode === el && selection.focusNode === el &&
+        selection.anchorOffset === 0 && selection.focusOffset === el.childNodes.length;
+      if (!selection) throw new Error('FILL: 无法读取编辑选区，未删除');
+      if (!complete()) {
+        await new Promise((resolve, reject) => {
+          const changed = () => { win.clearTimeout(timeout); resolve(); };
+          const timeout = win.setTimeout(() => {
+            doc.removeEventListener('selectionchange', changed);
+            reject(new Error('FILL: 未确认全选结果，未删除'));
+          }, 1500);
+          doc.addEventListener('selectionchange', changed, { once: true });
+          try { selection.selectAllChildren(el); }
+          catch (error) {
+            doc.removeEventListener('selectionchange', changed);
+            win.clearTimeout(timeout);
+            reject(error);
+          }
+        });
+      }
+      if (!complete() || !focused() || !stillSelected() || !scope(doc).allows(el)) {
+        if (selectionError) throw selectionError;
+        throw new Error('FILL: 全选后编辑对象或选区已变化，未删除');
+      }
+    }
+`;
+
+/** All contenteditable paths verify the applied model, regardless of how the host was found. */
+export async function fillPinnedDraft(
+  editor: ElementHandle<HTMLElement | SVGElement>, identity: Locator, value: string, verifyTarget?: () => Promise<void>,
+  references?: FieldSelection['subject'],
+): Promise<void> {
+  const selection = references ? fieldSelectionSource(identity) : `
+    const sameSelection = () => ${draftLookup(identity, 'return el;')} === el;
+    if (!sameSelection()) throw new Error('FILL: 已观察的编辑对象已变化');
+  `;
+  const prepare = `async (el, state) => {
+    if (!el.isContentEditable) throw new Error('FILL: 已观察的编辑对象已变化');
+    const value = ${JSON.stringify(value)};
+    ${DRAFT_READBACK}
+    const alreadyMatched = matches();
+    // An editor may load another document into the same host on focus. Observe only
+    // the original draft until the default edit. No text copy or polling is needed.
+    let changed = false;
+    const pending = value === '' && !alreadyMatched ? new MutationObserver(() => {
+      changed = true;
+      pending.disconnect();
+    }) : null;
+    try {
+      const sameHost = (() => { ${selection} return sameSelection; })();
+      const sameSelection = () => {
+        if (changed || pending?.takeRecords().length || (value === '' && alreadyMatched && !matches())) {
+          throw new Error('FILL: 输入框内的原稿已变化，未删除');
         }
-        const declined = beforeInput?.defaultPrevented;
-        if (matches() && (!declined || !hadValue || receivedInput)) return 'applied';
-        return declined ? 'declined' : 'pending';
-      },
-    };
+        return sameHost();
+      };
+      pending?.observe(el, { subtree: true, childList: true, characterData: true });
+      ${FOCUS_EDITOR}
+      ${SELECT_DRAFT}
+      ${TRUSTED_EDIT_GUARD}
+      listeners.signal.addEventListener('abort', () => pending?.disconnect(), { once: true });
+      return {
+        release: releaseGuard,
+        status: () => {
+          if (misdirected || !el.isConnected || (lostFocus && !beforeInput && !receivedInput)) {
+            if (selectionError) throw selectionError;
+            throw new Error('FILL: 焦点或编辑对象已变化，未重试');
+          }
+          const declined = beforeInput?.defaultPrevented || press?.defaultPrevented;
+          if (matches() && (!declined || !alreadyMatched || receivedInput)) return 'applied';
+          return declined ? 'declined' : 'pending';
+        },
+      };
+    } catch (error) {
+      pending?.disconnect();
+      throw error;
+    }
   }`;
-  const observation = await editor.evaluateHandle((node, source) => (0, eval)(source)(node) as DraftEdit, prepare);
+  const observation = await editor.evaluateHandle(
+    (node, { source, state }) => (0, eval)(source)(node, state) as Promise<DraftEdit>,
+    { source: prepare, state: references });
+  let dispatched = false;
   try {
     try {
       if (verifyTarget) await verifyTarget();
+      dispatched = true;
       await editor.fill(value, { timeout: 1500 });
     } finally {
       await observation.evaluate(edit => edit.release()).catch(() => undefined);
@@ -311,6 +406,8 @@ export async function fillPinnedDraft(
       await delay(Math.min(75, remaining));
       status = await observation.evaluate(edit => edit.status());
     }
+  } catch (error) {
+    throw dispatched ? editFailure(error) : error;
   } finally {
     await observation.dispose().catch(() => undefined);
   }

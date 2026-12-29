@@ -40,9 +40,35 @@ export const DRAFT_READBACK = String.raw`
       lines.push(fragments.map(part => part ?? '\n').join(''));
       fragments = [];
     };
+    // An empty paragraph can keep a caret BR. A presentational, non-editable hint may also
+    // return when empty. Links, named widgets and other retained content still belong to the draft.
+    const control = 'a[href],button,input,select,textarea,[tabindex],[aria-label],[aria-labelledby],'
+      + '[role]:not([role="none"]):not([role="presentation"]),img,svg,canvas,video,audio,object,embed,iframe,hr';
+    // A placeholder may render later than the empty text leaf. A bare invisible
+    // character is still user content. Only decode a zero-length editor leaf.
+    let markers = 0, hiddenLeaf = false;
+    const caretText = node => {
+      if (!slate || node.data !== '\uFEFF') return false;
+      const marker = node.parentElement;
+      if (!marker.matches('[data-slate-zero-width="n"][data-slate-length="0"],[data-slate-zero-width="z"][data-slate-length="0"]')
+        || marker.firstChild !== node || marker.closest('[data-slate-editor]') !== el) return false;
+      const leaf = marker.closest('[data-slate-leaf="true"]');
+      const text = leaf?.closest('[data-slate-node]');
+      const block = text?.parentElement?.closest('[data-slate-node]');
+      return text?.matches('[data-slate-node="text"]') && block?.matches('[data-slate-node="element"]:not([data-slate-void])')
+        && (!node.nextSibling || (node.nextSibling.nodeName === 'BR' && !node.nextSibling.nextSibling));
+    };
+    const emptyHint = node => {
+      if (slate && !node.matches('[data-slate-placeholder="true"]')) return false;
+      if (node.matches(control) || node.querySelector(control)) return false;
+      const style = getComputedStyle(node);
+      return node.matches('[aria-hidden="true" i],[role="presentation"],[role="none"]') ||
+        (style.position === 'absolute' && style.pointerEvents === 'none' && style.userSelect === 'none');
+    };
     const readNode = node => {
       if (node.nodeType === Node.TEXT_NODE) {
         if (node.length) {
+          if (value === '') return ++markers === 1 && caretText(node);
           const text = textValue(node);
           if (text === null) return false;
           fragments.push(text);
@@ -50,9 +76,19 @@ export const DRAFT_READBACK = String.raw`
         return true;
       }
       if (node.nodeType === Node.COMMENT_NODE) return true;
-      if (node.nodeType !== Node.ELEMENT_NODE || !node.isContentEditable) return false;
+      if (node.nodeType !== Node.ELEMENT_NODE) return false;
+      if (value === '') {
+        if (node.matches('[contenteditable="false" i]')) return emptyHint(node);
+        if (node.matches(control) || node.matches('[data-slate-void]')) return false;
+      }
+      if (!node.isContentEditable) return false;
       const style = getComputedStyle(node);
-      if (style.visibility !== 'visible') return false;
+      // A model can hide its zero-length leaf while restoring an empty hint. Keep
+      // walking hidden nodes so that any actual text, line or widget still fails.
+      if (style.visibility !== 'visible') {
+        if (!slate || value !== '') return false;
+        hiddenLeaf = true;
+      }
       const display = style.display;
       // A flex/grid box containing just text has a single anonymous item. Boxes
       // with multiple items can order or align them independently of DOM order.
@@ -79,48 +115,15 @@ export const DRAFT_READBACK = String.raw`
     for (const child of el.childNodes) {
       if (!readNode(child)) return null;
     }
+    if (hiddenLeaf && markers !== 1) return null;
     if (fragments.length) finishLine();
     return lines.join('\n');
   };
   const matches = () => {
-    if (value !== '') {
-      const text = draftText();
-      if (text !== null) return text === value;
-      // In an unfamiliar layout, rendered text alone may hide a changed space or an empty line.
-      if (value.includes('\n') && el.matches('[data-slate-editor="true"]')) return false;
-      return el.textContent === value && el.innerText === value;
-    }
-
-    // An empty paragraph can keep a caret BR. A presentational, non-editable hint may also
-    // return when empty. Links, named widgets and other retained content still belong to the draft.
-    const control = 'a[href],button,input,select,textarea,[tabindex],[aria-label],[aria-labelledby],'
-      + '[role]:not([role="none"]):not([role="presentation"]),img,svg,canvas,video,audio,object,embed,iframe,hr';
-    let hint = false, caretMarker = false;
-    const contents = el.ownerDocument.createTreeWalker(el, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
-      acceptNode: node => {
-        if (node.nodeType === Node.ELEMENT_NODE && node.matches('[contenteditable="false" i]')
-          && !node.matches(control) && !node.querySelector(control)) {
-          const style = getComputedStyle(node);
-          if (node.matches('[aria-hidden="true" i],[role="presentation"],[role="none"]') ||
-            (style.position === 'absolute' && style.pointerEvents === 'none' && style.userSelect === 'none')) {
-            hint = true;
-            return NodeFilter.FILTER_REJECT;
-          }
-        }
-        return NodeFilter.FILTER_ACCEPT;
-      },
-    });
-    let breaks = 0;
-    for (let node = contents.nextNode(); node; node = contents.nextNode()) {
-      if (node.nodeType === Node.TEXT_NODE && node.data.length) {
-        if (!/^[\u200b\ufeff]+$/u.test(node.data)) return false;
-        const range = el.ownerDocument.createRange();
-        range.selectNodeContents(node);
-        if (range.getBoundingClientRect().width !== 0) return false;
-        caretMarker = true;
-      } else if (node.nodeType === Node.ELEMENT_NODE && node.matches(control)) return false;
-      if (node.nodeName === 'BR' && ++breaks > 1) return false;
-    }
-    return !caretMarker || hint;
+    const text = draftText();
+    if (text !== null) return text === value;
+    // Rendered text alone can hide retained objects, spaces and empty lines.
+    if (value === '' || (value.includes('\n') && el.matches('[data-slate-editor="true"]'))) return false;
+    return el.textContent === value && el.innerText === value;
   };
 `;

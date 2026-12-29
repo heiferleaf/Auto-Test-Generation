@@ -365,6 +365,8 @@ npm.cmd run test:desktop -- test/desktop-start-visibility.electron.test.ts test/
 | 列出 contexts 并识别内层 UI | 推送 ctx1(默认)/ctx3(内层) | `findUiContext()===3` | 否 |
 | evaluate 转发内层 | — | 返回值 `'你好'` 且 `capturedCtx===3` | 否 |
 | 填写富文本 | 应用允许、取消、重定向焦点或在微任务中改写 | 允许时只编辑指定对象一次。拒绝或改写时返回失败。 | 否 |
+| [清空草稿](../../test/template-edit-selection.browser.test.ts) | 直接输入、建议模板、选区改变与空稿提示 | 只删除本次确认的原稿。核对实际输入对象、内容及次数。保留用户空格和换行。 | 否 |
+| [编辑后立刻断线](../../test/edit-reconnect.browser.test.ts) | 在主页面收到输入，或软件接管删除按键时断开连接，另有连接正常的对照 | 原步骤报未确认，不提交也不重发。立即重连后能在另一个输入框正常编辑一次。 | 否 |
 | 原始 target 建 WebviewCdpTarget | 带 webSocketDebuggerUrl | entries 长 2、类型 page/webview | 否 |
 | Electron 原生内嵌页编辑 | 自有实例，宿主有焦点，内嵌页存在两个编辑区 | 替换、清空、恢复的值均严格读回，可信输入各一次。邻居和宿主零写入。 | `ATG_RENDERED_TEXT_ELECTRON` |
 

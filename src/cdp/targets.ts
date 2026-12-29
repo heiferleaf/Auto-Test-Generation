@@ -12,7 +12,7 @@ import { isNonActionableName, isNonActionableRole } from '../recorder/inject';
 import { acquireClickSubject, CARD_CLICK_POINT_SOURCE, CLICK_HANDLER_SOURCE, DISCLOSURE_OWNER, ELEMENT_CLICK_POINT_SOURCE, hoverOwnedPoint, UnconfirmedClickError, type ClickPoint } from './click-handler';
 import { COMMAND_GUARD, hasScopedExactText, visibleSubjectSource, componentClickSource, elementOperationSource, exactClickOperationSource, hasExactClickSubject, hasRecordedButtonPosition, hoverSubjectReader, namedSubjects } from './dom-query';
 import { discoverEmbeddedFrames } from './embedded-frames';
-import { editContextSelectionSource, fillPinnedDraft, fillPinnedField, type EditContextSelection } from './draft-fill';
+import { draftLookup, editContextSelectionSource, fillPinnedDraft, fillPinnedField, type EditContextSelection } from './draft-fill';
 import { topLevelHitPoint } from './frame-hit-point';
 import { prepareClickGeometry } from './click-geometry';
 import { PlaywrightPageTarget, WebviewCdpTarget, type CdpTarget } from './webview-session';
@@ -716,8 +716,9 @@ export async function fillOnPage(page: Page | Frame, loc: Locator, value: string
   const identities: PwLocator[] = [];
   if (l.testId) identities.push(page.getByTestId(l.testId));
   const roleOk = !!l.role && !isNonActionableRole(l.role) && l.role.toLowerCase() !== 'generic';
-  const namedEditor = (l.role === 'textbox' || l.role === 'searchbox' || l.role === 'combobox')
-    && !!l.name && !l.css && !l.xpath && !l.testId && !l.text;
+  const semanticEditor = (l.role === 'textbox' || l.role === 'searchbox' || l.role === 'combobox')
+    && !l.css && !l.xpath && !l.testId;
+  const namedEditor = semanticEditor && !!l.name && !l.text;
   // A name copied from a draft may be long. Dropping it here would allow a different field to receive the edit.
   const exactNameOnly = !l.role && !!l.name && l.textExact && !l.css && !l.xpath && !l.testId && !l.text;
   const nameOk = !!l.name && !exactNameOnly && (namedEditor || !isNonActionableName(l.name));
@@ -726,12 +727,20 @@ export async function fillOnPage(page: Page | Frame, loc: Locator, value: string
       ...(nameOk ? { name: l.name, exact: l.textExact ?? false } : {}),
     }));
   } else if (nameOk) identities.push(page.getByLabel(l.name!, { exact: l.textExact ?? false }));
-  if (l.text) identities.push(page.getByText(l.text, { exact: l.textExact ?? false }));
+  // A paragraph may be the innermost text match while the surrounding editor owns
+  // the role and name. Apply the text clue to that host, including its descendants.
+  const editorText = !!l.text && (semanticEditor || (!l.role && nameOk && !l.css && !l.xpath && !l.testId));
+  const textOnly = !!l.text && !identities.length && !l.css && !l.xpath;
+  if (l.text && !editorText) {
+    const text = page.getByText(l.text, { exact: l.textExact ?? false });
+    identities.push(textOnly ? text.filter({ visible: true }) : text);
+  }
   const structural = l.css || l.xpath;
-  const constrained = exactNameOnly || l.testId || (structural && (roleOk || l.name || l.text || (l.css && l.xpath)));
+  const constrained = exactNameOnly || editorText || l.testId || (structural && (roleOk || l.name || l.text || (l.css && l.xpath)));
   // Only an unconstrained selector may resolve several descendants to one editing host.
   // Once a business identity is supplied there is no page-wide fallback.
-  const scope = exactNameOnly ? page.locator(namedSubjects) : structural || l.testId ? actionScope(page, l) : undefined;
+  const scope = exactNameOnly ? page.locator(namedSubjects)
+    : editorText ? identities[0] : structural || l.testId ? actionScope(page, l) : undefined;
   const match = constrained ? visibleSubjectSource({ ...l, role: l.role || undefined, name: l.name || undefined }, 'FILL') : undefined;
   // Visible text and the field's name describe the same editing host, never alternatives.
   const candidates = scope ? [scope] : identities.length > 1
@@ -746,12 +755,12 @@ export async function fillOnPage(page: Page | Frame, loc: Locator, value: string
       // A rich textbox can be named in the snapshot by its own rendered prompt or current draft.
       // Pin that exact editing host; text elsewhere on the page does not identify an editor.
       const identity = { role: l.role, name: l.name, textExact: true };
-      const source = elementOperationSource(identity, `
+      const source = draftLookup(identity, `
         if (!el || el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el.editContext ||
           (el instanceof HTMLLabelElement && (el.control instanceof HTMLInputElement || el.control instanceof HTMLTextAreaElement))) return null;
         if (!el.isContentEditable || el.parentElement?.isContentEditable) throw new Error('FILL: 文本框自身不是独立的可编辑区域');
         return el;
-      `, { modalScope: true, requireUnique: true, visibleSemanticOnly: true, includeEditContextOwner: true });
+      `);
       const handle = await page.evaluateHandle<HTMLElement | null>(source);
       retained.push(handle);
       const editor = handle.asElement();
@@ -803,21 +812,14 @@ export async function fillOnPage(page: Page | Frame, loc: Locator, value: string
     if (!chosen) throw lastErr instanceof Error ? lastErr : new Error('FILL: 未找到可填充元素，请核实 locator');
 
     // A focus handler can rename the same input or mount another copy of the row.
-    const verifySelection = match && scope ? async () => {
-      if (verifyTarget) await verifyTarget();
-      const same = await scope.evaluateAll((nodes, { source, state }) => {
-        const editor = state.fields[0] ?? state.targets[0]?.host;
-        const subject = (0, eval)(source)(nodes, editor);
-        return !!editor && subject === state.subject && state.hostOf?.(subject) === editor;
-      }, { source: match, state: references });
-      if (!same) throw new Error('FILL: 定位所指的编辑对象已变化');
-    } : verifyTarget;
+    const verifySelection = fieldVerifier(chosen, references, match, textOnly, verifyTarget);
 
     // Commit to one located target before dispatch. A rejected action can already have changed the app.
-    if (chosen.kind === 'native') {
+    if (chosen.kind !== 'edit-context') {
       const field = await references.evaluateHandle((state, index) => state.fields[index], chosen.referenceIndex!);
       retained.push(field);
-      await fillPinnedField(field, value, verifySelection, { identity: l, subject: references });
+      if (chosen.kind === 'rich') await fillPinnedDraft(field, l, value, verifySelection, references);
+      else await fillPinnedField(field, value, verifySelection, { identity: l, subject: references });
       return;
     }
     if (chosen.referenceIndex === undefined) throw new Error('FILL: 未保留原 EditContext 编辑目标');
@@ -870,8 +872,38 @@ export async function fillOnPage(page: Page | Frame, loc: Locator, value: string
 type EditContextBuffer = { text: string; updateSelection(start: number, end: number): void };
 type FillReference = { host: Element; context: EditContextBuffer; owner: Element | null; document: Document };
 type FillReferences = { subject?: Element; targets: FillReference[]; fields: HTMLElement[]; hostOf?: (node: Element) => Element | undefined };
-type FillTarget = { element: PwLocator; kind: 'native' | 'edit-context'; renderedOwner?: true; referenceIndex?: number };
+type FillTarget = { element: PwLocator; kind: NonNullable<ReturnType<typeof editingHost>>['kind']; renderedOwner?: true; referenceIndex?: number };
 type FillResolution = { targets: FillTarget[]; refusedZeroEditContext: boolean; blockedByModal: boolean };
+
+/** Reuse the original locator after focus. A text hit can be a paragraph inside
+ * the editor. Different hits on that same editor still identify one draft. */
+function fieldVerifier(
+  target: FillTarget & { candidate: PwLocator }, references: import('playwright').JSHandle<FillReferences>,
+  match: string | undefined, textOnly: boolean, verifyTarget?: () => Promise<void>,
+): (() => Promise<void>) | undefined {
+  if (!match && !textOnly) return verifyTarget;
+  return async () => {
+    await verifyTarget?.();
+    const same = await target.candidate.evaluateAll((nodes, { source, state, index, modalSource }) => {
+      const editor = state.fields[index] ?? state.targets[index]?.host;
+      if (!editor) return false;
+      if (source) {
+        const subject = (0, eval)(source)(nodes, editor);
+        return subject === state.subject && state.hostOf?.(subject) === editor;
+      }
+      const modal = (0, eval)(modalSource)(document);
+      let found = false;
+      for (const node of nodes) {
+        const host = state.hostOf?.(node);
+        if (!host || !modal.allows(node) || !modal.allows(host) || node.closest('[aria-hidden="true"],[inert]')) continue;
+        if (host !== editor) return false;
+        found = true;
+      }
+      return found;
+    }, { source: match, state: references, index: target.referenceIndex!, modalSource: MODAL_SCOPE_SOURCE });
+    if (!same) throw new Error('FILL: 定位所指的编辑对象已变化');
+  };
+}
 
 /** Preserve an identified EditContext's read failure across the candidate-fallback boundary. */
 class EditContextReadError extends Error {
@@ -939,7 +971,7 @@ async function resolveFillTargets(candidate: PwLocator, references: import('play
       match && node !== state.subject ? null : resolve(node, index));
     const hosts = new Set<Element>();
     let refusedZeroEditContext = false;
-    const unique: Array<{ index: number; depth: number; kind: 'native' | 'edit-context'; zeroWidth: boolean; referenceIndex?: number }> = [];
+    const unique: Array<{ index: number; depth: number; kind: FillTarget['kind']; zeroWidth: boolean; referenceIndex?: number }> = [];
     for (const target of matches) {
       if (!target) continue;
       if (!modal.allows(target.host) || !modal.allows(nodes[target.index])) {

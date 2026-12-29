@@ -18,7 +18,7 @@ export function editingHost(node: Element, index: number) {
     if (control?.tagName === 'INPUT' || control?.tagName === 'TEXTAREA') return { host: control, index, depth, kind: 'native' as const, blocked, zeroWidth: false };
     // Ascend through editable descendants. An ancestor's EditContext takes priority.
     if (current.isContentEditable && !current.parentElement?.isContentEditable) {
-      return { host: current, index, depth, kind: 'native' as const, blocked, zeroWidth: false };
+      return { host: current, index, depth, kind: 'rich' as const, blocked, zeroWidth: false };
     }
     current = current.parentElement;
     depth++;
