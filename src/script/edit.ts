@@ -1,7 +1,6 @@
 // 步骤级编辑纯函数层（不可变、递归、CFG 树感知）。
 // 为后续暴露成 MCP tool 做准备：本模块只产出新 Script/Step，不碰 src/mcp/。
-// 设计原则见 CODEBUDDY.md / engineering.mdc：不可变返回新对象、递归遍历整棵 CFG 树、
-// id 查找失败抛明确错误（不静默返回原样）、跨 WS/JSON/CDP 边界用 ?? {} 兜底。
+// 编辑保持原稿不变。脚本入口按约定报告找不到的步骤，工作台可保留原稿。
 
 import type { ControlKind, Script, Step } from '../types/step';
 
@@ -11,7 +10,7 @@ function genId(prefix: string): string {
 }
 
 /** 深度优先（前序）展平整棵 CFG 树，保留相对顺序。 */
-function flatten(steps: Step[]): Step[] {
+export function flattenSteps(steps: Step[]): Step[] {
   const out: Step[] = [];
   const walk = (list: Step[]): void => {
     for (const s of list) {
@@ -24,7 +23,7 @@ function flatten(steps: Step[]): Step[] {
 }
 
 /** 递归查找 id 对应步骤。 */
-function findStep(steps: Step[], stepId: string): Step | undefined {
+export function findStep(steps: Step[], stepId: string): Step | undefined {
   for (const s of steps) {
     if (s.id === stepId) return s;
     if (s.children) {
@@ -56,7 +55,7 @@ export function removeFromTree(steps: Step[], stepId: string, shots?: Script['sh
       const children = step.children;
       if (!children) { out.push(step); continue; }
       if (step.control?.kind === 'if' && children[0]?.id === stepId && children.length > 1) {
-        const used = new Set(flatten(steps).map(s => s.id));
+        const used = new Set(flattenSteps(steps).map(s => s.id));
         for (const key of Object.keys(shots ?? {})) used.add(key);
         let index = 1;
         while (used.has(`${step.id}-empty-${index}`)) index++;
@@ -79,7 +78,7 @@ export function removeSubtree(script: Script, stepId: string): Script {
   const { shots } = script;
   const remaining = removeFromTree(script.steps, stepId, shots);
   if (!shots) return { ...script, steps: remaining };
-  const kept = new Set(flatten(remaining).map(step => step.id));
+  const kept = new Set(flattenSteps(remaining).map(step => step.id));
   return {
     ...script, steps: remaining,
     shots: Object.fromEntries(Object.entries(shots).filter(([id]) => kept.has(id))),
@@ -153,7 +152,7 @@ export function wrap(script: Script, stepIds: string[], kind: ControlKind): Scri
   if (stepIds.length === 0) throw new Error('wrap: stepIds 为空');
   const idSet = new Set(stepIds);
   // 前序遍历收集，保持原树相对序。
-  const picked = flatten(script.steps).filter((s) => idSet.has(s.id));
+  const picked = flattenSteps(script.steps).filter((s) => idSet.has(s.id));
   if (picked.length === 0) throw new Error(`step not found: ${stepIds.join(', ')}`);
 
   const groupId = genId('grp');
@@ -215,24 +214,36 @@ export function wrap(script: Script, stepIds: string[], kind: ControlKind): Scri
   return { ...script, steps: base };
 }
 
-/** 不可变 unwrap：把组 children 摊平回直接父级，组本身删除。找不到抛错。 */
-export function unwrap(script: Script, groupId: string): Script {
-  const found = findStep(script.steps, groupId);
-  if (!found) throw new Error(`step not found: ${groupId}`);
-  const lift = (steps: Step[]): Step[] => {
-    const out: Step[] = [];
-    for (const s of steps) {
-      if (s.id === groupId) {
-        if (s.children?.length) out.push(...s.children);
-        else out.push(s); // 原子组无 children，保留自身而非丢步。
-        continue;
+/** 只复制目标到根的路径。undefined 表示未找到，两个入口各自处理。 */
+export function tryUnwrap(script: Script, groupId: string): Script | undefined {
+  const lift = (steps: Step[], parent?: Step): Step[] | undefined => {
+    for (let i = 0; i < steps.length; i++) {
+      const step = steps[i];
+      if (step.id === groupId) {
+        // 选择组的两个固定位置代表真假分支。直接摊开会把动作放到另一个条件下。
+        if (parent?.control?.kind === 'if' || !step.children?.length) return steps;
+        // 传数组给 concat，避免把大型分组展开成数万个函数参数。
+        return steps.slice(0, i).concat(step.children, steps.slice(i + 1));
       }
-      if (s.children) out.push({ ...s, children: lift(s.children) });
-      else out.push(s);
+      if (!step.children?.length) continue;
+      const children = lift(step.children, step);
+      if (!children) continue;
+      if (children === step.children) return steps;
+      const updated = steps.slice();
+      updated[i] = { ...step, children };
+      return updated;
     }
-    return out;
+    return undefined;
   };
-  return { ...script, steps: lift(script.steps) };
+  const steps = lift(script.steps);
+  if (!steps) return undefined;
+  return steps === script.steps ? script : { ...script, steps };
+}
+
+export function unwrap(script: Script, groupId: string): Script {
+  const result = tryUnwrap(script, groupId);
+  if (!result) throw new Error(`step not found: ${groupId}`);
+  return result;
 }
 
 /** 不可变 addElse：给 if 组补 else 空分支（已有时不重复加）。找不到或非 if 抛错。 */

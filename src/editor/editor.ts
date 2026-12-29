@@ -5,7 +5,7 @@
 
 import type { Script, Step } from '../types/step';
 import { isLeafStep } from '../types/step';
-import { removeFromTree, removeSubtree } from '../script/edit';
+import { findStep, flattenSteps, removeFromTree, removeSubtree, tryUnwrap } from '../script/edit';
 import { importScript, exportScript } from '../script/io';
 
 /** 原子顺序组：一步一组、没有可提升的 children。这种节点不能拆包。 */
@@ -100,15 +100,7 @@ export class ScriptEditor {
 
   /** 递归展平：把嵌套 children 全部摊平为单层步骤列表（顺序 = 深度优先）。 */
   static flatten(script: Script): Step[] {
-    const out: Step[] = [];
-    const walk = (steps: Step[]) => {
-      for (const s of steps) {
-        out.push(s);
-        if (s.children) walk(s.children);
-      }
-    };
-    walk(script.steps);
-    return out;
+    return flattenSteps(script.steps);
   }
 
   /**
@@ -190,22 +182,7 @@ export class ScriptEditor {
    * 嵌套组只提升到其直接父级，不摊平到顶层。找不到 id 时原样返回。
    */
   static unpack(script: Script, groupId: string): Script {
-    if (!ScriptEditor.flatten(script).some((s) => s.id === groupId)) return script;
-    const lift = (steps: Step[]): Step[] => {
-      const out: Step[] = [];
-      for (const s of steps) {
-        if (s.id === groupId) {
-          // 有子则提升；原子组无 children，拆包应保留自身而不是把步骤删掉。
-          if (s.children?.length) out.push(...s.children);
-          else out.push(s);
-          continue;
-        }
-        if (s.children) out.push({ ...s, children: lift(s.children) });
-        else out.push(s);
-      }
-      return out;
-    };
-    return { ...script, steps: lift(script.steps) };
+    return tryUnwrap(script, groupId) ?? script;
   }
 
   /**
@@ -217,7 +194,7 @@ export class ScriptEditor {
    * 保留原 control.name（改名不随 kind 转换丢失）。
    */
   static setGroupKind(script: Script, groupId: string, kind: 'sequence' | 'if' | 'while'): Script {
-    const found = ScriptEditor.flatten(script).find((s) => s.id === groupId);
+    const found = findStep(script.steps, groupId);
     if (!found) return script;
     // 再次选择原类型不重建已有结构，否则会丢弃循环条件或选择组的 Else 分支。
     if (found.control?.kind === kind) return script;
@@ -244,7 +221,7 @@ export class ScriptEditor {
 
   /** 设循环组的循环次数（spec §2.5）。非 while 组或不存在时原样返回。 */
   static setLoopCount(script: Script, groupId: string, loopCount: number): Script {
-    const found = ScriptEditor.flatten(script).find((s) => s.id === groupId);
+    const found = findStep(script.steps, groupId);
     if (!found || !found.control) return script;
     const ctrl = { ...found.control, loopCount };
     return ScriptEditor.updateNested(script, groupId, { control: ctrl });
@@ -254,7 +231,7 @@ export class ScriptEditor {
    * 给选择组补一条空 Else（children[1]）。已有 Else 或不是 if 时原样返回。
    */
   static addElseBranch(script: Script, groupId: string): Script {
-    const found = ScriptEditor.flatten(script).find((s) => s.id === groupId);
+    const found = findStep(script.steps, groupId);
     if (!found || found.control?.kind !== 'if') return script;
     if ((found.children ?? [])[1]) return script;
     const trueBranch = (found.children ?? [])[0] ?? {
@@ -271,7 +248,7 @@ export class ScriptEditor {
 
   /** 去掉选择组的 Else。没有 Else 或不是 if 时原样返回。 */
   static removeElseBranch(script: Script, groupId: string): Script {
-    const found = ScriptEditor.flatten(script).find((s) => s.id === groupId);
+    const found = findStep(script.steps, groupId);
     if (!found || found.control?.kind !== 'if') return script;
     const kids = found.children ?? [];
     if (!kids[1]) return script;
@@ -309,7 +286,7 @@ export class ScriptEditor {
 
   /** 组命名（spec §2.5/D5）。不存在时原样返回。 */
   static renameGroup(script: Script, groupId: string, name: string): Script {
-    const found = ScriptEditor.flatten(script).find((s) => s.id === groupId);
+    const found = findStep(script.steps, groupId);
     if (!found || !found.control) return script;
     const ctrl = { ...found.control, name };
     return ScriptEditor.updateNested(script, groupId, { control: ctrl });
@@ -323,7 +300,7 @@ export class ScriptEditor {
         if (s.children) return { ...s, children: mapTree(s.children) };
         return s;
       });
-    if (!ScriptEditor.flatten(script).some((s) => s.id === stepId)) return script;
+    if (!findStep(script.steps, stepId)) return script;
     return { ...script, steps: mapTree(script.steps) };
   }
 

@@ -19,6 +19,7 @@ import { isIncompleteRecording } from '../session/recording-status';
 import { checkedRecording } from '../session/recording-status';
 import { formatCoverage } from '../recorder/coverage';
 import { ScriptEditor, isAtomicGroup } from '../editor/editor';
+import { findStep, flattenSteps } from '../script/edit';
 import { parseShotsMap, readScriptText, shotToBase64, shotToDataUrl } from '../script/io';
 import { StepImageRequests } from './step-image-requests';
 import { reopenWorkbench, type WorkbenchIdentity } from './workbench-reconnect';
@@ -1227,7 +1228,7 @@ export class UiShell {
         return;
       }
     }
-    const steps = this.observed.steps(new Set(this.flattenSteps().map(step => step.id)));
+    const steps = this.observed.steps(new Set(flattenSteps(this.script.steps).map(step => step.id)));
     this.observed.reset();
     this.script = { ...this.script, steps: [...this.script.steps, ...steps.map(asAtomicGroup)] };
     this.bannerText = '';
@@ -2228,7 +2229,7 @@ export class UiShell {
   /** 选中某步：同时同步列表项与 CFG 节点的选中态。选不存在的 id 不产生任何选中态。 */
   selectStep(stepId: string): void {
     // 校验 id 是否真实存在于脚本（防脏数据）；不存在则清空选中。
-    const exists = this.flattenSteps().some((s) => s.id === stepId);
+    const exists = !!findStep(this.script.steps, stepId);
     if (!exists) {
       this.clearSelection();
       return;
@@ -2282,7 +2283,7 @@ export class UiShell {
    */
   private syncAllCfgStatuses(): void {
     if (!this.cfgView) return;
-    for (const s of this.flattenSteps()) {
+    for (const s of flattenSteps(this.script.steps)) {
       this.cfgView.setStatus(s.id, this.getStepStatus(s.id));
     }
   }
@@ -2293,7 +2294,7 @@ export class UiShell {
    */
   private syncAllCfgShots(): void {
     if (!this.cfgView) return;
-    for (const s of this.flattenSteps()) {
+    for (const s of flattenSteps(this.script.steps)) {
       const shot = this.previewShot(s.id);
       this.cfgView.setShot(s.id, !!shot && !shot.unreadable);
     }
@@ -2307,16 +2308,6 @@ export class UiShell {
     );
     this.markStepItemSelected(this.findStepItemEl(stepId), true);
     this.cfgView?.setSelected(stepId, this.selectedIds);
-  }
-
-  /** 扁平化脚本步骤（含 CFG children），供状态查找与汇总回填按序遍历。 */
-  private flattenSteps(steps: Step[] = this.script.steps): Step[] {
-    const out: Step[] = [];
-    for (const s of steps) {
-      out.push(s);
-      if (s.children?.length) out.push(...this.flattenSteps(s.children));
-    }
-    return out;
   }
 
   /** 单次运行内的 id→Step 索引（O(1) 查找），避免每步重建扁平数组（O(n²)→O(n)）。 */
@@ -2351,7 +2342,7 @@ export class UiShell {
 
   private async runCurrentScript(fromStepId?: string): Promise<PlaybackResult> {
     // 本次运行的步骤索引快照：单次构建，后续每步 O(1) 命中（避免 O(n²) 重复扁平化）。
-    const runSteps = this.flattenSteps();
+    const runSteps = flattenSteps(this.script.steps);
     this.runIndex = new Map(runSteps.map((s) => [s.id, s]));
     ++this.highlightGen;
 
@@ -2451,7 +2442,7 @@ export class UiShell {
     }
 
     const results: DryRunStepResult[] = [];
-    for (const step of this.flattenSteps()) {
+    for (const step of flattenSteps(this.script.steps)) {
       if (!isLeafStep(step)) continue;
       const loc = shotLocatorOf(step);
       // 整页断言（textContains）与纯等待没有"要操作的元素"，谈不上定位，跳过。
@@ -2519,7 +2510,7 @@ export class UiShell {
    */
   private buildShotPlan(): StepShotPlan {
     const plan: StepShotPlan = Object.create(null);
-    for (const step of this.flattenSteps()) {
+    for (const step of flattenSteps(this.script.steps)) {
       if (!isLeafStep(step)) continue;
       const entry: { highlight?: Locator; target?: string } = {};
       const loc = shotLocatorOf(step);
@@ -2640,7 +2631,7 @@ export class UiShell {
 
   /** Local execution and restored sessions use the same evidence to finish painting their steps. */
   private applyRunSummary(res: PlaybackResult, fromStepId?: string, runSteps?: Step[]): void {
-    if (this.stepStatus.size === 0) this.backfillStatus(runSteps ?? this.flattenSteps(), res, fromStepId);
+    if (this.stepStatus.size === 0) this.backfillStatus(runSteps ?? flattenSteps(this.script.steps), res, fromStepId);
     if (!res.ok && res.failedStepId) this.stepStatus.set(res.failedStepId, 'fail');
   }
 
@@ -2664,7 +2655,7 @@ export class UiShell {
   /** 按 id 取步骤：运行期走索引 O(1)，非运行期回退遍历。 */
   private findStep(stepId: string): Step | undefined {
     if (this.runIndex) return this.runIndex.get(stepId);
-    return this.flattenSteps().find((s) => s.id === stepId);
+    return findStep(this.script.steps, stepId);
   }
 
   /** 定位当前步元素并精修高亮框坐标；无 locator 或定位失败则静默跳过。 */
@@ -3067,7 +3058,7 @@ export class UiShell {
   private retireMissingRunShots(script: Script, run: SharedRun, shots: Record<string, string>): void {
     let missing = false;
     let previewChanged = false;
-    for (const step of this.flattenSteps(script.steps)) {
+    for (const step of flattenSteps(script.steps)) {
       if (!isLeafStep(step) || !Object.hasOwn(run.steps, step.id) || this.failureScene?.stepId === step.id) continue;
       if (Object.hasOwn(shots, step.id)) {
         if (this.missingRunShots.delete(step.id)) this.invalidatedShots.delete(step.id);
@@ -3108,7 +3099,7 @@ export class UiShell {
 
   private indexPreviewSteps(): void {
     this.previewSteps.clear();
-    for (const step of this.flattenSteps()) this.previewSteps.set(step.id, step);
+    for (const step of flattenSteps(this.script.steps)) this.previewSteps.set(step.id, step);
     // Removing a step or branch also retires its pending capture. A late response must
     // not put the deleted picture back in the draft or the next export.
     for (const cache of [this.stepShots, this.shotRequests, this.invalidatedShots, this.missingRunShots]) {
@@ -3194,7 +3185,7 @@ export class UiShell {
     const noticeText = (() => {
       if (this.stoppedStep) {
         const { id, failed } = this.stoppedStep;
-        const steps = this.flattenSteps();
+        const steps = flattenSteps(this.script.steps);
         const index = steps.findIndex(step => step.id === id);
         const step = steps[index];
         const subject = step ? `第 ${index + 1} 步「${describeStepBrief(step)}」` : `步骤 ${id}`;
@@ -3868,7 +3859,7 @@ export class UiShell {
       if (this.selectedStepId) {
         const option = document.createElement('option');
         option.value = 'selected';
-        const branch = this.flattenSteps().some(s => s.control?.kind === 'if' && s.children?.some(c => c.id === this.selectedStepId));
+        const branch = flattenSteps(this.script.steps).some(s => s.control?.kind === 'if' && s.children?.some(c => c.id === this.selectedStepId));
         option.textContent = branch ? '所选分支末尾' : '所选步骤之后';
         placement.appendChild(option);
       }
