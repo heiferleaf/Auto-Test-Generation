@@ -72,14 +72,24 @@ export class WorkbenchAdapter implements CdpAdapter, VisualCapable {
   }
   async connect(options?: ConnectOptions): Promise<void> {
     const opts = options ?? {};
-    await this.observeConnection();
+    const before = await this.observeConnection();
+    const reuse = this.connection.connected && !opts.appPath
+      && (opts.port === undefined || opts.port === this.connection.connectedPort);
+    const original = this.connectionIdentity;
     // A launch hint chooses a first connection; it cannot replace a live connection implicitly.
     const port = opts.appPath
       ? await chooseFreePort(opts.port ?? DEFAULT_CDP_PORT, opts.port !== undefined)
       : opts.port ?? (this.connection.connected ? undefined : this.defaultPort());
     await this.call('connect', { ...opts, ...(port !== undefined ? { port } : {}) });
-    await this.observeConnection();
-    await this.refreshTargets();
+    // A new connection has already enumerated its pages. Refresh only a borrowed
+    // one, and verify its identity after the last asynchronous operation.
+    if (reuse) await this.refreshTargets();
+    const after = await this.observeConnection();
+    const changed = reuse && (before !== after || original !== this.connectionIdentity);
+    if (changed || !this.connection.connected || (port !== undefined && this.connection.connectedPort !== undefined
+      && port !== this.connection.connectedPort)) {
+      throw new Error('连接期间被测软件已断开或切换，请重新确认目标');
+    }
   }
   async disconnect(): Promise<void> { await this.call('disconnect'); this.applyState(await this.call('session.state')); }
   listTargets(): TargetInfo[] { return this.targets; }

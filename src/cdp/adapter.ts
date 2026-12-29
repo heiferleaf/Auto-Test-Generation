@@ -55,7 +55,7 @@ import type { RestoreWindowRequest, WindowState } from './window-restore';
 import { restoreNativeWindow } from './native-window';
 import type { OptionsRequest, OptionsPage } from './option-observation';
 import { selectFileOnPage } from './native-file';
-import { acquireActivity, assertIdle } from '../session/activity';
+import { acquireActivity, assertConnectionStable } from '../session/activity';
 import { currentRunTarget, currentStepResources, insideRootRun, registerRunTargets, selectRunTarget, stepTargetVerifier } from '../session/run-context';
 import { probeLiveCdpPort, parseCdpProbeList } from './ports';
 import {
@@ -243,12 +243,21 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
       throw new CdpError('CDP_INVALID_PORT', `非法调试端口：${port}`);
     }
     if (this.browser && !o.appPath && port === this.port) {
+      assertConnectionStable(this);
       // 已连同一端口：runCli/playback 会再调 connect() 且不带 port。
       // 录制过程中 refreshTargets 可能把 current 冲掉，这里补回主目标，避免回放 CDP_NO_TARGET。
       if (!this.current && !insideRootRun(this)) {
-        assertIdle(this);
-        await this.refreshTargets();
-        this.current = mainTarget(this.targets);
+        const release = acquireActivity(this, 'connecting');
+        const browser = this.browser;
+        const generation = this.connectionGeneration;
+        try {
+          // The refresh selects a page only while this generation still owns the connection.
+          await this.refreshTargets();
+          if (this.browser !== browser || generation !== this.connectionGeneration || !browser.isConnected()) {
+            throw new CdpError('CDP_CONNECT_FAILED', '查找页面时调试连接已断开');
+          }
+          if (!this.current) throw new CdpError('CDP_NO_TARGET', '连接中没有可操作的页面');
+        } finally { release(); }
       }
       return;
     }
@@ -325,25 +334,29 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
   }
 
   async disconnect(): Promise<void> {
-    if (this.recordingLease) await this.stopRecording();
-    await this.clearPickResources();
-    assertIdle(this);
+    const release = acquireActivity(this, 'disconnecting');
     try {
-      await this.browser?.close();
-    } catch {
-      // 关闭失败不应掩盖主流程结果。
-    }
-    this.recording = false;
-    this.stopTargetWatch();
-    this.cancelPick();
-    releaseTargets(this.targets);
-    const wasConnected = this.browser !== undefined;
-    this.connectionGeneration += 1;
-    this.browser = undefined;
-    this.targets = [];
-    this.current = undefined;
-    if (wasConnected) this.publishConnection();
-    await this.killChild();
+      if (this.recordingLease) await this.stopRecording();
+      const pick = this.pickCycle;
+      if (pick) {
+        await this.clearPickResources();
+        pick.onUnavailable?.();
+      }
+      const browser = this.browser;
+      if (browser) {
+        try {
+          await browser.close();
+        } catch (cause) {
+          // A live transport must remain reachable for a later explicit close.
+          if (this.browser === browser && browser.isConnected()) {
+            throw new CdpError('CDP_DISCONNECT_FAILED', '调试连接仍在使用，未能断开', cause);
+          }
+        }
+        // Some transports report disconnection after close resolves, others before.
+        this.browserDisconnected(browser);
+      }
+      await this.killChild();
+    } finally { release(); }
   }
 
   /**

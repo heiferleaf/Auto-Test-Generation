@@ -23,6 +23,7 @@ import type { Script, Locator } from '../types/step';
 import { validateScript, validateRunnableScript } from '../script/validate';
 import { parseLoadScriptArg } from '../script/io';
 import { KernelSession } from '../session/kernel-session';
+import { assertConnectionStable } from '../session/activity';
 import { exportRun } from '../session/run-export';
 import { RecordingBridge } from './recording-bridge';
 import type { KernelAdapter, RunSceneOptions } from '../session/kernel-adapter';
@@ -153,6 +154,9 @@ export function attachKernelBridge(
     }
   };
   const session = new KernelSession(adapter, pushEvent);
+  // A borrowed adapter can already be connected when the first client joins.
+  // Publishing the first page list must not look like switching applications.
+  previous = session.state.connected ? session.state.connectedPort : false;
   const recording = new RecordingBridge(session, pushEvent);
 
   server.on('upgrade', (req: IncomingMessage, socket, head) => {
@@ -206,12 +210,15 @@ export function attachKernelBridge(
         }
         if (method === 'session.state') { send({ id: req.id, ok: true, result: visibleState() }); return; }
         if (method === 'refreshTargets') {
+          const original = connectionGeneration;
           const list = session.state.connected && session.state.mode === 'idle' && adapter.refreshTargets ? await adapter.refreshTargets() : adapter.listTargets();
+          if (original !== connectionGeneration) throw new Error('查找页面时软件连接已变化，请重新确认目标');
           if (JSON.stringify(session.state.targets) !== JSON.stringify(list)) { session.state.targets = list; session.publish(); }
           send({ id: req.id, ok: true, result: list }); return;
         }
         // connect 需真连；其余直接转发到 adapter 实例。
         if (method === 'connect') {
+          assertConnectionStable(adapter);
           const opts = (req.args[0] as { port?: number; appPath?: string }) ?? {};
           const sameRecording = recording.active && opts.port === session.state.connectedPort;
           if (session.state.connected && !opts.appPath && (opts.port === undefined || sameRecording)) {
