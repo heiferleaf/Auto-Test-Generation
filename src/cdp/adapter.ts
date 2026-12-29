@@ -184,7 +184,7 @@ export interface CdpAdapter {
   selectFile?(locator: Locator, files: readonly string[]): Promise<void>;
   hover(loc: Locator): Promise<void>;
   wait(opts: { text?: string; durationMs?: number }): Promise<void>;
-  eval(code: string): Promise<unknown>;
+  eval(code: string, intent?: 'action'): Promise<unknown>;
   /** Guarded, synchronous condition. A missing capability must not fall back to eval. */
   readExpression?(source: string): Promise<boolean>;
   snapshot(): Promise<SerializedNode[]>;
@@ -693,7 +693,10 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
     const verifyTarget = stepTargetVerifier(this);
     if (verifyTarget) await verifyTarget();
     const check = currentStepResources<ActionSubject>(this)?.verifySubject;
-    await actionReceipt(check ? check(entry.target, source) : entry.target.evaluate(source));
+    // A pinned operation still has a read-only context lookup before it can send the write.
+    if (check) return check(entry.target, source);
+    if (entry.target instanceof WebviewCdpTarget) return entry.target.evaluateAction<void>(source);
+    await actionReceipt(entry.target.evaluate(source));
   }
 
   async select(loc: Locator, option: string, options?: SelectOptions): Promise<void> {
@@ -759,10 +762,13 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
     throw new CdpError('CDP_WAIT_INVALID', 'wait 需提供 text 或 durationMs');
   }
 
-  async eval(code: string): Promise<unknown> {
-    // This is an explicit, potentially mutating action. Conditions use readExpression.
+  async eval(code: string, intent?: 'action'): Promise<unknown> {
     const entry = this.operationEntry();
-    return entry.target.evaluate(await bindGuestOperation(entry, `(() => (${code}))()`));
+    const source = await bindGuestOperation(entry, `(() => (${code}))()`);
+    if (intent !== 'action') return entry.target.evaluate(source);
+    return entry.target instanceof WebviewCdpTarget
+      ? entry.target.evaluateAction(source)
+      : actionReceipt(entry.target.evaluate(source));
   }
 
   async readExpression(source: string): Promise<boolean> {
@@ -1381,8 +1387,8 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
       : pinned ? pinned.evaluate<T>(source) : entry.target.evaluate<T>(source);
     const document = pinned ?? capturedContext;
     const attempt = strict && document ? currentStepResources<ActionSubject>(this) : undefined;
-    const bound = (source: string) => guest && capturedContext
-      ? guest.evaluateInDocument(capturedContext, source, 'subject')
+    const bound = (source: string, use: 'subject' | 'action' = 'subject') => guest && capturedContext
+      ? guest.evaluateInDocument(capturedContext, source, use)
       : pinned!.evaluate(source, true);
     let retained = false;
     return this.withScreenshotTransaction(async () => {

@@ -6,28 +6,76 @@ import type { Script, Step } from '../src/types/step';
 import { ContextFixture, sourceModule } from './helpers/independent-default-operation-context';
 
 const { exportScript, importScript } = await import(/* @vite-ignore */ sourceModule('src/script/io.ts')) as typeof import('../src/script/io');
+const { runCli } = await import(/* @vite-ignore */ sourceModule('src/cli.ts')) as typeof import('../src/cli');
 
-type Loss = 'none' | 'read' | 'lookup' | 'mousePressed' | 'mouseReleased' | 'selection' | 'evaluation';
-type Fault = 'disconnect' | 'silence' | 'null-result' | 'missing-remote-object' | 'empty-remote-object' | 'reject';
-type Packet = { id: number; method: string; params?: { type?: string } };
+type Phase = 'none' | 'read' | 'lookup' | 'mousePressed' | 'mouseReleased' | 'selection' | 'fill' | 'evaluation';
+type Delivery = 'confirmed' | 'disconnect' | 'silence' | 'null-result' | 'missing-remote-object' | 'empty-remote-object' |
+  'invalid-type' | 'conflicting-reply' | 'null-error' | 'false-error' | 'missing-error-message' | 'blank-error-message';
+type Fault = Delivery | 'reject' | 'rewrite' | { afterNavigation: Delivery };
+type Packet = { id: number; method: string; params?: { type?: string; contextId?: number; objectId?: string } };
 const click: Step = { id: 'send', target: 'B', source: 'agent', type: 'click', locator: { css: '#manage' } };
 const title = 'Order review · 8291';
 const read: Step = { id: 'inspect', target: 'B', source: 'agent', type: 'assert', params: { assertion: { kind: 'titleIs', value: title } } };
 const select: Step = { id: 'choose', target: 'B', source: 'agent', type: 'select', locator: { css: '#statusChoice' }, params: { value: 'done' } };
+const fill: Step = { id: 'edit', target: 'B', source: 'agent', type: 'fill', locator: { css: '#memo' }, params: { value: 'revised' } };
 const evaluate: Step = { id: 'submit', target: 'B', source: 'agent', type: 'eval', params: { code: 'document.querySelector("#manage").click()' } };
 const next: Step = { id: 'next', target: 'A', source: 'agent', type: 'click', locator: { css: '#manage' } };
 const uncertain = /结果未确认|结果不确定|outcome.{0,16}(unknown|uncertain)|result.{0,16}(unknown|unconfirmed)/i;
-const disconnected = /关闭|断开|连接|closed|disconnect/i;
+const disconnected = /关闭|断开|断连|连接(?:已)?(?:中断|丢失|失效)|closed|disconnect|connection (?:lost|reset)/i;
 const malformed = /无效|异常响应|响应异常|不合法|不完整|格式|协议|无法解析|缺少|缺失|malformed|invalid|protocol/i;
 const rejected = 'Fixture rejected the pointer request before delivery';
 const confirmedPress = /已确认按下|按下(?:鼠标)?(?:操作)?已确认|\bpress(?:\s+(?:was|is|has been))?\s+(?:confirmed|acknowledged)\b/i;
 const readFailed = /(?:读取|查询|定位|检查|复核|读取请求).{0,16}(?:失败|中断|断开|超时|未完成)|(?:无法|未能)(?:读取|查询|定位|检查|复核)|\b(?:read|lookup|locat\w*)\b.{0,16}\b(?:failed|interrupted|aborted)\b/i;
 const readReceipt = /(?:读取|查询|定位|检查|复核)(?:请求|指令)已经?(?:发出|发送|派发|提交)|已经?(?:发出|发送|派发|提交)(?:读取|查询|定位|检查|复核)(?:请求|指令)/g;
 const dispatched = /(?:已经?|可能|或许|也许)(?:发出|发送|派发|执行|写入|按下|点击|提交|触发)|部分派发|已确认按下|\b(?:action|click|write|input)\s+(?:was\s+|may (?:have been |be ))?(?:sent|dispatched|performed|executed|triggered)\b/i;
+const deniedDispatch = /只读操作|仅有读取|(?:未|没有)(?:发出|发送|执行|触发|派发|提交)(?:任何)?(?:业务)?(?:动作|写入|写操作|输入|选择|请求)|(?:动作|写入|操作|输入|选择|请求)(?:尚|并)?未(?:发出|发送|执行|触发|派发|提交)|未派发(?:[，。；：\s]|$)|\b(?:action|write|input|request) (?:was )?not (?:sent|dispatched|executed)\b/i;
 
-// Route the guest's debugger through a private loopback relay. Except for a
-// deliberate rejection, interfere only after the renderer handled the request.
-async function replay(first: Step, loss: Loss, fault: Fault = 'disconnect') {
+function deliver(client: WebSocket, raw: string, outcome: Delivery) {
+  if (outcome === 'confirmed') return client.send(raw);
+  if (outcome === 'disconnect') return client.terminate();
+  if (outcome === 'silence') return;
+  const reply = JSON.parse(raw);
+  switch (outcome) {
+    case 'null-result': reply.result = null; break;
+    case 'missing-remote-object': reply.result = {}; break;
+    case 'empty-remote-object': reply.result.result = {}; break;
+    case 'invalid-type': reply.result.result.type = 'not-a-CDP-type'; break;
+    case 'conflicting-reply': reply.error = { code: -32602, message: 'Fixture denied this operation' }; break;
+    case 'null-error': reply.error = null; break;
+    case 'false-error': reply.error = false; break;
+    case 'missing-error-message': delete reply.result; reply.error = { code: -32602 }; break;
+    case 'blank-error-message': delete reply.result; reply.error = { code: -32602, message: '  ' }; break;
+  }
+  client.send(JSON.stringify(reply));
+}
+
+function trackEditor(doc: Document, rewrite: boolean, committed: () => void) {
+  doc.body.insertAdjacentHTML('beforeend', '<input id="memo" value="draft" style="position:fixed;left:10px;top:150px;width:120px;height:30px">');
+  const current = () => doc.querySelector<HTMLInputElement>('#memo')!;
+  const original = current();
+  const edits: string[] = [];
+  function watch(editor: HTMLInputElement) {
+    for (const name of ['beforeinput', 'input', 'change']) editor.addEventListener(name, () => {
+      edits.push(name + ':' + editor.value);
+      if (name === 'change' && editor.value === 'revised') committed();
+    });
+  }
+  watch(original);
+  if (rewrite) original.addEventListener('beforeinput', () => {
+    // The same selector now resolves to a new draft. Retain the old node to
+    // detect writes to either one after the document was rewritten.
+    const html = doc.documentElement.outerHTML;
+    doc.open();
+    doc.write(html);
+    doc.close();
+    watch(current());
+  }, { once: true });
+  return () => ({ edits, original: original.value, current: current().value, same: current() === original });
+}
+
+// Route the guest's debugger through a private loopback relay. Intercept a
+// successful reply only after the renderer handled the intended request.
+async function replay(first: Step, phase: Phase, fault: Fault = 'disconnect', entry: 'session' | 'cli' = 'session') {
   const fixture = new ContextFixture();
   const relay = new WebSocketServer({ host: '127.0.0.1', port: 0 });
   const upstream = new Set<WebSocket>();
@@ -36,10 +84,10 @@ async function replay(first: Step, loss: Loss, fault: Fault = 'disconnect') {
   const events: string[] = [];
   const changes: string[] = [];
   const evaluating = new Set<Packet>();
-  const observed = new Map<Packet, Loss>();
+  const observed = new Map<Packet, Phase>();
   // Associate an actual DOM access with its outstanding command. If the fixture
   // can't identify one request unambiguously, it cannot claim a lost reply.
-  function mark(effect: Loss) {
+  function mark(effect: Phase) {
     const [request] = evaluating;
     if (evaluating.size !== 1 || (observed.has(request) && observed.get(request) !== effect)) {
       errors.push(new Error('Cannot attribute ' + effect + ' to one outstanding evaluation'));
@@ -47,11 +95,16 @@ async function replay(first: Step, loss: Loss, fault: Fault = 'disconnect') {
     }
     observed.set(request, effect);
   }
-  let lost: Loss | undefined;
+  let intercepted: Phase | undefined;
   let evalReceipt: unknown;
+  let beforeReply: { hostClicks: number; progress: (string | undefined)[] } | undefined;
   try {
     await once(relay, 'listening');
     await fixture.start();
+    const scenes = vi.spyOn(fixture.adapter, 'captureRunScene');
+    const screenshots = vi.spyOn(fixture.adapter, 'screenshot');
+    const beforeEdit: unknown[] = [];
+    const observeBeforeEdit = () => beforeEdit.push(...scenes.mock.calls.map(([options]) => options), ...screenshots.mock.calls.map(([options]) => options));
     const doc = fixture.b.window.document as Document;
     doc.title = title;
     const titleGetter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(doc), 'title')!.get!;
@@ -75,8 +128,14 @@ async function replay(first: Step, loss: Loss, fault: Fault = 'disconnect') {
     doc.body.insertAdjacentHTML('beforeend', `<select id="statusChoice" style="position:fixed;left:10px;top:100px;width:120px;height:30px">
       <option value="new">New</option><option value="done">Done</option></select>`);
     const field = doc.querySelector('select')!;
-    for (const name of ['input', 'change']) field.addEventListener(name, () => changes.push(name + ':' + field.value));
-    field.addEventListener('change', () => { if (field.value === 'done') mark('selection'); });
+    function trackChoice(choice: HTMLSelectElement) {
+      for (const name of ['input', 'change']) choice.addEventListener(name, () => changes.push(name + ':' + choice.value));
+      choice.addEventListener('change', () => { if (choice.value === 'done') mark('selection'); });
+    }
+    trackChoice(field);
+    const editor = first.type === 'fill' ? trackEditor(doc, fault === 'rewrite', () => mark('fill')) : undefined;
+    if (first.type === 'select') field.addEventListener('input', observeBeforeEdit, { once: true });
+    if (first.type === 'fill') doc.querySelector('#memo')!.addEventListener('beforeinput', observeBeforeEdit, { once: true, capture: true });
     for (const name of ['mousedown', 'mouseup', 'click']) {
       doc.addEventListener(name, event => events.push(name + ':' + (event.target as Element).id));
     }
@@ -92,6 +151,9 @@ async function replay(first: Step, loss: Loss, fault: Fault = 'disconnect') {
       client.on('error', error => errors.push(error));
       guest.on('close', () => { upstream.delete(guest); client.terminate(); });
       const pending = new Map<number, Packet>();
+      let contextId: number | undefined;
+      let retired: number | undefined;
+      const oldHandles = new Set<string>();
       client.on('close', () => {
         for (const packet of pending.values()) evaluating.delete(packet);
         guest.terminate();
@@ -99,8 +161,14 @@ async function replay(first: Step, loss: Loss, fault: Fault = 'disconnect') {
       client.on('message', data => {
         const packet = JSON.parse(data.toString()) as Packet;
         packets.push(packet);
-        if (!lost && fault === 'reject' && packet.method === 'Input.dispatchMouseEvent' && packet.params?.type === loss) {
-          lost = loss;
+        if (retired !== undefined && (packet.params?.contextId === retired ||
+            (packet.method === 'Runtime.callFunctionOn' && oldHandles.has(packet.params?.objectId ?? '')))) {
+          errors.push(new Error('Request reused a destroyed execution context: ' + packet.method));
+          client.send(JSON.stringify({ id: packet.id, error: { code: -32000, message: 'Execution context was destroyed' } }));
+          return;
+        }
+        if (!intercepted && fault === 'reject' && packet.method === 'Input.dispatchMouseEvent' && packet.params?.type === phase) {
+          intercepted = phase;
           client.send(JSON.stringify({ id: packet.id, error: { code: -32602, message: rejected } }));
           return;
         }
@@ -115,18 +183,44 @@ async function replay(first: Step, loss: Loss, fault: Fault = 'disconnect') {
       });
       guest.on('message', data => {
         const reply = JSON.parse(data.toString());
+        if (retired === undefined && reply.result?.result?.objectId) oldHandles.add(reply.result.result.objectId);
+        if (reply.method === 'Runtime.executionContextCreated') contextId = reply.params.context.id;
         const request = pending.get(reply.id);
         pending.delete(reply.id);
         if (request) evaluating.delete(request);
-        if (!lost && request && reply.result && !reply.result.exceptionDetails) {
+        if (!intercepted && request && reply.result && !reply.result.exceptionDetails) {
           if (observed.get(request) === 'evaluation') evalReceipt = reply.result.result;
-          if ((observed.get(request) === loss && (loss !== 'read' || reply.result.result?.value === title)) ||
-              (request.method === 'Input.dispatchMouseEvent' && request.params?.type === loss)) {
-            lost = loss;
-            if (fault === 'disconnect') client.terminate();
-            if (fault === 'null-result') client.send(JSON.stringify({ id: reply.id, result: null }));
-            if (fault === 'missing-remote-object') client.send(JSON.stringify({ id: reply.id, result: {} }));
-            if (fault === 'empty-remote-object') client.send(JSON.stringify({ id: reply.id, result: { result: {} } }));
+          if ((observed.get(request) === phase && (phase !== 'read' || reply.result.result?.value === title)) ||
+              (request.method === 'Input.dispatchMouseEvent' && request.params?.type === phase)) {
+            intercepted = phase;
+            if (typeof fault === 'object') {
+              if (contextId === undefined) {
+                errors.push(new Error('Guest never announced its execution context'));
+                return client.terminate();
+              }
+              // Leave an equally actionable control in the new document so a
+              // retry on this still open connection would edit another order.
+              const replacement = field.cloneNode(true) as HTMLSelectElement;
+              replacement.value = 'new';
+              trackChoice(replacement);
+              doc.body.innerHTML = '<div id="status">Next order</div>';
+              doc.body.append(replacement);
+              retired = contextId;
+              client.send(JSON.stringify({ method: 'Runtime.executionContextDestroyed', params: { executionContextId: contextId } }));
+              client.send(JSON.stringify({ method: 'Runtime.executionContextCreated', params: { context: { id: contextId + 1, auxData: { isDefault: false } } } }));
+              // A pong follows delivery of both notifications on the same
+              // socket. Only then release the intercepted command's reply.
+              client.once('pong', () => {
+                beforeReply = {
+                  hostClicks: fixture.counts().A,
+                  progress: fixture.trace.filter(entry => entry.operation === 'step-progress').map(entry => entry.detail),
+                };
+                deliver(client, data.toString(), fault.afterNavigation);
+              });
+              client.ping();
+              return;
+            }
+            if (fault !== 'rewrite' && fault !== 'reject') deliver(client, data.toString(), fault);
             return;
           }
         }
@@ -139,15 +233,26 @@ async function replay(first: Step, loss: Loss, fault: Fault = 'disconnect') {
     const script: Script = { schema: 'electron-auto-test/step/v2', app: { name: 'Orders' }, steps: [first, next] };
     const saved = first.type === 'eval' ? importScript(exportScript(script)) : script;
     if (first.type === 'eval') expect(saved.steps).toEqual([first, next]);
-    const result = await fixture.session.playback(saved);
+    const result = entry === 'cli' ? await runCli({ adapter: fixture.adapter, script: saved }) : await fixture.session.playback(saved);
     const { run, mode } = fixture.session.state;
     expect(errors).toEqual([]);
+    if (first.type === 'select' || first.type === 'fill') {
+      if (entry === 'cli') expect(beforeEdit).toEqual([]);
+      else expect(beforeEdit).toContainEqual(expect.objectContaining({ target: 'B', highlight: first.locator }));
+    }
+    if (typeof fault === 'object') {
+      expect(beforeReply).toEqual({ hostClicks: 0, progress: [first.id + ':running'] });
+      expect(doc.querySelector('select')!.value).toBe('new');
+    }
     if (first.type === 'eval') expect(evalReceipt, 'the original click returned undefined').toEqual({ type: 'undefined' });
-    expect(lost, 'the relay intercepted the intended CDP exchange').toBe(loss === 'none' ? undefined : loss);
+    expect(intercepted, 'the relay intercepted the intended CDP exchange').toBe(phase === 'none' ? undefined : phase);
     const input = packets.filter(p => p.method.startsWith('Input.') && p.params?.type !== 'mouseMoved')
       .map(p => p.params?.type ?? p.method);
     const completion = doc.querySelector('#status')!.textContent;
-    return { result, run, mode, input, events, changes, value: field.value, counts: fixture.counts(), effects: [...observed.values()], completion };
+    return {
+      result, run, mode, input, events, changes, value: field.value, counts: fixture.counts(),
+      effects: [...observed.values()], completion, editor: editor?.(),
+    };
   } finally {
     for (const client of relay.clients) client.terminate();
     for (const guest of upstream) guest.terminate();
@@ -166,6 +271,7 @@ function stopped(observed: Awaited<ReturnType<typeof replay>>, step: Step, statu
   expect.soft(run?.status, result.error).toBe(status);
   if (status === 'unknown') {
     expect.soft(result.error).toMatch(uncertain);
+    expect.soft(result.error).not.toMatch(deniedDispatch);
     expect.soft(result.error).toMatch(/(?:勿|不要|不可|禁止|不能)[^。；\n]*(?:重试|重发)/);
   } else {
     expect.soft(result.error).not.toMatch(uncertain);
@@ -245,6 +351,12 @@ describe('UC-09 shared replay across a native guest debugger', () => {
     { step: evaluate, loss: 'evaluation', fault: 'missing-remote-object' },
     { step: evaluate, loss: 'evaluation', fault: 'empty-remote-object' },
     { step: select, loss: 'selection', fault: 'empty-remote-object' },
+    { step: select, loss: 'selection', fault: 'invalid-type' },
+    { step: select, loss: 'selection', fault: 'conflicting-reply' },
+    { step: select, loss: 'selection', fault: 'null-error' },
+    { step: select, loss: 'selection', fault: 'false-error' },
+    { step: select, loss: 'selection', fault: 'missing-error-message' },
+    { step: select, loss: 'selection', fault: 'blank-error-message' },
   ] as const)('a matching id with $fault cannot confirm the $loss write', async ({ step, loss, fault }) => {
     const observed = await replay(step, loss, fault);
     const submitted = loss === 'evaluation';
@@ -261,11 +373,79 @@ describe('UC-09 shared replay across a native guest debugger', () => {
 
   it('loses the reply to a selection after one input/change pair', async () => {
     const observed = await replay(select, 'selection');
+    expect(observed.effects).toEqual(['selection']);
+    expect(observed.input).toEqual([]);
     expect(observed.value).toBe('done');
     expect(observed.changes).toEqual(['input:done', 'change:done']);
     expect(observed.counts).toEqual({ A: 0, B: 0 });
     stopped(observed, select, 'unknown');
     expect(observed.result.error).toMatch(disconnected);
+  });
+
+  it.each(['none', 'selection'] as const)('checks the same selection without a screenshot plan (loss=%s)', async loss => {
+    const observed = await replay(select, loss, 'disconnect', 'cli');
+    expect(observed.effects).toEqual(['selection']);
+    expect(observed.value).toBe('done');
+    expect(observed.changes).toEqual(['input:done', 'change:done']);
+    expect(observed.counts).toEqual({ A: loss === 'none' ? 1 : 0, B: 0 });
+    if (loss === 'none') expect(observed.result).toMatchObject({ ok: true });
+    else {
+      expect(observed.result).toMatchObject({ ok: false, failedStepId: select.id, error: expect.stringMatching(disconnected) });
+      expect(observed.result.error).toMatch(uncertain);
+      expect(observed.result.error).not.toMatch(deniedDispatch);
+      expect(observed.result.error).toMatch(/(?:勿|不要|不可|禁止|不能)[^。；\n]*(?:重试|重发)/);
+    }
+  });
+
+  it.each([
+    { delivery: 'confirmed', reason: null },
+    { delivery: 'disconnect', reason: disconnected },
+    { delivery: 'invalid-type', reason: malformed },
+    { delivery: 'conflicting-reply', reason: malformed },
+    { delivery: 'silence', reason: /超时|timeout|timed out/i },
+  ] as const)('waits for the selection reply after navigation and handles $delivery', async ({ delivery, reason }) => {
+    const observed = await replay(select, 'selection', { afterNavigation: delivery });
+    expect(observed.effects).toEqual(['selection']);
+    expect(observed.value).toBe('done');
+    expect(observed.changes).toEqual(['input:done', 'change:done']);
+    expect(observed.completion).toBe('Next order');
+    expect(observed.input).toEqual([]);
+    if (reason === null) {
+      expect.soft(observed.result, observed.result.error).toMatchObject({ ok: true });
+      expect.soft(observed.run).toMatchObject({ status: 'passed', steps: { choose: 'pass', next: 'pass' } });
+      expect(observed.counts).toEqual({ A: 1, B: 0 });
+    } else {
+      expect.soft(observed.counts).toEqual({ A: 0, B: 0 });
+      stopped(observed, select, 'unknown');
+      expect(observed.result.error).toMatch(reason);
+    }
+  }, 30_000);
+
+  it.each(['none', 'fill'] as const)('writes the guest draft once and advances only on acknowledgement (loss=%s)', async loss => {
+    const observed = await replay(fill, loss);
+    expect(observed.editor).toEqual({
+      edits: ['beforeinput:draft', 'input:revised', 'change:revised'], original: 'revised', current: 'revised', same: true,
+    });
+    expect(observed.effects).toEqual(['fill']);
+    expect(observed.changes).toEqual([]);
+    expect(observed.counts).toEqual({ A: loss === 'none' ? 1 : 0, B: 0 });
+    if (loss === 'none') {
+      expect(observed.result).toMatchObject({ ok: true });
+      expect(observed.run).toMatchObject({ status: 'passed', steps: { edit: 'pass', next: 'pass' } });
+    } else {
+      stopped(observed, fill, 'unknown');
+      expect(observed.result.error).toMatch(disconnected);
+    }
+  });
+
+  it('fails before writing either draft when the guest rewrites its document during beforeinput', async () => {
+    const observed = await replay(fill, 'none', 'rewrite');
+    expect(observed.editor).toEqual({ edits: ['beforeinput:draft'], original: 'draft', current: 'draft', same: false });
+    expect(observed.effects).toEqual([]);
+    expect(observed.changes).toEqual([]);
+    expect(observed.counts).toEqual({ A: 0, B: 0 });
+    stopped(observed, fill, 'failed');
+    expect(observed.result.error).toMatch(/替换|脱离|移除|失效|已变|改变|变化|变更|失去焦点|丢失焦点|detached|replaced|stale|changed|lost focus/i);
   });
 
   it.each(['evaluation', 'none'] as const)('replays an exported eval step that triggers one guest action (loss=%s)', async loss => {

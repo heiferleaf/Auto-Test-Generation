@@ -9,6 +9,7 @@ import { sourceModule } from './helpers/independent-rd0305-source';
 
 const { PlaywrightCdpAdapter } = await import(/* @vite-ignore */ sourceModule('src/cdp/adapter.ts')) as typeof import('../src/cdp/adapter');
 const { runAssertion } = await import(/* @vite-ignore */ sourceModule('src/executor/assert.ts')) as typeof import('../src/executor/assert');
+const { runScript } = await import(/* @vite-ignore */ sourceModule('src/executor/executor.ts')) as typeof import('../src/executor/executor');
 
 const id = 'shipment-panel';
 const host = { id: 'dispatch-desk', type: 'page', title: 'Dispatch desk', url: 'https://example.invalid/desk' };
@@ -100,6 +101,10 @@ function provideHost(owner: Owner, execute: (source: string) => unknown, probes:
     return browser as unknown as Browser;
   });
   return {
+    hide() {
+      view.style.opacity = '0';
+      expect(view.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })).toBe(false);
+    },
     checkLayout() {
       expect([view.clientWidth, view.clientHeight]).toEqual([160, 32]);
       expect(view.getBoundingClientRect()).toMatchObject({ x: 10, y: 10, width: 160, height: 32 });
@@ -112,8 +117,9 @@ function provideHost(owner: Owner, execute: (source: string) => unknown, probes:
 }
 
 async function openDebuggerFixture(owner: Owner = 'visible') {
-  const discovery: { route?: Route; status: number; beforeEvaluation?: () => Promise<void> } = { route: 'first', status: 200 };
+  const discovery: { route?: Route; status: number; beforeEvaluation?: () => Promise<void>; dropIdentity?: boolean } = { route: 'first', status: 200 };
   const titleReads: string[] = [];
+  const writeRequests: string[] = [];
   const probes: Probes = { host: [], guest: [], errors: [], pageEvaluations: 0 };
   function panel(route: Route, entry: string) {
     const { window } = independentDom('<title>' + route + '</title>', panelUrl);
@@ -158,8 +164,13 @@ async function openDebuggerFixture(owner: Owner = 'visible') {
       } else if (method === 'Runtime.evaluate' && (channel === 'first' || channel === 'second')) {
         try {
           const before = titleReads.length;
+          if (params.expression.includes('document.body.append(')) writeRequests.push(channel);
           const value = await panels[channel].eval(params.expression);
           if (typeof value === 'string') probes.guest.push(value);
+          if (discovery.dropIdentity && value === 'entry-1') {
+            discovery.dropIdentity = false;
+            return peer.terminate();
+          }
           // Pause the assertion's title read, never the navigation-identity probe.
           if (titleReads.length !== before) await discovery.beforeEvaluation?.();
           result = { result: { type: typeof value, value } };
@@ -193,7 +204,9 @@ async function openDebuggerFixture(owner: Owner = 'visible') {
     expect(probes.host.slice(start.host)).toContain(entry);
     expect(title).toBe(route);
   }
-  return { port, discovery, counts, titleReads, probes, checkOwner, checkLayout: () => parent?.checkLayout(), async close() {
+  const panelText = () => panels.first.document.body.textContent;
+  return { port, discovery, counts, titleReads, writeRequests, probes, checkOwner, panelText, hide: () => parent?.hide(),
+    checkLayout: () => parent?.checkLayout(), async close() {
     parent?.close();
     for (const panel of [...Object.values(panels), unrelated]) panel.close();
     for (const peer of sockets.clients) peer.terminate();
@@ -203,6 +216,52 @@ async function openDebuggerFixture(owner: Owner = 'visible') {
     await closed;
   } };
 }
+
+it.each(['visible', 'lose identity', 'hide after accept'])('verifies the visible owner before either guest write (%s)', async scenario => {
+  const interrupt = scenario === 'lose identity';
+  const hide = scenario === 'hide after accept';
+  const fixture = await openDebuggerFixture();
+  const adapter = new PlaywrightCdpAdapter();
+  const progress: string[] = [];
+  try {
+    fixture.checkLayout();
+    await adapter.connect({ port: fixture.port });
+    fixture.discovery.dropIdentity = interrupt;
+    const failure = await runScript(adapter, {
+      schema: 'electron-auto-test/step/v2', app: { name: 'Dispatch desk' },
+      steps: ['accept', 'submit'].map(label => ({
+        id: label, source: 'agent', target: id, type: 'eval', params: { code: '(document.body.append("' + label + '"), document.title)' },
+      })),
+    }, (step, status) => {
+      progress.push(step + ':' + status);
+      if (hide && step === 'accept' && status === 'pass') fixture.hide();
+    }).then(() => null, (error: unknown) => error);
+    expect(fixture.probes.errors).toEqual([]);
+    expect(fixture.probes.guest).toContain('entry-1');
+    expect(fixture.discovery.dropIdentity).toBe(false);
+    const expected = interrupt ? [] : hide ? ['first'] : ['first', 'first'];
+    expect(fixture.writeRequests).toEqual(expected);
+    expect(fixture.panelText()).toBe(interrupt ? '' : hide ? 'accept' : 'acceptsubmit');
+    expect(fixture.titleReads).toEqual(expected);
+    if (interrupt) {
+      expect(progress).toEqual(['accept:running', 'accept:fail']);
+      expect(failure).toMatchObject({ stepId: 'accept' });
+      expect.soft(String(failure)).toMatch(/断开|关闭|连接中断|disconnect|closed/i);
+      expect.soft(String(failure)).toMatch(/(?:读取|定位|查询|检查).{0,16}(?:失败|中断|断开)|(?:无法|未能)(?:读取|定位|查询)|read failed/i);
+      expect.soft(String(failure)).not.toMatch(/结果未确认|结果不确定|已派发|已写入|已执行|outcome unknown|result unknown/i);
+    } else if (hide) {
+      expect(progress).toEqual(['accept:running', 'accept:pass', 'submit:running', 'submit:fail']);
+      expect(failure).toMatchObject({ stepId: 'submit' });
+      expect(String(failure)).toMatch(/宿主|不可见|无法确认|owner|embedder|not visible/i);
+      expect(String(failure)).not.toMatch(/结果未确认|结果不确定|outcome unknown|result unknown/i);
+    } else {
+      expect(failure).toBeNull();
+      expect(fixture.probes.host).toContain('entry-1');
+    }
+  } finally {
+    try { await adapter.disconnect(); } finally { await fixture.close(); }
+  }
+}, 10_000);
 
 it.each(['absent', 'different-document', 'hidden'] as const)(
   'rejects a guest with a %s owner before evaluating the requested title', async owner => {

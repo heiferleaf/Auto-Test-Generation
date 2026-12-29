@@ -90,7 +90,9 @@ export class WorkbenchAdapter implements CdpAdapter, VisualCapable {
   select(locator: Locator, option: string, options?: SelectOptions): Promise<void> { return options === undefined ? this.call('select', locator, option) : this.call('select', locator, option, options); }
   hover(locator: Locator): Promise<void> { return this.call('hover', locator); }
   wait(options: { text?: string; durationMs?: number }): Promise<void> { return this.call('wait', options); }
-  eval(code: string): Promise<unknown> { return this.call('eval', code); }
+  eval(code: string, intent?: 'action'): Promise<unknown> {
+    return intent === undefined ? this.call('eval', code) : this.call('eval', code, intent);
+  }
   async readExpression(source: string): Promise<boolean> {
     try { return await this.call('readExpression', source); }
     catch (error) {

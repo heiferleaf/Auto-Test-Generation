@@ -486,7 +486,7 @@ npm.cmd run test:desktop -- test/desktop-start-visibility.electron.test.ts test/
 ## 连接、动作回执和录制成本
 
 - [连接恢复](../../test/independent-capture-connection.test.ts)与[排空顺序](../../test/recording-history-contract.test.ts)核对拒绝发生在写入会话之前。换客户端或重新连接后，分别检查点选不触发业务、录制只触发一次、上轮稿件未被抹掉以及停止时的在途事件。
-- [内嵌界面](../../test/independent-guest-unknown.test.ts)用本地 WS 对端按实际请求中断。分别检查只读、按下前、按下后、释放后和选择变更时的真实事件、错误、会话终态与后继动作。传输故障覆盖断线、在线无回复、空响应和缺失远程求值结果。以有类型的空返回值和明确拒绝作对照。另用[传输生命周期](../../test/independent-webview-lifecycle.test.ts)检查输入、超时和迟到响应。
+- [内嵌界面](../../test/independent-guest-unknown.test.ts)用本地 WS 对端按实际请求中断。分别检查只读、按下前、按下后、释放后和选择变更时的真实事件、错误、会话终态与后继动作。传输故障覆盖断线、在线无回复、空响应和缺失远程求值结果。以有类型的空返回值和明确拒绝作对照。另用[传输生命周期](../../test/independent-webview-lifecycle.test.ts)检查输入、超时和迟到响应。另对照保留配图句柄的输入、选择和正常换页。参数写入后丢失回执，核对原值、终值、事件顺序及次数，后继界面零点击。有效回执与正常换页同时出现时下一步仅执行一次。 [多文档定位](../../test/independent-guest-context-read.test.ts)与[真实宿主归属检查](../../test/native-guest-debugger-lifecycle.test.ts)在正式表达式派发前切断只读请求，核对软件零写入、后继零执行和错误分类。错误字段与结果并存、空白错误信息均不能充当有效回执。
 - [空闲开销](../../test/independent-record-idle.test.ts)用页面自有监听和定时器作对照，跨两轮检查根节点扫描和点击次数。[工作台录制](../../test/independent-cfg-append-cost.test.ts)从操作入口核对平铺追加、已挂载节点复用、输入合并、选中、逐步配图和最终稿。统计的是 DOM 挂载量，不代表全部录制耗时。
 - 这些用例使用受控页面，部分路径经过真实本地 WS 和 stdio。不能据此推断其它渲染器的转发行为或所有软件的运行成本。
 

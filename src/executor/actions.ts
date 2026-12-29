@@ -2,7 +2,6 @@
 // 仅承载"调用转发"，不含控制流（控制流在 executor.ts）。
 // OCP 重构（M1.5）：以策略注册表取代 switch，新增动作类型只需追加一项，executor 不变。
 
-import { actionReceipt } from '../cdp/action-outcome';
 import type { CdpAdapter } from '../cdp/adapter';
 import type { Step, Locator, StepType } from '../types/step';
 import { DEFAULT_WAIT_UNTIL_TIMEOUT_MS } from '../types/step';
@@ -46,8 +45,8 @@ export const actionHandlers: Record<Exclude<StepType, 'assert'>, ActionHandler> 
     await adapter.wait({ text: step.params?.key, durationMs: step.params?.durationMs });
   },
   eval: async (adapter, step) => {
-    // A script expression may mutate the app. Only assertions use the read-only evaluation path.
-    await actionReceipt(adapter.eval(step.params?.code ?? ''));
+    // The renderer owner knows which request can mutate the app after lookup.
+    await adapter.eval(step.params?.code ?? '', 'action');
   },
   snapshot: async (adapter) => {
     await adapter.snapshot();

@@ -12,7 +12,7 @@ export type ActionSubject = {
 /** Both Playwright and guest CDP hold the original node in the screenshot's remote object.
  * A native selection executes synchronously in the same renderer turn as the final comparison. */
 export function bindActionSubject(
-  target: object, locator: Locator, evaluate: (expression: string) => Promise<unknown>,
+  target: object, locator: Locator, evaluate: (expression: string, use: 'subject' | 'action') => Promise<unknown>,
   release: () => Promise<void>, editing: boolean,
 ): ActionSubject {
   const matches = highlightPaintSource(locator, 'check', editing);
@@ -23,7 +23,7 @@ export function bindActionSubject(
       await evaluate(`evidence => {
         if (!(${matches})(evidence)) throw new Error('预拍后操作对象已变化，未执行操作');
         ${action ? 'return (' + action + ');' : ''}
-      }`);
+      }`, action ? 'action' : 'subject');
     },
   };
 }

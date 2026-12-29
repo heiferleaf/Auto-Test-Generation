@@ -60,7 +60,9 @@ export class WsKernel implements UiKernel {
   select(loc: Locator, option: string, options?: SelectOptions): Promise<void> { return options === undefined ? this.call('select', loc, option) : this.call('select', loc, option, options); }
   hover(loc: Locator): Promise<void> { return this.call('hover', loc); }
   wait(opts: { text?: string; durationMs?: number }): Promise<void> { return this.call('wait', opts); }
-  eval(code: string): Promise<unknown> { return this.call('eval', code); }
+  eval(code: string, intent?: 'action'): Promise<unknown> {
+    return intent === undefined ? this.call('eval', code) : this.call('eval', code, intent);
+  }
   snapshot(): Promise<SerializedNode[]> { return this.call('snapshot'); }
   query(loc: Locator): Promise<unknown> { return this.call('query', loc); }
   // 不传 undefined 参数（JSON 会序列化成 null，让桥端的 selector 默认值失效）。

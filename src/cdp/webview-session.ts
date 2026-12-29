@@ -27,14 +27,17 @@ import { acquireClickSubject, ELEMENT_CLICK_POINT_SOURCE, hoverOwnedPoint, type 
 
 export { SNAPSHOT_COLLECT };
 
+// CDP Runtime.RemoteObject.type. An unknown type cannot acknowledge an evaluated action.
+const remoteTypes = new Set(['object', 'function', 'undefined', 'string', 'number', 'boolean', 'symbol', 'bigint']);
+
 function rendererResult(reply: {
   result: { type: string; value?: unknown; objectId?: string };
   exceptionDetails?: { text: string; exception?: { description?: string } };
 }) {
   if (reply.exceptionDetails) throw new Error('WEBVIEW_EVAL: ' + (reply.exceptionDetails.exception?.description ?? reply.exceptionDetails.text));
   // CDP still returns a typed RemoteObject for a successful expression with no value.
-  if (!reply.result || typeof reply.result.type !== 'string' || !reply.result.type) {
-    throw new MissingReplyError('WEBVIEW_CDP_INVALID_REPLY: 未能读取求值响应，缺少结果类型');
+  if (!reply.result || !remoteTypes.has(reply.result.type)) {
+    throw new MissingReplyError('WEBVIEW_CDP_INVALID_REPLY: 未能读取求值响应，结果类型缺失或无效');
   }
   return reply.result;
 }
@@ -51,6 +54,8 @@ export type GuestScreenshotDocument = {
   objectId: string;
   release(): Promise<void>;
 };
+
+type DocumentUse = 'visible' | 'cleanup' | 'subject' | 'action';
 
 /** 判定是否为构造器（类/函数），用于区分"ws 实例"与"ws 构造器"。 */
 function isConstructor(fn: unknown): boolean {
@@ -203,9 +208,10 @@ class CdpSession {
       const request = this.pending.get(m.id);
       if (!request) return;
       // A matching id alone cannot acknowledge an action. CDP commands without data return {}.
-      if (m.error && typeof m.error.message === 'string') {
+      const hasError = Object.hasOwn(m, 'error');
+      if (hasError && !Object.hasOwn(m, 'result') && typeof m.error?.message === 'string' && m.error.message.trim()) {
         this.settle(m.id, new Error(`${m.error.message} (${m.error.data ?? ''})`));
-      } else if (m.error || !m.result || typeof m.result !== 'object' || Array.isArray(m.result)) {
+      } else if (hasError || !m.result || typeof m.result !== 'object' || Array.isArray(m.result)) {
         this.settle(m.id, this.failure('INVALID_REPLY', request.method, true, '响应格式无效'));
       } else {
         this.settle(m.id, undefined, m.result);
@@ -488,7 +494,12 @@ export class WebviewCdpTarget implements CdpTarget {
   }
 
   private screenshotRealm(world: ExecContext) {
-    if (this.contexts.get(world.id) !== world) throw new Error('CDP_SCREENSHOT_FAILED: 截图文档已变化');
+    return this.liveRealm(world, 'CDP_SCREENSHOT_FAILED: 截图文档已变化');
+  }
+
+  /** Called immediately before dispatch, including after releasing lookup objects. */
+  private liveRealm(world: ExecContext, changed = '内嵌页面已变化，请重新观察') {
+    if (this.contexts.get(world.id) !== world) throw new Error(changed);
     return world.uniqueId ? { uniqueContextId: world.uniqueId } : { contextId: world.id };
   }
 
@@ -515,34 +526,40 @@ export class WebviewCdpTarget implements CdpTarget {
   }
 
   /** A hidden original document can still need cleanup. Its replacement must never be touched. */
-  async evaluateInDocument<T>(doc: GuestScreenshotDocument, source: string, mode: 'visible' | 'cleanup' | 'subject' = 'visible'): Promise<T> {
+  async evaluateInDocument<T>(doc: GuestScreenshotDocument, source: string, mode: DocumentUse = 'visible'): Promise<T> {
     if (mode !== 'cleanup' && await this.screenshotContext() !== doc.world) {
       throw new Error('CDP_SCREENSHOT_FAILED: 绘制高亮前内嵌文档已变化');
     }
     const expression = mode === 'cleanup' ? source : this.scopedExpression(doc.world.id, source);
-    return this.readScreenshotDocument<T>(doc, expression, mode === 'subject');
+    return this.callDocument<T>(doc, expression, mode);
   }
 
   /** Cancel on the original handle even when the guest is now hidden. */
   async cancelScreenshotObservation(doc: GuestScreenshotDocument) {
-    await this.readScreenshotDocument(doc, '(evidence => (evidence.controller ??= new AbortController()).abort())', true);
+    await this.callDocument(doc, '(evidence => (evidence.controller ??= new AbortController()).abort())', 'subject');
   }
 
-  private async readScreenshotDocument<T>(doc: GuestScreenshotDocument, expression: string, bindSubject = false): Promise<T> {
+  private async callDocument<T>(doc: GuestScreenshotDocument, expression: string, mode: DocumentUse = 'visible'): Promise<T> {
     this.screenshotRealm(doc.world);
-    const reply = await this.session.send('Runtime.callFunctionOn', {
+    const bindSubject = mode === 'subject' || mode === 'action';
+    const result = this.session.send('Runtime.callFunctionOn', {
       objectId: doc.objectId, returnByValue: true, awaitPromise: true,
       functionDeclaration: `function () {
         if (this.doc !== document || this.root !== document.documentElement) throw new Error('截图文档已变化');
         return ${asPlaywrightExpression(expression)}${bindSubject ? '(this)' : ''};
       }`,
-    }).catch(error => {
-      this.screenshotRealm(doc.world);
-      throw error;
+    }).then(reply => {
+      this.releaseException(reply);
+      return rendererResult(reply).value as T;
     });
-    this.releaseException(reply);
-    this.screenshotRealm(doc.world);
-    return rendererResult(reply).value as T;
+    // Only a read needs the same document after the call. A write can legitimately
+    // navigate. Losing its connection also clears contexts before its promise settles.
+    if (mode === 'action') return actionReceipt(result);
+    try {
+      return await result;
+    } finally {
+      this.screenshotRealm(doc.world);
+    }
   }
 
   private async expressionWorld() {
@@ -574,16 +591,24 @@ export class WebviewCdpTarget implements CdpTarget {
   }
 
   async evaluate<T = unknown>(expr: string, ctxId?: number): Promise<T> {
-    const ctx = await this.resolveContext(ctxId);
-    return this.evaluateValue<T>(ctx, ctxId === undefined ? this.scopedExpression(ctx, expr) : expr);
+    if (ctxId !== undefined) return this.evaluateValue<T>(await this.resolveContext(ctxId), expr);
+    const world = await this.resolveWorld();
+    return this.evaluateValue<T>(world, this.scopedExpression(world.id, expr));
   }
 
-  private async evaluateValue<T>(ctx: number, expression: string): Promise<T> {
+  /** Resolving a document may itself query the renderer. Only the final request can write. */
+  async evaluateAction<T = unknown>(expr: string): Promise<T> {
+    const world = await this.resolveWorld();
+    return actionReceipt(this.evaluateValue<T>(world, this.scopedExpression(world.id, expr)));
+  }
+
+  private async evaluateValue<T>(world: ExecContext | number, expression: string): Promise<T> {
+    const ctx = typeof world === 'number' ? world : world.id;
     const r = await this.session.send('Runtime.evaluate', {
       expression,
       returnByValue: true,
       awaitPromise: true,
-      contextId: ctx,
+      ...(typeof world === 'number' ? { contextId: ctx } : this.liveRealm(world)),
       // Limit synchronous work in a multi-frame renderer, including host-defined property accessors.
       ...(this.uiContextId === ctx ? {} : { timeout: 3_000 }),
     });
@@ -626,12 +651,12 @@ export class WebviewCdpTarget implements CdpTarget {
     press?: (point: Pick<ClickPoint, 'x' | 'y'>) => Promise<void>,
     original?: GuestScreenshotDocument,
   ): Promise<void> {
-    const ctx = await this.resolveContext();
+    const world = await this.resolveWorld();
     const objectGroup = 'atg-click-' + randomUUID();
     let releaseGroup = true;
     try {
       const result = await acquireClickSubject(async () => {
-        const value = await this.retainLookup(ctx, objectGroup, source, original);
+        const value = await this.retainLookup(world, objectGroup, source, original);
         return value.value === null ? null : value;
       }, waitForAppearance);
       // A primitive crosses CDP by value even with returnByValue:false, without allocating a handle.
@@ -640,6 +665,7 @@ export class WebviewCdpTarget implements CdpTarget {
         if (!press) throw new Error('WEBVIEW_HOVER: 无法保留悬停对象');
         const point = JSON.parse(result.value) as Pick<ClickPoint, 'x' | 'y'>;
         if (verifyOwner) await verifyOwner();
+        this.liveRealm(world);
         await press(point);
         return;
       }
@@ -648,14 +674,19 @@ export class WebviewCdpTarget implements CdpTarget {
       const readPoint = async () => {
         // Hover can hide the host tab even when the old guest DOM remains intact.
         if (verifyOwner) await verifyOwner();
+        this.liveRealm(world);
         const reply = await this.session.send('Runtime.callFunctionOn', {
           objectId, objectGroup,
-          functionDeclaration: this.uiContextId === ctx ? 'function () { return this(); }' : NESTED_GUEST_POINT,
+          functionDeclaration: this.uiContextId === world.id ? 'function () { return this(); }' : NESTED_GUEST_POINT,
           returnByValue: true,
         });
         return rendererResult(reply).value as ClickPoint;
       };
-      const point = await hoverOwnedPoint(readPoint, p => this.mouseMove(p.x, p.y));
+      const point = await hoverOwnedPoint(readPoint, p => {
+        this.liveRealm(world);
+        return this.mouseMove(p.x, p.y);
+      });
+      this.liveRealm(world);
       await press?.(point);
     } finally {
       // CDP also creates handles for thrown renderer exceptions, including failed initial lookups.
@@ -677,7 +708,7 @@ export class WebviewCdpTarget implements CdpTarget {
     if (context !== doc.world) {
       throw new Error('CDP_SCREENSHOT_FAILED: 高亮期间内嵌文档已变化');
     }
-    const measure = () => this.readScreenshotDocument<GuestViewport>(doc, GUEST_VIEWPORT_SOURCE);
+    const measure = () => this.callDocument<GuestViewport>(doc, GUEST_VIEWPORT_SOURCE);
     const viewport = await measure();
     if (options.fullPage && !options.element && !viewport.whole) {
       throw new Error('CDP_SCREENSHOT_FULLPAGE_UNSUPPORTED: 内嵌页面超过视口，无法确认完整文档的像素');
@@ -767,21 +798,21 @@ export class WebviewCdpTarget implements CdpTarget {
     const target = typeof locator === 'string'
       ? (locator.startsWith('xpath=') ? { xpath: locator } : { css: locator })
       : locator;
-    await actionReceipt(this.evaluate(nativeFillSource(target, value)));
+    await this.evaluateAction(nativeFillSource(target, value));
   }
 
   /** A retained lookup runs synchronously against the pinned document. Resolving
    * a fresh handle after a separate identity check could select its replacement. */
-  private async retainLookup(contextId: number, objectGroup: string, source: string, original?: GuestScreenshotDocument) {
-    const expression = this.scopedExpression(contextId, source);
+  private async retainLookup(world: ExecContext, objectGroup: string, source: string, original?: GuestScreenshotDocument) {
+    const expression = this.scopedExpression(world.id, source);
     const options = { objectGroup, returnByValue: false };
     if (!original) {
       return rendererResult(await this.session.send('Runtime.evaluate', {
-        contextId, expression, ...options, ...(this.uiContextId === contextId ? {} : { timeout: 3_000 }),
+        ...this.liveRealm(world), expression, ...options, ...(this.uiContextId === world.id ? {} : { timeout: 3_000 }),
       }));
     }
     this.screenshotRealm(original.world);
-    if (contextId !== original.world.id) throw new Error('预拍后操作界面已变化，未执行操作');
+    if (world !== original.world) throw new Error('预拍后操作界面已变化，未执行操作');
     const result = await this.session.send('Runtime.callFunctionOn', {
       objectId: original.objectId, ...options,
       functionDeclaration: `function () {
@@ -797,7 +828,7 @@ export class WebviewCdpTarget implements CdpTarget {
   async selectFile(locator: Locator, files: readonly string[], scope?: GuestScope, original?: GuestScreenshotDocument): Promise<void> {
     const { expression: lookup, paths } = prepareFileSelection(locator, files);
     const expression = scope?.bind(lookup) ?? lookup;
-    const contextId = await this.resolveContext();
+    const world = await this.resolveWorld();
     const objectGroup = 'atg-file-' + randomUUID();
     try {
       // Keep the object in this UI context. Only the browser command receives the host paths.
@@ -806,9 +837,10 @@ export class WebviewCdpTarget implements CdpTarget {
         if (input !== expected) throw new Error('预拍后文件输入控件已变化，未执行操作');
         return input;
       }` : expression;
-      const { objectId } = await this.retainLookup(contextId, objectGroup, source, original);
+      const { objectId } = await this.retainLookup(world, objectGroup, source, original);
       if (!objectId) throw new Error('SELECT_FILE: 无法保留文件输入控件');
       if (scope) await scope.verify();
+      this.liveRealm(world);
       await dispatchFileSelection(async () => {
         const reply = await this.session.send('DOM.setFileInputFiles', { objectId, files: paths });
         if (!reply || typeof reply !== 'object') throw new Error('缺少浏览器确认');
