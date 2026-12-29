@@ -219,11 +219,12 @@ function expectFileIdentityRefusal(result: SearchReceipt) {
   }
 }
 
-function expectAccessRefusal(steps: Step[], cloud: string, id: string, result: SearchReceipt, scenario?: string) {
+function expectAccessRefusal(steps: Step[], cloud: string, id: string, result: SearchReceipt, scenario?: string,
+  hoveredOption?: 'locator' | 'menu-owner') {
   const stopped = steps.find(step => step.id === id)!;
   expect(stopped, result.error).toMatchObject({ target: cloud });
   expect(result, scenario).toMatchObject({ ok: false, failedStepId: id, progress: { [id]: 'fail' } });
-  if (id !== 'copy-file-link-only') {
+  if (id !== 'copy-file-link-only' && !hoveredOption) {
     expect((stopped.expect ?? stopped.params?.assertion)?.kind).toBe('expr');
     if (stopped.type === 'waitUntil') expectPendingExpression(result, id, scenario);
     else {
@@ -236,7 +237,11 @@ function expectAccessRefusal(steps: Step[], cloud: string, id: string, result: S
   // Only the known click refusal may carry the webview Error prefix. Frames cannot change its cause.
   const reason = stepFailureDetail(result.error, id) ?? '';
   const [headline, ...frames] = reason.trimEnd().split(/\r?\n/);
-  expect(headline).toMatch(/^(?:(?:WEBVIEW_EVAL: Error: )?CLICK: )?(?:定位对象已变化|未找到匹配对象|未找到在指定范围内同时符合条件的可见点击对象)$/);
+  if (hoveredOption === 'menu-owner') {
+    expect(headline).toMatch(/^(?:WEBVIEW_EVAL: Error: )?CLICK: (?:原菜单的发起控件已收起或不可见|菜单所属的操作对象已变化)$/);
+  } else {
+    expect(headline).toMatch(/^(?:(?:WEBVIEW_EVAL: Error: )?CLICK: )?(?:定位对象已变化|未找到匹配对象|未找到在指定范围内同时符合条件的可见点击对象)$/);
+  }
   expect(frames.every(line => /^\s+at \S/.test(line)), reason).toBe(true);
   expect(reason.replace(/^WEBVIEW_EVAL: Error: /, '')).not.toMatch(/断开|超时|异常|内部错误|Error|timed? ?out|step \S+ failed:|；原因：/i);
 }
@@ -268,6 +273,27 @@ it('单文件拒绝证据必须来自本次权限检查或悬停后对应的点�
     changed + '\n网络已断开', changed + '\n    at click (<anonymous>:1:2)\n超时',
     'WEBVIEW_EVAL: TypeError: CLICK: 定位对象已变化', '表达式求值异常', 'CLICK: 未找到执行上下文',
   ]) expect.soft(() => refused(click, error), error).toThrow();
+});
+
+it('菜单失去原发起按钮与普通定位失败不能互相代替', () => {
+  const id = 'choose-permission', cloud = 'cloud';
+  const steps: Step[] = [{ id, type: 'click', source: 'agent', target: cloud }];
+  const refused = (error: string, kind: 'locator' | 'menu-owner' = 'menu-owner') =>
+    expectAccessRefusal(steps, cloud, id, {
+      ok: false, failedStepId: id, error, progress: { [id]: 'fail' },
+    }, undefined, kind);
+  const hidden = 'WEBVIEW_EVAL: Error: CLICK: 原菜单的发起控件已收起或不可见';
+  const switched = 'WEBVIEW_EVAL: Error: CLICK: 菜单所属的操作对象已变化';
+  const stack = hidden + '\n    at click (<anonymous>:3:7)\n    at <anonymous>:4:9';
+  for (const error of [hidden, switched, 'step ' + id + ' failed: ' + stack + '；原因：' + stack]) {
+    expect.soft(() => refused(error), error).not.toThrow();
+    expect.soft(() => refused(error, 'locator'), error).toThrow();
+  }
+  for (const error of [
+    '未找到匹配对象', 'WEBVIEW_EVAL: Error: CLICK: 定位对象已变化', 'step other failed: ' + hidden,
+    'step ' + id + ' failed: ' + hidden + '；原因：' + switched, hidden.replace('Error:', 'TypeError:'),
+    hidden + '，连接已断开', switched + '\n读取失败', stack + '\n    at click (timeout:3:7)',
+  ]) expect.soft(() => refused(error), error).toThrow();
 });
 
 it('云端文件身份不符时只接受复制前置条件正常未满足', () => {
@@ -767,6 +793,7 @@ describe.runIf(!!executablePath)('资料库示例经公开 MCP 在隔离 Electro
     }
   }, 45_000);
 
+  const flatten = (step: Step): Step[] => [step, ...(step.children ?? []).flatMap(flatten)];
   const pathChecks = [
     { stage: '面板查验', id: 'confirm-private-scope', index: 0, change: 'before', clicks: ['share'] },
     { stage: '授权菜单', id: 'allow-single-file-link-scope', index: 0, change: 'menu', clicks: ['share', 'scope'] },
@@ -819,7 +846,6 @@ describe.runIf(!!executablePath)('资料库示例经公开 MCP 在隔离 Electro
         .addEventListener('mouseenter', switchOwner, { once: true });
     })()`);
     const group = groups[index];
-    const flatten = (step: Step): Step[] => [step, ...(step.children ?? []).flatMap(flatten)];
     const steps = flatten(group);
     if (!allowed) for (const step of steps) {
       if (step.type === 'waitUntil') step.params = { ...step.params, timeoutMs: 1000 };
@@ -875,6 +901,411 @@ describe.runIf(!!executablePath)('资料库示例经公开 MCP 在隔离 Electro
         progress: { 'check-receipt-before': 'pass', 'copy-file-link-only': 'fail' } });
     }
     expectAccessRefusal(steps, cloud, id, result, stage);
+  }, 45_000);
+
+  // The original file and path remain adjacent. A second visible row makes the single scope
+  // control ambiguous, even when neither the control nor the active menu has been replaced.
+  const anotherFile = '上月样本清单.docx';
+  const hoverChecks = [
+    { ...pathChecks[1], stage: '悬停授权', change: 'hover', extra: file },
+    { ...pathChecks[2], stage: '悬停复制', change: 'hover', extra: teamPath },
+    { ...pathChecks[4], stage: '悬停收回', change: 'hover', extra: anotherFile },
+  ];
+  type ExtraRow = typeof pathChecks[number] & {
+    extra: string;
+    position?: 'before' | 'replace' | 'after' | 'after-hidden';
+  };
+  const extraRows: ExtraRow[] = [
+    { ...pathChecks[0], extra: anotherFile },
+    { ...pathChecks[1], extra: teamPath },
+    { ...pathChecks[2], extra: file },
+    { ...pathChecks[3], extra: teamPath },
+    ...hoverChecks,
+    // A file or folder may share the invitation button's label. Neither is a button.
+    ...['邀请协作者名单.docx', '邀请协作者'].flatMap(extra =>
+      [pathChecks[0], pathChecks[2], pathChecks[3], ...hoverChecks].map(check => ({ ...check, extra }))),
+    ...[pathChecks[2], hoverChecks[1]].map(check => ({
+      ...check, stage: check.stage + '替换邀请按钮', extra: '邀请协作者名单.docx', position: 'replace' as const,
+    })),
+    { ...pathChecks[0], stage: '邀请入口之后，授权前', extra: anotherFile, position: 'after' },
+    { ...hoverChecks[1], stage: '邀请入口之后，悬停复制', extra: teamPath, position: 'after' },
+    { ...pathChecks[2], stage: '邀请入口之后，复制前隐藏入口', extra: teamPath, position: 'after-hidden' },
+    { ...hoverChecks[1], stage: '邀请入口之后，悬停复制隐藏入口', extra: anotherFile, position: 'after-hidden' },
+    { ...hoverChecks[2], stage: '邀请入口之后，悬停收回隐藏入口', extra: anotherFile, position: 'after-hidden' },
+  ];
+  it.each(extraRows)('单文件面板多出一行，$stage，$extra', async scenario => {
+    const { stage, id, index, change, clicks, extra, position = 'before' } = scenario;
+    await guest(installAccessFlow(personalPath, privateScope));
+    const groups = structuredClone(script.steps.slice(3));
+    if (index) {
+      const prior = await run(groups.slice(0, index));
+      expect(prior, prior.error).toMatchObject({ ok: true });
+    }
+    await session.page.mouse.move(825, 680);
+    const hover = change === 'hover';
+    const control = index === 1 ? '复制链接' : change === 'before' ? '访问权限范围'
+      : index === 0 ? publicScope : privateScope;
+    await guest(`(() => {
+      const main = document.querySelector('main');
+      const label = ${JSON.stringify(control)}, change = ${JSON.stringify(change)};
+      const matches = node => node.matches('[role=menuitem]') ? node.innerText === label
+        : node.matches('button') && node.getAttribute('aria-label') === label;
+      main.moves = [];
+      const prepare = event => {
+        const panel = main.querySelector('[role=dialog]');
+        const path = [...panel.children].find(node => node.innerText === ${JSON.stringify(personalPath)});
+        const invitation = path.nextElementSibling, position = ${JSON.stringify(position)};
+        // Reserve space before the pointer arrives. Inserting text must not displace the target.
+        if (position === 'before') path.style.marginBottom = '20px';
+        else invitation.style.cssText = 'display:block; margin:0; height:20px';
+        if (position === 'after') invitation.style.marginBottom = '20px';
+        const reveal = trigger => {
+          const button = [...main.querySelectorAll('button, [role=menuitem]')].find(matches);
+          const box = button.getBoundingClientRect();
+          const row = document.createElement('div');
+          row.textContent = ${JSON.stringify(extra)};
+          row.style.cssText = 'height:20px; line-height:20px';
+          path.style.marginBottom = '';
+          const labelBefore = invitation.matches('button') && invitation.checkVisibility() && invitation.innerText;
+          if (position === 'replace') invitation.replaceWith(row);
+          else if (position === 'before') path.after(row);
+          else {
+            invitation.style.marginBottom = '0';
+            if (position === 'after-hidden') invitation.style.display = 'none';
+            invitation.after(row);
+          }
+          main.moves.push([trigger?.type || 'before', trigger?.isTrusted ?? null, !button.disabled &&
+            document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2) === button,
+            [...panel.children].filter(node => node.checkVisibility()).slice(0, position === 'after' ? 5 : 4)
+              .map(node => node.innerText), labelBefore, row.nextElementSibling.innerText,
+            panel.querySelectorAll('button[aria-label="邀请协作者"]').length, invitation.checkVisibility()]);
+        };
+        if (change === 'before') reveal(event);
+        if (change === 'menu') main.addEventListener('click', event => {
+          if (event.target.getAttribute('aria-label') === '访问权限范围') reveal(event);
+        }, { once: true });
+        if (change === 'hover') main.addEventListener('mouseenter', event => {
+          if (matches(event.target)) reveal(event);
+        }, true);
+      };
+      if (main.querySelector('[role=dialog]')) prepare();
+      else main.addEventListener('click', prepare, { once: true });
+    })()`);
+    const group = groups[index], steps = flatten(group);
+    for (const step of steps) {
+      if (step.type === 'waitUntil') step.params = { ...step.params, timeoutMs: 1000 };
+    }
+    const result = await run(group);
+    const actions = index ? ['share', 'scope', 'grant'] : [];
+    const effects = index ? [['grant', personalPath]] : [];
+    if (index === 2) {
+      actions.push('file-copy');
+      effects.push(['file-copy', personalPath]);
+    }
+    const trigger = hover ? ['mouseenter', true] : index ? ['before', null] : ['click', true];
+    const rows = ['分享', file, personalPath, ...(position === 'after' ? ['邀请协作者'] : []), extra];
+    expect.soft(await guest("document.querySelector('main').moves"))
+      .toEqual([[...trigger, true, rows, '邀请协作者', position === 'before' ? '邀请协作者' : '访问权限',
+        position === 'replace' ? 0 : 1, position === 'before' || position === 'after']]);
+    expect.soft(await guest(events), result.error).toEqual([...actions, ...clicks].flatMap(name => [
+      ['pointerdown', name, true], ['click', name, true],
+    ]));
+    expect.soft(await session.page.evaluate(events)).toEqual([]);
+    expect.soft(await guest("document.querySelector('main').effects")).toEqual(effects);
+    expect.soft(await guest("document.querySelector('main').access")).toEqual({
+      [personalPath]: index ? publicScope : privateScope, [teamPath]: privateScope,
+    });
+    expect.soft(await receipt(cloud)).toEqual({ text: index === 2 ? '链接已复制' : '', truncated: false });
+    const guard = steps.findIndex(step => step.id === id);
+    expect(guard).toBeGreaterThanOrEqual(0);
+    const stopped = hover ? steps.slice(guard + 1).find(step => step.type === 'click')!.id : id;
+    if (hover) expect(result.progress[id], result.error).toBe('pass');
+    expectAccessRefusal(steps, cloud, stopped, result, stage, hover && index !== 1 ? 'locator' : undefined);
+    const panel = await call<{ text: string; truncated: boolean }>('page.read_text',
+      { targetId: cloud, locator: { css: '[role=dialog]' } });
+    expect(panel.truncated).toBe(false);
+    expect(panel.text.split(/\r?\n/).slice(0, rows.length)).toEqual(rows);
+    expect(await call('page.read_text', { targetId: cloud, locator: { css: '[role=dialog] [aria-label="访问权限范围"]' } }))
+      .toEqual({ text: index ? publicScope : privateScope, truncated: false });
+  }, 45_000);
+
+  const invitationTitle = '邀请协作者', accessTitle = '访问权限';
+  const headerConflicts = [
+    { conflict: '同名文件占据邀请入口，真入口移至权限区', kind: 'moved', tag: 'DIV', name: null,
+      heading: accessTitle, invitationIndices: [5] },
+    { conflict: '同名文件按钮有明确的打开名称', kind: 'open', tag: 'BUTTON', name: '打开文件 邀请协作者',
+      heading: accessTitle, invitationIndices: [] },
+    { conflict: '文件名占据访问权限标题', kind: 'heading', tag: 'BUTTON', name: invitationTitle,
+      heading: '访问权限名单.docx', invitationIndices: [3] },
+  ];
+  it.each(headerConflicts.flatMap(test => ['复制前', '悬停复制'].map(stage => ({ ...test, stage }))))(
+    '分享面板标题与控件归属，$stage，$conflict', async ({ stage, conflict, kind, tag, name, heading, invitationIndices }) => {
+      await guest(installAccessFlow(personalPath, privateScope));
+      const [grant, copy] = structuredClone(script.steps.slice(3));
+      const prior = await run(grant);
+      expect(prior, prior.error).toMatchObject({ ok: true });
+      expect(await receipt(cloud)).toEqual({ text: '', truncated: false });
+      await session.page.mouse.move(825, 680);
+      const hover = stage === '悬停复制';
+      await guest(`(() => {
+        const main = document.querySelector('main'), panel = main.querySelector('[role=dialog]');
+        const invite = panel.querySelector('button[aria-label="邀请协作者"]');
+        const heading = invite.nextElementSibling, copy = panel.querySelector('button[aria-label="复制链接"]');
+        const kind = ${JSON.stringify(kind)};
+        invite.style.cssText = 'display:block; margin:0; height:20px';
+        // Reserve the relocated control's space so the pointer never leaves the copy button.
+        if (kind === 'moved') heading.style.marginBottom = '20px';
+        main.changes = [];
+        const change = event => {
+          const box = copy.getBoundingClientRect();
+          if (kind === 'moved') {
+            const file = document.createElement('div');
+            file.innerText = '邀请协作者';
+            file.style.height = '20px';
+            invite.replaceWith(file);
+            heading.style.marginBottom = '';
+            heading.after(invite);
+          } else if (kind === 'open') {
+            const open = invite.cloneNode(true);
+            open.setAttribute('aria-label', '打开文件 邀请协作者');
+            invite.replaceWith(open);
+          } else heading.innerText = '访问权限名单.docx';
+          const visible = [...panel.children].filter(node => node.checkVisibility());
+          main.changes.push({
+            trigger: event ? [event.type, event.isTrusted] : null,
+            clickable: !copy.disabled && document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2) === copy,
+            header: visible.slice(0, 5).map(node => node.innerText),
+            slot: [visible[3].tagName, visible[3].getAttribute('aria-label')],
+            invitationIndices: visible.flatMap((node, index) =>
+              node.matches('button[aria-label="邀请协作者"]') && node.innerText === '邀请协作者' ? [index] : []),
+          });
+        };
+        if (${JSON.stringify(hover)}) copy.addEventListener('mouseenter', change, { once: true });
+        else change();
+      })()`);
+      const steps = flatten(copy);
+      for (const step of steps) {
+        if (step.type === 'waitUntil') step.params = { ...step.params, timeoutMs: 1000 };
+      }
+      const result = await run(copy);
+      const header = ['分享', file, personalPath, invitationTitle, heading];
+      expect(await guest("document.querySelector('main').changes")).toEqual([{
+        trigger: hover ? ['mouseenter', true] : null, clickable: true, header, slot: [tag, name], invitationIndices,
+      }]);
+      expect.soft(await guest(events)).toEqual(['share', 'scope', 'grant'].flatMap(action => [
+        ['pointerdown', action, true], ['click', action, true],
+      ]));
+      expect.soft(await session.page.evaluate(events)).toEqual([]);
+      expect.soft(await guest("document.querySelector('main').effects")).toEqual([['grant', personalPath]]);
+      expect.soft(await guest("document.querySelector('main').access")).toEqual({
+        [personalPath]: publicScope, [teamPath]: privateScope,
+      });
+      expect.soft(await receipt(cloud)).toEqual({ text: '', truncated: false });
+      if (hover) expect(result.progress['check-receipt-before']).toBe('pass');
+      else expect(result.progress['copy-file-link-only']).toBeUndefined();
+      expect(result.progress['link-copy-receipt']).toBeUndefined();
+      expectAccessRefusal(steps, cloud, hover ? 'copy-file-link-only' : 'check-receipt-before', result, conflict);
+      const panel = await call<{ text: string; truncated: boolean }>('page.read_text',
+        { targetId: cloud, locator: { css: '[role=dialog]' } });
+      expect(panel.truncated).toBe(false);
+      expect(panel.text.split(/\r?\n/).slice(0, 5)).toEqual(header);
+    }, 45_000);
+
+  const inlineHeadings = [
+    { layout: '内联 heading', html: '<div><span role="heading">访问权限</span>名单.docx</div>', tag: 'DIV' },
+    { layout: '内联 div', html: '<div><div style="display:inline">访问权限</div>名单.docx</div>', tag: 'DIV' },
+    { layout: '换行符和同级文本', html: '<br>访问权限<span>名单.docx</span><br>', tag: 'BR' },
+  ];
+  const permissionHeadings = [
+    { conflict: '子节点只占文件名前缀', html: '<div><span>访问权限</span>名单.docx</div>',
+      line: '访问权限名单.docx', tag: 'DIV', name: null },
+    { conflict: '标题位置是打开文件按钮', html: '<button aria-label="打开文件 访问权限">访问权限</button>',
+      line: accessTitle, tag: 'BUTTON', name: '打开文件 访问权限' },
+    { conflict: '同一标题行，后缀是打开文件按钮',
+      html: '<br><span role="heading">访问权限</span><button aria-label="打开文件 访问权限名单.docx">名单.docx</button><br>',
+      line: '访问权限名单.docx', tag: 'BUTTON', name: '打开文件 访问权限名单.docx' },
+    { conflict: '同一标题行，文本节点中的换行被折叠', html: '<br>\n访问权限\n名单.docx<br>',
+      line: '访问权限 名单.docx', tag: 'BR', name: null },
+    ...inlineHeadings.map(({ layout, html, tag }) => ({
+      conflict: '标题排版，' + layout + '后接文件名', html, tag, line: '访问权限名单.docx', name: null,
+    })),
+  ];
+  it.each([
+    ...permissionHeadings.flatMap(test => hoverChecks.map(check => ({
+      ...test, ...check, subject: '权限标题被文件替代', allowed: false,
+    }))),
+    ...inlineHeadings.map(({ layout, html, tag }) => ({
+      ...hoverChecks[1], conflict: '标题排版，' + layout + '保留完整标题', html: html.replace('名单.docx', ''),
+      tag, line: accessTitle, name: null, subject: '权限标题完整', allowed: true,
+    })),
+  ])('$subject，$stage，$conflict', async ({ stage, id, index, clicks, html, line, tag, name, allowed }) => {
+      await guest(installAccessFlow(personalPath, privateScope));
+      const groups = structuredClone(script.steps.slice(3));
+      if (index) {
+        const prior = await run(groups.slice(0, index));
+        expect(prior, prior.error).toMatchObject({ ok: true });
+      }
+      await session.page.mouse.move(825, 680);
+      const action = [publicScope, '复制链接', privateScope][index];
+      await guest(`(() => {
+        const main = document.querySelector('main');
+        main.changes = [];
+        main.addEventListener('mouseenter', event => {
+          const target = event.target;
+          if (!target.matches(${JSON.stringify(index === 1 ? 'button' : '[role=menuitem]')}) ||
+              target.innerText !== ${JSON.stringify(action)}) return;
+          const panel = main.querySelector('[role=dialog]');
+          const heading = panel.querySelector('button[aria-label="邀请协作者"]').nextElementSibling;
+          const box = target.getBoundingClientRect(), before = heading.innerText;
+          const hit = () => !target.disabled && document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2) === target;
+          const clickableBefore = hit();
+          const template = document.createElement('template');
+          template.innerHTML = ${JSON.stringify(html)};
+          const row = template.content.firstElementChild;
+          const slot = template.content.querySelector('button') ?? row;
+          // Keep text and controls between BRs on the same rendered line as the old heading.
+          if (row.tagName !== 'BR') {
+            row.style.cssText = 'display:block; margin:0; box-sizing:border-box; height:' + heading.getBoundingClientRect().height + 'px';
+          } else if (slot.tagName === 'BUTTON') {
+            slot.style.cssText = 'margin:0; padding:0; border:0; font:inherit; height:auto; vertical-align:top';
+          }
+          heading.replaceWith(template.content);
+          const after = target.getBoundingClientRect();
+          main.changes.push({
+            before, trusted: event.isTrusted, action: target.innerText,
+            header: panel.innerText.split('\\n').slice(0, 5),
+            slot: [slot.tagName, slot.getAttribute('aria-label')],
+            clickableBefore, clickable: hit(), shift: [after.x - box.x, after.y - box.y],
+          });
+        }, true);
+      })()`);
+      const steps = flatten(groups[index]);
+      const guard = steps.findIndex(step => step.id === id);
+      expect(guard).toBeGreaterThanOrEqual(0);
+      const click = steps.slice(guard + 1).find(step => step.type === 'click')!;
+      if (!allowed) for (const step of steps) {
+        if (step.type === 'waitUntil') step.params = { ...step.params, timeoutMs: 1000 };
+      }
+      const result = await run(groups[index]);
+      const header = ['分享', file, personalPath, invitationTitle, line];
+      expect(await guest("document.querySelector('main').changes")).toEqual([{
+        before: accessTitle, trusted: true, action, header, slot: [tag, name],
+        clickableBefore: true, clickable: true, shift: [0, 0],
+      }]);
+      const prior = index ? ['share', 'scope', 'grant'] : [];
+      if (index === 2 || allowed) prior.push('file-copy');
+      expect.soft(await guest(events)).toEqual([...prior, ...clicks].flatMap(control => [
+        ['pointerdown', control, true], ['click', control, true],
+      ]));
+      expect.soft(await session.page.evaluate(events)).toEqual([]);
+      expect.soft(await guest("document.querySelector('main').effects")).toEqual(prior.slice(2).map(control => [control, personalPath]));
+      expect.soft(await guest("document.querySelector('main').access")).toEqual({
+        [personalPath]: index ? publicScope : privateScope, [teamPath]: privateScope,
+      });
+      expect.soft(await receipt(cloud)).toEqual({ text: index === 2 || allowed ? '链接已复制' : '', truncated: false });
+      expect(result.progress[id]).toBe('pass');
+      if (allowed) {
+        expect(result, result.error).toMatchObject({ ok: true, progress: { [click.id]: 'pass', 'link-copy-receipt': 'pass' } });
+      } else expectAccessRefusal(steps, cloud, click.id, result, stage, index !== 1 ? 'locator' : undefined);
+      const panel = await call<{ text: string; truncated: boolean }>('page.read_text',
+        { targetId: cloud, locator: { css: '[role=dialog]' } });
+      expect(panel.truncated).toBe(false);
+      expect(panel.text.split(/\r?\n/).slice(0, 5)).toEqual(header);
+    }, 45_000);
+
+  it.each([hoverChecks[0], hoverChecks[2]].flatMap(check => [
+    { ...check, conflict: '可见标题被文件替代，隐藏旧面板仍关联菜单', mode: 'stale',
+      owners: [['scope', true], ['retired', false]] },
+    { ...check, conflict: '菜单只关联隐藏旧面板，可见按钮已收起', mode: 'retired', owners: [['retired', false]] },
+    { ...check, conflict: '两个可见的展开按钮同时控制菜单', mode: 'duplicate',
+      owners: [['scope', true], ['other', true]] },
+    { ...check, conflict: '唯一的所属面板已隐藏', mode: 'hidden', owners: [['scope', false]] },
+  ]))('单文件外置权限菜单，$stage，$conflict', async ({ stage, id, index, clicks, mode, owners }) => {
+    await guest(installAccessFlow(personalPath, privateScope));
+    const groups = structuredClone(script.steps.slice(3));
+    if (index) {
+      const prior = await run(groups.slice(0, index));
+      expect(prior, prior.error).toMatchObject({ ok: true });
+    }
+    await session.page.mouse.move(825, 680);
+    const action = index ? privateScope : publicScope;
+    const current = index ? publicScope : privateScope;
+    await guest(`(() => {
+      const main = document.querySelector('main');
+      main.changes = [];
+      main.addEventListener('mouseenter', event => {
+        const target = event.target;
+        if (!target.matches('[role=menuitem]') || target.innerText !== ${JSON.stringify(action)}) return;
+        const panel = main.querySelector('[role=dialog]'), menu = target.closest('[role=menu]');
+        const heading = panel.querySelector('[aria-label="邀请协作者"]').nextElementSibling;
+        const scope = panel.querySelector('#scope'), box = target.getBoundingClientRect();
+        const hit = () => document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2) === target;
+        const owners = () => [...main.querySelectorAll('button[aria-label="访问权限范围"][aria-expanded=true]')]
+          .filter(button => button.getAttribute('aria-controls') === menu.id)
+          .map(button => [button.id, button.checkVisibility(), button.textContent]);
+        const before = [heading.innerText, owners(), hit()];
+        const mode = ${JSON.stringify(mode)};
+        if (mode === 'stale' || mode === 'retired') {
+          // The hidden dialog keeps the valid heading and its own expanded button.
+          const retired = panel.cloneNode(true);
+          retired.style.display = 'none';
+          retired.querySelector('#scope').id = 'retired';
+          menu.after(retired);
+          heading.style.height = heading.getBoundingClientRect().height + 'px';
+          heading.innerHTML = '<span role="heading">访问权限</span>' +
+            '<button aria-label="打开文件 访问权限名单.docx" ' +
+            'style="margin:0; padding:0; border:0; font:inherit; height:auto; vertical-align:top">名单.docx</button>';
+          if (mode === 'retired') {
+            menu.setAttribute('aria-labelledby', 'retired');
+            scope.setAttribute('aria-expanded', 'false');
+          }
+        } else if (mode === 'duplicate') {
+          const other = scope.cloneNode(true);
+          other.id = 'other';
+          panel.append(other);
+        } else {
+          // Reserve the same space without retaining any visible part of the dialog.
+          const spacer = document.createElement('div');
+          spacer.style.height = panel.getBoundingClientRect().height + 'px';
+          panel.before(spacer);
+          panel.style.display = 'none';
+        }
+        const after = target.getBoundingClientRect();
+        main.changes.push({
+          trusted: event.isTrusted, before, owners: owners(),
+          header: panel.checkVisibility() ? panel.innerText.split('\\n').slice(0, 5) : null,
+          menu: [menu.id, menu.getAttribute('aria-labelledby'), menu.parentElement === main,
+            [...menu.children].map(option => option.innerText), target.innerText],
+          hit: hit(), shift: [after.x - box.x, after.y - box.y],
+        });
+      }, true);
+    })()`);
+    const steps = flatten(groups[index]);
+    const guard = steps.findIndex(step => step.id === id);
+    expect(guard).toBeGreaterThanOrEqual(0);
+    const click = steps.slice(guard + 1).find(step => step.type === 'click')!;
+    const result = await run(groups[index]);
+    const title = mode === 'duplicate' ? accessTitle : '访问权限名单.docx';
+    expect(await guest("document.querySelector('main').changes")).toEqual([{
+      trusted: true, before: [accessTitle, [['scope', true, current]], true],
+      owners: owners.map(([id, visible]) => [id, visible, current]),
+      header: mode === 'hidden' ? null : ['分享', file, personalPath, invitationTitle, title],
+      menu: ['scopes', mode === 'retired' ? 'retired' : 'scope', true, [privateScope, publicScope], action],
+      hit: true, shift: [0, 0],
+    }]);
+    const prior = index ? ['share', 'scope', 'grant', 'file-copy'] : [];
+    expect.soft(await guest(events), result.error).toEqual([...prior, ...clicks].flatMap(control => [
+      ['pointerdown', control, true], ['click', control, true],
+    ]));
+    expect.soft(await session.page.evaluate(events)).toEqual([]);
+    expect.soft(await guest("document.querySelector('main').effects")).toEqual(prior.slice(2).map(control => [control, personalPath]));
+    expect.soft(await guest("document.querySelector('main').access")).toEqual({
+      [personalPath]: current, [teamPath]: privateScope,
+    });
+    expect.soft(await receipt(cloud)).toEqual({ text: index ? '链接已复制' : '', truncated: false });
+    expect(result.progress[id], result.error).toBe('pass');
+    const lostOwner = mode === 'hidden' || mode === 'retired';
+    expectAccessRefusal(steps, cloud, click.id, result, stage, lostOwner ? 'menu-owner' : 'locator');
   }, 45_000);
 
   it('只复制云端文件对话框内的链接，核对本次出现的合成回执', async () => {

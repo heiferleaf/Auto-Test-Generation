@@ -199,6 +199,7 @@ npm.cmd run test:desktop -- test/desktop-start-visibility.electron.test.ts test/
 
 - `npm test -- test/office-action-ownership.test.ts` 在受控文档中解析[文件操作示例](../../examples/workbuddy-office-delivery.md)的真实条件和选择器。除完整文件名外，核对填写和发送的界面、菜单归属、联系人同名干扰、两文件共用面板、按钮名称冲突、分享记录与选中页签的关系。静态页面无法证明目标应用响应了点击。
 - 设置 `GENERIC_OBSERVATION_LIVE=1` 与 `INDEPENDENT_CHROME_EXE`，运行 `test/draft-snapshot-fill-mcp.browser.test.ts`，通过公开 MCP 检查实际点击、提交次数及错误时停止的位置。菜单项的计数归属于被点击的菜单。受控页面不会创建云端文件或链接。
+- [单文件操作归属](../../test/portable-business-replay.browser.test.ts)在受控 Electron 里对照授权、复制和收回。鼠标移到目标上后切换目录、增加文件，或把权限标题换成带同名前缀的文件名。即使按钮仍可点，未经确认的对象也不能收到按下事件。以完整标题的同排版版本为正常对照。该测试不操作云端账户。
 - 真机沿用[文件操作示例](../../examples/workbuddy-office-delivery.md)的授权与初态。分别执行[单文件权限稿](../../examples/workbuddy-library-access.script.json)第 1 至 3 组，先查重，再上传，最后重开核对文件名、目录和正文。重新绑定云端文件后，已确认仅协作者可见且获准改变权限时，连续执行第 4 至 7 组完成只读授权、复制、恢复和重开复查。失败先查本轮是否改变过该文件的权限，只恢复本次已确认的改动。不得改动原已开放的文件，不重发、不发给联系人。应用内权限恢复、分享记录、网址在外部能否访问是不同结论，外站不在本项目范围。
 
 ## 读取未知回执
