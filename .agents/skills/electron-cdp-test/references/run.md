@@ -29,9 +29,9 @@
 
 ## 交付
 
-在用户确认的目录或文件保存，已有同名文件先保留。每次只选择一种来源。
+**确认脚本后再占用用户指定的文件名，导出不会覆盖原文件。** 可安全复跑的稿先用 `actions.execute_steps({script,includeTrace:true})` 试跑，检查分支和实际结果。把交付稿和发现记录逐项对照，标出没写入或没验证的任务。每次只选择一种来源。
 
-- 已运行的稿件用 `script.export({runId,path})`。查看 `capturedStepIds`（本轮有图）、`missingStepIds`（已走但缺图）、`notRunStepIds`（未走）、`noTargetStepIds`（无单一元素）。过期回执不能用最新稿替代。不得为补图自动重跑。
-- 只保存手中稿用 `script.export({script,path})`。不传路径的 `script.export({script})` 只返回 `json`，不写文件。
+- 整稿刚执行完，可以用 `script.export({runId,path})`。单组副本的 `runId` 只能导出副本。查看 `capturedStepIds`（本轮有图）、`missingStepIds`（已走但缺图）、`notRunStepIds`（未走）、`noTargetStepIds`（无单一元素）。过期回执不能用最新稿替代。不得为补图自动重跑。
+- 保存要执行的手中稿用 `script.export({script,path,requireRunnable:true})`。保存明确未完成的草稿或旧版服务用 `script.export({script,path})`。不传路径的 `script.export({script})` 只返回 `json`，不写文件。
 
-从交付文件 `script.import({path,includeShots:false})` 读回核对组、ID、条件和正文。向用户给出返回的实际路径。覆盖说明另写，记录前提、结果、未走分支及缺图，不把图片贴进对话。用户要看时提供[离线查看](workbench.md)链接。只释放自己创建且不再使用的资源。
+从交付文件 `script.import({path,includeShots:false})` 读回核对组、ID、条件和正文。能安全复跑时，在等价起点按交付文件的 `path` 执行并核对效果。否则写明文件未复跑。向用户给出返回的实际路径。覆盖说明另写，记录前提、结果、未走分支及缺图，不把图片贴进对话。用户想看稿和试跑时，准备[在线工作台](workbench.md)。只释放自己创建且不再使用的资源。

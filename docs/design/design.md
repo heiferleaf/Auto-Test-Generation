@@ -80,7 +80,7 @@ Script 的叶步骤和 if、while 条件可把 `target` 写成 `{"frameText":"�
 
 [循环次数](electron-coverage-and-replay.md#561-循环次数与空循环)为非负安全整数。原始脚本文件和 JSON 字符串在转成数字时不能把小数舍入为次数。工作台编辑时保留次数草稿至确认。
 
-叶子类型包括 `click`、`fill`、`select`、`selectFile`、`wait`、`assert`、`hover`、`eval`、`snapshot` 和 `waitUntil`。`repeat` 必须作为带 `children` 的循环组出现。
+叶子类型包括 `click`、`fill`、`select`、`selectFile`、`wait`、`assert`、`hover`、`eval`、`snapshot` 和 `waitUntil`。`repeat` 不能用作叶子。新稿用它表示循环组，兼容读取已有顺序组或选择组使用这种类型的脚本。控制方式由 `control.kind` 决定。
 
 `selectFile` 使用 `params.files` 保存相对引用。执行宿主先打开整稿涉及的每个测试文件，确认可读后释放句柄，再按业务顺序选择文件。派发回执缺失时停止后续步骤，本轮状态为 `unknown`。详见[文件选择与结果核对](electron-coverage-and-replay.md#510-通过业务附件检验操作覆盖)。
 

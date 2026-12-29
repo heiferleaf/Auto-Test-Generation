@@ -81,6 +81,18 @@
 
 对显式图只需访问每条边和每个状态一次，图遍历时间 O(状态数 + 边数)，只保存队列和已访问标记时额外空间 O(状态数)。恢复业务初态、重放前缀及等待软件响应另计。**转移覆盖不能证明真实软件没有隐藏状态**。若第十次提交才改变规则，就必须区分计数或证明计数无关。模型失真时补状态，不能因为图跑完就宣布应用验完。有限状态机的完备测试也需要明确模型与故障域，可参照[基于有限状态机的需求测试研究](https://arxiv.org/abs/2105.11786)。
 
+### 如何从产品设计推导应有的任务
+
+以用户指定的版本、身份、页面范围和授权建立参照。下列方法用于提出可验证的问题。控件角色、产品惯例和文档线索都不能直接作为软件支持某项操作的证据。给模型的简版写在[功能分析](../../.agents/skills/electron-cdp-test/references/discovery.md)，工具参数单独维护。
+
+1. **先有目标，再有步骤。** 观察普通用户会怎样开始和判断做完。按子目标记录必要顺序、任选路径、可重复操作及退出条件。只在不同路径会改变结果或能否继续时细分。依据为 [NN/g 的任务分析](https://www.nngroup.com/articles/task-analysis/)和 [Stanton 的层次任务分析](https://eprints.soton.ac.uk/73988/1/Hierarchical_Task_Analysis_Stanton.pdf#page=20)。
+2. **从对象反查入口。** 先列出用户能辨认的对象、类型、所属关系以及产物，问每类用户可以对哪个对象做什么。沿同级视图和父子页面找入口。对照全局、页面、集合、单项、选择范围和详情操作。相同名称可能作用于不同范围。依据为 [Prater 的对象与操作](https://alistapart.com/article/ooux-a-foundation-for-interaction-design/)和 [Windows 导航设计](https://learn.microsoft.com/en-us/windows/apps/design/basics/navigation-basics)。
+3. **检查界面何时提供操作。** 设计者常把次要操作放在其他层级，也可能根据空间和所选对象移动命令。比较初始与选择后、侧栏与详情、未输入与输入不同类型后能做的事。查看同级和下级菜单、靠近对象的工具及输入建议。只在应用有线索时增加状态。参考 [渐进披露](https://www.nngroup.com/articles/progressive-disclosure/)、[命令栏](https://learn.microsoft.com/en-us/windows/apps/develop/ui/controls/command-bar)、[上下文命令](https://learn.microsoft.com/en-us/windows/apps/develop/ui/controls/collection-commanding)及 [W3C 组合框模式](https://www.w3.org/WAI/ARIA/apg/patterns/combobox/)。
+4. **核对真正生效的时点。** 区分打开、预览、修改草稿、提交、处理完成和重新读取。局部“应用”可能只更新父页草稿。观察成功、取消与失败后允许的下一步。核实实际作用对象和可持久结果，在原对象或结果区域找回记录。参考 [SAP Fiori 复合对象的保存流程](https://www.sap.com/design-system/fiori-design-web/v1-136/foundations/best-practices/global-patterns/object-handling/manage-objects-with-the-global-flow)。
+5. **把两份线索相互校对。** 已见入口但说不出目标时回到上层任务，已知目标但没见入口时检查其对象、身份与生效前提。对不同条件导致不同结果的情况保留代表性正反例。覆盖统计分开计数可见状态和实际操作，验证依据见 [ISTQB CTFL 4.0.1 第 4.2.3–4.2.4 节](https://istqb.org/wp-content/uploads/2024/11/ISTQB_CTFL_Syllabus_v4.0.1.pdf#page=41)。
+
+同一任务可有多条路径，保留用户能走的不同入口。只换数据、条件与结果相同的样例先选一个，主动寻找会改变可用操作的反例。一个操作产生了新的对象，按新对象继续检查。已知入口、已验证步骤、原文件独立回放和业务结果逐项对应，禁止把控件数或脚本步数作为功能数。无清单时报告依据、尚未验证的条件和不能执行的步骤。评测另见[真实页面的对照](../test/test-cases.md#真实页面的零提示对照)。
+
 ## 五、什么会真正限制能力
 
 若两个场景在任何允许的无副作用观察后历史仍相同，而完成任务必须做出的首次不可撤销动作互斥，同一策略无法同时保证两者正确。因为相同输入必产生同一选择，它至少在一侧出错。随机选择也不能给出两侧都必然正确的保证。
