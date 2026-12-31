@@ -92,19 +92,25 @@ function log(...args: unknown[]) {
 
 function boot() {
   const mount = document.getElementById('app')!;
+  const query = new URLSearchParams(location.search);
   // Even a copied live URL with a port or demo flag must remain inert in preview mode.
-  if (new URLSearchParams(location.search).getAll('preview').includes('1')) {
+  if (query.getAll('preview').includes('1')) {
     openScriptPreview(mount, location.hash.slice(1));
     return;
   }
-  // 产品需求：面板默认就驱动真实软件（经 WebSocket 桥 → PlaywrightCdpAdapter）。
-  // ?demo=1 为显式逃生通道（无靶机时纯演示），但默认不再是 demo。
-  const demo = new URLSearchParams(location.search).get('demo') === '1';
-  // 端口来源：URL 参数 ?cdp=9233 优先，回退默认 9222。浏览器环境无 process，不能直接读 env。
-  const cdpPort = resolveCdpPort(
-    location.search,
-    (window as unknown as { __ATG_CDP_PORT?: number }).__ATG_CDP_PORT,
-  );
+  const demo = query.get('demo') === '1';
+  let destination: { port: number } | undefined;
+  if (!demo && query.has('cdp')) {
+    // Do not even subscribe to an unrelated workbench on a malformed link.
+    try { destination = { port: resolveCdpPort(location.search) }; }
+    catch (error) {
+      const warning = document.createElement('p');
+      warning.setAttribute('role', 'alert');
+      warning.textContent = error instanceof Error ? error.message : '请检查工作台地址中的调试端口。';
+      mount.replaceChildren(warning);
+      return;
+    }
+  }
 
   // 真机内核：WsKernel 经 WebSocket 桥接 Node 侧 PlaywrightCdpAdapter；
   // 显式 demo 模式：DemoKernel（浏览器可运行，无需真机，操作为模拟）。
@@ -134,7 +140,7 @@ function boot() {
   } else {
     // 默认连真机：连接成功后不刷实时画面；截图跟步骤走。
     // 失败 → 降级：顶部红条提示，但面板仍可手动插入/编辑步骤（操作不下发）。
-    shell.connect(new URLSearchParams(location.search).has('cdp') ? { port: cdpPort } : undefined)
+    shell.connect(destination)
       .then(() => { refreshHeader(); })
       .catch((e) => {
         if (!mount.isConnected) return; // A delayed bridge rejection belongs to the closed workbench.

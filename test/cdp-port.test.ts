@@ -21,9 +21,12 @@ describe('resolveCdpPort', () => {
     expect(resolveCdpPort('?live=1')).toBe(9222);
   });
 
-  it('非法 cdp 参数忽略，回退注入或默认', () => {
-    expect(resolveCdpPort('?cdp=abc', 9244)).toBe(9244);
-    expect(resolveCdpPort('?cdp=0')).toBe(9222);
+  it.each([
+    '?cdp=abc', '?cdp=', '?cdp=0', '?cdp=65536', '?cdp=9244.5',
+    '?cdp=9244&cdp=9246', '?cdp=9244&cdp=9244',
+  ])('显式非法值 %s 必须报错，不能使用注入端口或默认端口', query => {
+    expect(() => resolveCdpPort(query, 9244)).toThrow();
+    expect(() => resolveCdpPort(query)).toThrow();
   });
 });
 

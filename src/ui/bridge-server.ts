@@ -24,7 +24,7 @@ import type { Script, Locator } from '../types/step';
 import { validateScript, validateRunnableScript } from '../script/validate';
 import { parseLoadScriptArg } from '../script/io';
 import { KernelSession } from '../session/kernel-session';
-import { assertConnectionStable } from '../session/activity';
+import { assertConnectionStable, SessionBusyError } from '../session/activity';
 import { assertResume } from '../session/connection-resume';
 import { exportRun } from '../session/run-export';
 import { RecordingBridge } from './recording-bridge';
@@ -123,7 +123,7 @@ export function attachKernelBridge(
   let publishedScript: Script | undefined;
   let activeProbeId: string | undefined;
   let previousPort: number | undefined;
-  let connecting = false;
+  let connectionChange: 'connecting' | 'disconnecting' | undefined;
   let connectionGeneration = 0;
   const connectionView = ({ sessionId, connected, connectedPort, targets }: SessionSnapshot) =>
     ({ sessionId, connected, connectedPort, targets, connectionGeneration });
@@ -227,19 +227,19 @@ export function attachKernelBridge(
           return;
         }
         if (method === 'session.state') { send({ id: req.id, ok: true, result: visibleState() }); return; }
+        // Legacy adapters can be between endpoints without exposing an activity lease.
+        if (connectionChange && method !== 'previewScript' && method !== 'loadScript' && method !== 'exportRun') {
+          throw new SessionBusyError(connectionChange);
+        }
         if (method === 'refreshTargets') {
           const original = connectionGeneration;
-          // Refresh can retire a guest handle. Never replace it during an in-flight write.
-          const list = session.state.connected && adapter.refreshTargets
-            ? await session.runDirect(() => adapter.refreshTargets!(), () => adapter.listTargets())
-            : adapter.listTargets();
+          const list = await session.refreshTargets();
           if (original !== connectionGeneration) throw new Error('查找页面时软件连接已变化，请重新确认目标');
           if (JSON.stringify(session.state.targets) !== JSON.stringify(list)) { session.state.targets = list; session.publish(); }
           send({ id: req.id, ok: true, result: list }); return;
         }
         // connect 需真连；其余直接转发到 adapter 实例。
         if (method === 'connect') {
-          if (connecting) throw new Error('SESSION_BUSY: 正在连接软件');
           assertConnectionStable(adapter);
           const opts = (req.args[0] as { port?: number; appPath?: string }) ?? {};
           if (req.args.length > 1) {
@@ -253,7 +253,7 @@ export function attachKernelBridge(
           }
           if (recording.active) throw new Error('SESSION_BUSY: 录制期间不能切换应用连接');
           // Reserve this attempt before the first await, including for borrowed adapters.
-          connecting = true;
+          connectionChange = 'connecting';
           try {
             const destination = opts.port === undefined && port !== DEFAULT_CDP_PORT ? { ...opts, port } : opts;
             await adapter.connect(destination);
@@ -261,23 +261,29 @@ export function attachKernelBridge(
             if (!adapter.getConnectionState) session.state.connectedPort = destination.port;
             session.state.connected = true; session.publish();
           } finally {
-            connecting = false;
+            connectionChange = undefined;
           }
           send({ id: req.id, ok: true, result: undefined });
           return;
         }
         if (method === 'disconnect') {
           if (recording.active) throw new Error('SESSION_BUSY: 请先结束录制再断开应用');
-          await adapter.disconnect();
-          delete session.state.connectedPort;
-          session.state.connected = false; session.publish();
+          connectionChange = 'disconnecting';
+          try {
+            await adapter.disconnect();
+            delete session.state.connectedPort;
+            session.state.connected = false; session.publish();
+          } finally {
+            connectionChange = undefined;
+          }
           send({ id: req.id, ok: true, result: undefined });
           return;
         }
         if (method === 'startRecording' || method === 'startPick') {
           session.assertIdle();
           // Reject before changing ownership or dispatching to an adapter that may start polling.
-          if (adapter.getConnectionState?.().connected === false) {
+          // Older adapters only report connection success through this bridge.
+          if (!(adapter.getConnectionState?.().connected ?? session.state.connected)) {
             throw new CdpError('CDP_NOT_CONNECTED', '尚未连接软件，请先连接后再录制或点选');
           }
         }

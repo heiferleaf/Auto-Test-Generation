@@ -1,14 +1,17 @@
 import { DEFAULT_CDP_PORT } from '../cdp/contracts';
 
-/** 工作台连靶机的调试端口：URL ?cdp= 优先，其次宿主注入，最后默认 9222。 */
+/** 只有未指定目标才允许沿用宿主或默认端口。 */
 export function resolveCdpPort(search: string, injected?: number): number {
-  const q = search.startsWith('?') ? search.slice(1) : search;
-  const raw = new URLSearchParams(q).get('cdp');
-  if (raw) {
-    const n = Number(raw);
-    if (Number.isFinite(n) && n > 0) return n;
+  const ports = new URLSearchParams(search).getAll('cdp');
+  if (ports.length) {
+    const raw = ports[0];
+    const port = Number(raw);
+    if (ports.length !== 1 || !/^[0-9]+$/.test(raw) || port < 1 || port > 65535) {
+      throw new RangeError('调试端口无效。请检查工作台地址，只填写一个 1 至 65535 之间的十进制端口。');
+    }
+    return port;
   }
-  if (typeof injected === 'number' && Number.isFinite(injected) && injected > 0) return injected;
+  if (typeof injected === 'number' && Number.isInteger(injected) && injected > 0 && injected <= 65535) return injected;
   return DEFAULT_CDP_PORT;
 }
 

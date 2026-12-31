@@ -1,10 +1,10 @@
 /** Process-local leases protect every entry that uses the same adapter, including direct execution. */
-export type Activity = 'running' | 'recording' | 'picking' | 'connecting' | 'disconnecting' | 'restoring';
+export type Activity = 'running' | 'recording' | 'picking' | 'connecting' | 'disconnecting' | 'restoring' | 'refreshing';
 const leases = new WeakMap<object, { activity: Activity }>();
 
 export class SessionBusyError extends Error {
   readonly code = 'SESSION_BUSY';
-  constructor(activity: Activity) {
+  constructor(readonly activity: Activity) {
     super(`SESSION_BUSY: 当前会话正在 ${activity}，请等待结束后再操作`);
     this.name = 'SessionBusyError';
   }

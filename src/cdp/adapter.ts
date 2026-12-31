@@ -337,13 +337,10 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
 
   async disconnect(): Promise<void> {
     const release = acquireActivity(this, 'disconnecting');
+    const pick = this.pickCycle;
     try {
       if (this.recordingLease) await this.stopRecording();
-      const pick = this.pickCycle;
-      if (pick) {
-        await this.clearPickResources();
-        pick.onUnavailable?.();
-      }
+      if (pick) await this.clearPickResources();
       const browser = this.browser;
       if (browser) {
         try {
@@ -358,7 +355,12 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
         this.browserDisconnected(browser);
       }
       await this.killChild();
-    } finally { release(); }
+    } finally {
+      release();
+      // A cancelled picker must not announce an idle, usable target mid-disconnect.
+      // Also finish it if closing failed and the same connection is still live.
+      pick?.onUnavailable?.();
+    }
   }
 
   /**

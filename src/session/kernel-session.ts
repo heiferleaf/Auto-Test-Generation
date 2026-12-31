@@ -4,7 +4,7 @@ import type { KernelAdapter, RunSceneOptions } from './kernel-adapter';
 import { CdpError } from '../cdp/contracts';
 import type { Script, Step, StepTarget } from '../types/step';
 import type { SessionSnapshot, SharedRun } from './shared-state';
-import { acquireActivity, assertIdle, SessionBusyError } from './activity';
+import { acquireActivity, assertConnectionStable, assertIdle, SessionBusyError } from './activity';
 import { isLeafStep, isPureTimer, needsOriginalScene, stepAssertion, stepLocator } from '../types/step';
 import { beginRunProgress, delegateRun, readRefusalRect, withRootRun, withStepTarget } from './run-context';
 import { validateRunnableScript } from '../script/validate';
@@ -48,17 +48,28 @@ export class KernelSession {
     assertIdle(this); // an async recording install can still be pending
     assertIdle(this.adapter);
   }
-  /** A direct command owns the same adapter as playback until its last reply.
-   * Only a query with a safe cached answer may fall back when admission fails. */
-  async runDirect<T>(command: () => T | Promise<T>, cached?: () => T): Promise<T> {
+  /** A direct command owns the same adapter as playback until its last reply. */
+  async runDirect<T>(command: () => T | Promise<T>): Promise<T> {
+    this.assertIdle();
+    const release = acquireActivity(this.adapter, 'running');
+    try { return await command(); }
+    finally { release(); }
+  }
+  /** Active commands pin the current handles. A changing connection or an unfinished
+   * enumeration has no reliable cached answer for another refresh request. */
+  async refreshTargets() {
+    const adapter = this.adapter;
+    assertConnectionStable(adapter);
+    if (!adapter.refreshTargets || !this.state.connected) return adapter.listTargets();
     try {
       this.assertIdle();
     } catch (error) {
-      if (error instanceof SessionBusyError && cached) return cached();
+      if (error instanceof SessionBusyError &&
+          !['connecting', 'disconnecting', 'refreshing'].includes(error.activity)) return adapter.listTargets();
       throw error;
     }
-    const release = acquireActivity(this.adapter, 'running');
-    try { return await command(); }
+    const release = acquireActivity(adapter, 'refreshing');
+    try { return await adapter.refreshTargets(); }
     finally { release(); }
   }
   publish(): void {
