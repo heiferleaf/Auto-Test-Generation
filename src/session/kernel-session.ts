@@ -4,7 +4,7 @@ import type { KernelAdapter, RunSceneOptions } from './kernel-adapter';
 import { CdpError } from '../cdp/contracts';
 import type { Script, Step, StepTarget } from '../types/step';
 import type { SessionSnapshot, SharedRun } from './shared-state';
-import { assertIdle, SessionBusyError } from './activity';
+import { acquireActivity, assertIdle, SessionBusyError } from './activity';
 import { isLeafStep, isPureTimer, needsOriginalScene, stepAssertion, stepLocator } from '../types/step';
 import { withRootRun, withStepTarget } from './run-context';
 import { validateRunnableScript } from '../script/validate';
@@ -47,6 +47,19 @@ export class KernelSession {
     if (this.state.mode !== 'idle') throw new SessionBusyError(this.state.mode);
     assertIdle(this); // an async recording install can still be pending
     assertIdle(this.adapter);
+  }
+  /** A direct command owns the same adapter as playback until its last reply.
+   * Only a query with a safe cached answer may fall back when admission fails. */
+  async runDirect<T>(command: () => T | Promise<T>, cached?: () => T): Promise<T> {
+    try {
+      this.assertIdle();
+    } catch (error) {
+      if (error instanceof SessionBusyError && cached) return cached();
+      throw error;
+    }
+    const release = acquireActivity(this.adapter, 'running');
+    try { return await command(); }
+    finally { release(); }
   }
   publish(): void {
     this.state.revision += 1;

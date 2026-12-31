@@ -235,7 +235,10 @@ export function attachKernelBridge(
         if (method === 'session.state') { send({ id: req.id, ok: true, result: visibleState() }); return; }
         if (method === 'refreshTargets') {
           const original = connectionGeneration;
-          const list = session.state.connected && session.state.mode === 'idle' && adapter.refreshTargets ? await adapter.refreshTargets() : adapter.listTargets();
+          // Refresh can retire a guest handle. Never replace it during an in-flight write.
+          const list = session.state.connected && adapter.refreshTargets
+            ? await session.runDirect(() => adapter.refreshTargets!(), () => adapter.listTargets())
+            : adapter.listTargets();
           if (original !== connectionGeneration) throw new Error('查找页面时软件连接已变化，请重新确认目标');
           if (JSON.stringify(session.state.targets) !== JSON.stringify(list)) { session.state.targets = list; session.publish(); }
           send({ id: req.id, ok: true, result: list }); return;
@@ -434,7 +437,7 @@ export function attachKernelBridge(
           send({ id: req.id, ok: true, result: nodes });
           return;
         }
-        if (['click', 'fill', 'select', 'hover', 'selectTarget', 'eval'].includes(method)) session.assertIdle();
+        const exclusive = ['click', 'fill', 'select', 'hover', 'selectTarget', 'eval'].includes(method);
         const publicMethods = ['listTargets', 'refreshTargets', 'selectTarget', 'click', 'fill', 'select', 'hover', 'wait', 'eval', 'snapshot', 'query', 'pageText', 'screenshot', 'locateVisual', 'lastRecordingCoverage'];
         if (!publicMethods.includes(method)) throw new Error(`未知方法: ${String(method)}`);
         const fn = (adapter as unknown as Record<string, (...a: unknown[]) => unknown>)[method];
@@ -443,7 +446,8 @@ export function attachKernelBridge(
           return;
         }
         // WS 边界兜底，null 入参还原为 undefined。
-        const result = await fn.apply(adapter, sanitizeArgs(req.args as unknown[]));
+        const invoke = () => fn.apply(adapter, sanitizeArgs(req.args as unknown[]));
+        const result = exclusive ? await session.runDirect(invoke) : await invoke();
         // 跨进程序列化：Node Buffer 经 JSON.stringify 会变成 {type:'Buffer',data:[...]}，
         // 浏览器无法解码为 PNG。故在桥端（Node 侧）把 Buffer 转 base64 字符串，
         // ws-kernel 端再还原为浏览器可用的 base64，供截图流渲染。
