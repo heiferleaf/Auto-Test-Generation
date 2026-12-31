@@ -20,26 +20,32 @@
 
 ## 离交付还差什么
 
-以下按可以独立体验的结果追踪。已确认只限表中证据，缺口关闭要有对应的反例和复验记录。同一问题再次出现时更新原行，注明是新条件、复发还是复验，不把同一次修复重复计为进展。历史缺陷条数不等于任务总数。
+截至 2026-12-31，当前的主要缺口是让模型自主发现深层入口并把已发现的任务完整写进脚本（01），以及同一份真实文件的生成、上传、分享和恢复权限尚未整稿验证（07）。脚本中单个动作能执行，不等于模型知道所有入口，也不等于它能写对所有业务条件。
 
-| 编号 | 用户可以做什么 | 已验证范围 | 交付前还要核对 |
-|---|---|---|---|
-| 01 | 只给软件名和目标，让 Agent 发现并写全主要业务 | [十项任务对照](../test/test-cases.md#2026-12-27-离线对照)有一轮全部回放。也出现探索时会做、交付时漏写的任务 | 分别核对模型实际操作、交付文件、从新项目执行的结果。找出只探索未交付的功能 |
-| 02 | 增加功能后首次和再次运行都可用 | [筹备室示例](../../examples/discovery-studio.script.json)能从空项目创建、补齐部分和核对既有结果 | 模型改稿曾把已有结果写成必要前提。用同一成稿复核三种起点，列出哪些是现场补丁 |
-| 03 | 不把图片粘进对话也能读稿和执行 | [文件交接](../test/test-cases.md#交付文件和离线工作台)覆盖大图、错误编码、路径冲突、写入中断及传输上限。轻量模型带图落盘后重新导入，按文件执行无增写 | 按文件发布需要支持同目录硬链接，超限拒绝而非删图。检查最终组合 |
-| 04 | 两个工作台之间不串稿、不错投 | [选台](../../test/preview-session-binding.test.ts)与[切换软件](../../test/file-connection-binding.test.ts)在独立首次读取、同端口重连和延迟广播下验证过期文件零写入。旧版本按文件执行明确提示重启 | 当前工作台及正式连接协议已复验。无法从端口自行证明账号或业务身份 |
-| 05 | 已知任务可以找到对象并正确操作 | [实测范围](../test/test-cases.md#实际任务和可重复测试)含两种以上界面。按名称定位、标签转发、悬停换命令分别验证 | 同一业务验收判据是正确对象恰好一次，其他对象零次。对象不确定时全部零次。复验独立内嵌页和真实应用 |
-| 06 | 回执丢失或任务中断时能安全继续 | 等待、断言、分支、循环、部分完成和重跑有样例 | 对照真实新增量和走过的分支。结果未知时不重发，中途起跑不能跳过必要的检查 |
-| 07 | 委托制作，手动打开、入库、重开、分享和恢复权限 | WorkBuddy 已分两次会话核实对话生成、工具栏操作、应用内授权和收回 | 连续整稿未在真实环境完成。仅限已授权的合成单文件，不发送给联系人，不验证外站 |
-| 08 | 重连后仍能在嵌入内容中选对对象和配图 | [WorkBuddy 5.13.2 作品预览](../test/test-cases.md#重连后查看作品)重连后按文件回放，放大、核实、还原共六步，六图均在。三张内页图与原图逐像素相同 | 普通分栏的边缘遮挡仍无法排除，按软件正常用法放大预览再核对。未证明任意自绘页面可定位 |
-| 09 | 软件关闭后能逐步看图 | [离线查看](../test/test-cases.md#交付文件和离线工作台)核实同名按钮、控件被替换、切换稿件、未走分支、失败、计时和过期回执。离线页没有运行入口 | 只能复现文件实际保存的图。未保存、有误的历史图无法从别的画面还原 |
-| 10 | MCP 和工作台看到同一稿件和真实进度 | [真实双连接](../../test/workbench-contended-run.test.ts)核实同稿同起点及不同起点。被拒一方保留本地文件和拒绝提示，不混入对方结果 | 老版桥不提供发起方信息。更新后重启工作台，再验证集成组合 |
-| 11 | 在线修改、插入、调序再运行 | [真实工作台](../../test/workbench-edit-lifecycle.browser.test.ts)改配送、调序、取消及完成插入、导出导入和运行。核对订单仅新增一次和新旧配图来源 | 损坏 PNG 在真实浏览器中清图并保留原稿。悬停说明和旧图迟到事件有独立 DOM 对照。人工体验由用户发起 |
-| 12 | 手动录制一段任务后重放 | 受控三路径比较和部分真实录制通过 | 录制后改稿、迟到事件和失败恢复继续对照。人工文件选择捕获另列，已支持 Agent 填写和回放 |
-| 13 | 能从需求追到验收依据 | [实施顺序](../plan/plan.md)与[设计依据](../design/interaction-completeness.md)已按用户路径整理 | 复核现行需求、设计、实施、测试、历史审计和 Skill 之间的冲突 |
-| 14 | 新用户从干净目录运行项目 | `npm.cmd run demo` 通过公开 MCP 跑完整稿并提供工作台。Electron 和本机浏览器两次验证分别 7 项通过 | Node 24.22.3 的空目录按锁文件安装成功。完整干净检出运行、正式 README 和主线集成仍待核对 |
+与 12 月 29 日主线相比，本轮增加了按区域查找控件并以同一范围重放的能力。目标被遮挡时避免误写或误标，文字范围写错时提前拒绝，后台迟到的截图不能替换当前结果。新增[实际目录的 16 步示例](../../examples/workbuddy-experts.script.json)。本地演示入口在 12 月 27 日已有，本次重新验证启动、回放、结果和退出。
 
-01–10 优先。11–12 属于辅助功能。13–14 随开发维护，交付时统一复查。用户体验由用户主动提出。特殊按键和手势、外站闭环、实际多版本联测及界面视觉改版不作为本阶段完成条件。
+下表各项证据适用于表中的环境和起点。同一问题再次出现时复核原行，注明新条件或复发。完整安装和当前版本的测试结果见[整合回归](../test/test-cases.md#整合回归)。
+
+| 编号 | 可用能力 | 已核实的结果 | 仍有限制或缺证的部分 |
+| --- | --- | --- | --- |
+| 01 | 只给软件名和分析范围，发现功能并成稿 | [真实页面对照](../test/test-cases.md#真实页面的零提示对照)中，轻量模型在实际专家目录独立交付了搜索、核对、清空和再次核对四步。修正稿另跑通筛选、切换和排序 | 该轮独立稿只覆盖六个可逆任务中的一个。仍有详情页和下级操作遗漏。未证明 Skill 能稳定提高发现率，功能分析方法保持可选 |
+| 02 | 修改旧脚本并安全重跑 | [筹备室](../../examples/discovery-studio.script.json)实测三种资料有无的八种组合，按已有结果补缺，遇到重复项拒绝。另用两个版本的样品室核对增量维护 | 模型改稿曾把“已有记录”写成前提，使首次执行停止。维护稿须从原来支持的每种起点重放 |
+| 03 | 直接读写带图文件和按路径执行 | [文件交接](../test/test-cases.md#交付文件和离线工作台)检查大图、错误编码、路径冲突与写入中断。超大请求未派发，保留原图与连接 | 发布文件要求同目录硬链接可用，不能以静默删图换取成功 |
+| 04 | 两个工作台互不串稿 | [选台](../../test/preview-session-binding.test.ts)和[切换软件](../../test/file-connection-binding.test.ts)验证旧连接不投递。无效或重复端口在建立连接前拒绝 | 更新后应重启旧版工作台。软件身份、账户和业务对象仍要核实 |
+| 05 | 找到正确控件并执行一次 | [点击歧义](../../test/ambiguous-click-scene.browser.test.ts)覆盖普通页、同源子页和独立内嵌页。同一次点击前取图发现两个同名候选，即使取图结束时只剩一个也拒绝。下一次确认唯一后可执行。[按区域找控件](../../test/region-snapshot.browser.test.ts)和[文件重放](../../test/region-step.browser.test.ts)都核对内嵌内容及相邻区域。另有[真实客户端](../test/test-cases.md#整合回归)对照 | 依靠选择器顺序取首项的旧稿应补唯一名称、标识或范围。权限不足及系统对话框需单列 |
+| 06 | 等待、判断、循环和中断恢复 | [读取期限](../../test/observation-deadline.test.ts)、[写入结果](../../test/page-write-outcome.test.ts)及[组期望](../../test/group-postcondition.test.ts)分别检查终态、次数和后继。未获写入回执不会自动重发 | 需要软件中可观察的结果才能判断能否续跑。指定起点不会隔离后续组 |
+| 07 | 委托制作，直接从作品预览上传、重开及控制分享 | WorkBuddy 5.13.2 [两轮实测](../../examples/workbuddy-office-delivery.md#workbuddy-5132)分别验证生成、打开、上传和单文件只读权限开启与收回 | 尚无同一份完整脚本连续完成全部操作的真机记录。后一轮邀请区布局变化，改权限前停下。未对外发送 |
+| 08 | 重连后仍能在内嵌内容中选对对象和配图 | [作品预览](../test/test-cases.md#重连后查看作品)按文件回放放大、核实、还原共六步，取得六图，三张内页图与原图逐像素一致 | 普通分栏仍不能排除边缘遮挡，使用软件内放大预览。没有把其他页面的图当作目标内容 |
+| 09 | 软件关闭后看已保存的步骤图 | [独立预览](../test/test-cases.md#交付文件和离线工作台)无执行或录制入口，换稿、未走分支、旧回执和缺图有对照 | 只能查看已保存的图，历史缺图不能由当前画面补成 |
+| 10 | MCP 和网页同步执行进度 | [两个客户端](../../test/workbench-contended-run.test.ts)对照同稿不同起点及同时执行。被拒一方保留本地文件。运行中的再次请求不派发，重连不自动重跑 | 老版服务缺少发起方信息，需重启。工作台只适用于受信任的本机 |
+| 11 | 修改、插入、调序、重放 | [工作台实测](../../test/workbench-edit-lifecycle.browser.test.ts)核实改配送、调序、取消与插入、导出导入和只新增一笔订单。分支改组保留原动作与结果检查 | 用户主观体验由用户发起。两种界面风格切换另排 |
+| 12 | 用户录制后重放 | [同一任务三条路径](../test/test-cases.md#同一功能的三条路径)和[停录交接](../../test/recording-stop-archive.test.ts)覆盖操作顺序、末次输入、断线和迟到回执。[长稿追加](../../test/recording-prefix-cost.test.ts)核对旧稿不变、末步选择和处理量 | 已支持 Agent 写入及重放附件步骤。手工捕获系统选框、真实分享全过程的录制重放尚未验证 |
+| 13 | 从需求追到实现和验证 | [实施顺序](../plan/plan.md#本轮交付进度)、[设计依据](../design/interaction-completeness.md)及下方历史编号按任务关联。Skill 与对外说明已核对实际接入、等候、文件交接和录制归属 | 旧审计数字不能当作当前版本的通过率 |
+| 14 | 从干净目录开始使用 | [快速开始](../../README.md#快速开始)在独立目录按锁文件安装，`npm run demo` 通过项目公开 MCP 分别运行 Electron 和 Chromium 示例，按 Enter 退出 | 样例使用本地数据，替换为实际产品后需核实版本、身份和界面 |
+
+01–10 优先，11–12 为辅助功能，13–14 随交付复核。仅特殊按键或手势可达的任务、外站闭环、实际多版本联测及界面视觉改版按用户决定另列。
+
+测试设施另跟踪两项。Windows 并行运行时出现过一次测试程序关闭超时，单独复验同一文件 34 项均通过，见[整合回归](../test/test-cases.md#整合回归)。再现时需分别记录进程退出、标准流关闭和两次等待的结果。两个显式启用的浏览器专项仍需回收各自的运行材料，后续可复用[默认套件的按次隔离](../test/test-cases.md#默认回归的诊断记录)。
 
 ## 如何判断功能是否覆盖
 
@@ -189,6 +195,18 @@ WorkBuddy 5.11.3 复测时，直接进入旧任务后，“查看所有产物”
 
 ### 独立实现复核
 
+**2026-12-31 结构与运行复核。** 从仓库基线到交付代码，`src` 下 TypeScript 模块从 113 个增加到 127 个。按相对静态导入和再导出计算，每对来源文件和目标文件只计一次。去除类型后为 292 → 351 条依赖，未形成运行时循环。计入类型后为 398 → 466 条，仍有两组类型循环。复核方法为 TypeScript 语法树解析、按项目配置内存转译，再对两张图分别求强连通分量。另用[进程内模块加载记录](../../test/architecture-boundaries.test.ts)检查实际运行。结果不涵盖所有动态加载或运行中对象之间的调用。
+
+两位独立审查者分别核对分层、职责与复杂度，以及公开启动、执行权、超时和退出。两项审查均未发现阻止本批合入的问题。测试作者与测试逻辑盲审者另行分工，复核范围限本批改动及有关反例，没有逐条重审仓库所有历史测试。
+
+| 后续工程工作 | 依据及验收方式 |
+| --- | --- |
+| 限制长稿配图的峰值内存 | 会话保留 Base64 图，网页桥在序列化整份响应后才核对 100 MiB 上限。后续实测接近上限和超限时的峰值、原图保留和下载恢复。当前传输限额不等于内存上限 |
+| 减少底层适配器的编排职责 | 适配器仍调用命令行层的执行函数。调整时由会话装配层注入执行能力，保持命令行、MCP 和工作台对进度、失败及配图的一致语义 |
+| 收拢共享类型 | 两组类型循环分别涉及 CDP 和启动配置。变动相关接口时可将共同契约独立出来，保留原导出路径 |
+
+以下为历次专项记录。
+
 | 问题 | 当前证据与处理 |
 |---|---|
 | 重复组件、悬停改绑与聚焦换编辑区 | 先复现 B 可见但 A 收到点击，以及透明字段被改写。独立复核标签文字、标签内独立按钮和嵌套编辑宿主。Chromium 153 中对照 1、100、1,000 个重复组件，预拍、点击、输入、输入未命中的批量查询次数分别保持 2、4、2、1。计数仅指 `evaluateAll`，渲染端仍需遍历候选。另一次并行验证中，8 项浏览器输入检查的挂钩超时，该次套件判失败。保持原时限重跑 8 项通过。 |
@@ -202,6 +220,23 @@ WorkBuddy 5.11.3 复测时，直接进入旧任务后，“查看所有产物”
 测试自身的漏判和误判风险另见[复核清单](../test/test-cases.md#测试本身的复核)。这些结论不会把局部通过扩展为全应用覆盖。
 
 ## 原始审计和追加问题
+
+### 2026-12-31 复核
+
+按原问题核对实现及可重跑用例。表中数量来自不同批次，包含交叉场景。下方历史表保留当时判定。对于已有改动的入口，以下复核结果优先。
+
+| 历史编号 | 本次判定及依据 | 边界 |
+| --- | --- | --- |
+| A14 连接中断 | [断线草稿](../../test/online-draft-disconnect.test.ts)18 项、[录制旁观](../../test/recording-observer-ui.test.ts)17 项通过。网页脱离远端忙态，本地稿件、编辑框和已知终态保留 | 已派发但尚无结果的操作保持结果未确认。连接恢复不能说明操作没有发生 |
+| A18 失败现场 | [禁用对象](../../test/disabled-action-scene.browser.test.ts)12 项及[歧义与换位](../../test/ambiguous-click-scene.browser.test.ts)45 项通过。真实页面可确认是原禁用按钮时标注该处，不能确认时不乱框 | [原失败场景](../../test/independent-failure-subject-live.test.ts)出现一次浏览器退出超时，单独重跑通过。浏览器无法核实可见性时不承诺一定有框 |
+| A20 可读性 | [条件编辑往返](../../test/independent-ui-condition-roundtrip.test.ts)与[浏览器布局](../../test/independent-ui-design.browser.test.ts)各 11 项通过。摘要和完整条件分别核实 | 人工视觉体验另验 |
+| A22 服务访问 | [本机访问](../../test/local-workbench-access.test.ts)与[共享会话](../../test/shared-session.test.ts)联测 12 项通过。服务仅监听本机，并检查请求主机、网页来源和允许的方法 | 没有为本机不同用户提供身份隔离。不可对外发布终端控制端口 |
+| A24 截图断言 | [解码和比较](../../test/independent-screenshot-assertion.test.ts)、[结构和精度](../../test/independent-screenshot-structure-precision.test.ts)等六份文件共 61 项，包含解压预算、透明与 16 位样本 | 验证给定像素基线。由模型判断图片含义是另一项可选能力 |
+| A30 完成证据 | [整合回归](../test/test-cases.md#整合回归)分列干净检出、真实客户端与条件跳过。功能发现、脚本和结果分开计 | 不以测试数量代替功能覆盖比例 |
+| A32 原生按钮 | [原生内嵌页](../../test/scoped-exact-click.electron.test.ts)218 项含两个同名页面和原生 button 对照。按快照名称只点击指定页，错误角色不派发 | 填写输入框成功不作为按钮可点击的依据 |
+| A37 与 A43 | [无提交者的表单](../../test/recording-missing-submitter.browser.test.ts)与[编辑区身份](../../test/editcontext-identity.browser.test.ts)保留专项反例。实装编辑器输入另核对模型结果 | 没有可重放提交对象时不得猜按钮。编辑区写操作完成后仍需实际读回业务结果 |
+
+### 历史记录
 
 下表保留 2026 年 11 月 6 日的历史结论。最初 33 项与后续 10 项合计 34 项有针对性修复、9 项只解决了部分场景。历史状态不计入当前版本的验收。表中用例为复查入口，依赖真实环境的用例要按文件内的开关运行。运行截图、本地会话和调试归档不随代码发布。
 
@@ -230,7 +265,7 @@ WorkBuddy 5.11.3 复测时，直接进入旧任务后，“查看所有产物”
 | A21 | launch-target 已拉起软件却 300 秒无结果 | 已修复 | 直接启动 exe，CDP 与 browser PID 核实后返回实际端口，不等待 GUI 退出。 | [target-launch-contract](../../test/target-launch-contract.test.ts) |
 | A22 | 工作台桥没有鉴权/Origin 限制且监听未限定回环 | 部分修复 | 已限制本机监听、Origin 和 RPC 白名单。后续补明确的会话授权范围，不能把 localhost 当作身份鉴权。 | [shared-session](../../test/shared-session.test.ts) |
 | A23 | target.stop 按端口杀进程，没有本会话所有权校验 | 已修复 | 只保存和停止本会话 spawn 的进程句柄，拒绝停止外部借用实例，不按端口反查 PID 杀进程。 | [target-launch-contract](../../test/target-launch-contract.test.ts)、[electron-reliability-live](../../test/electron-reliability-live.test.ts) |
-| A24 | screenshotMatches 比较 PNG 字节长度 | 已修复 | 只读显式基线，严格校验PNG结构/CRC/预算和受限解压，再比较完整精度RGBA样本。透明RGB、16位、tRNS、Adam7等由独立56例和review守卫，不自动建基线。 | 需单独核对 |
+| A24 | screenshotMatches 比较 PNG 字节长度 | 已修复 | 只读显式基线，严格校验PNG结构/CRC/预算和受限解压，再比较完整精度RGBA样本。透明RGB、16位、tRNS、Adam7等由独立56例和review守卫，不自动建基线。 | [像素基线](../../test/independent-screenshot-assertion.test.ts) |
 | A25 | 错误上下文/原因丢失，target 不存在时连 stepId 也丢失 | 已修复 | 保留最内层失败stepId及有限cause链，CLI、MCP和工作台使用同一真实原因。刷新/重连完成不能清除已恢复的终态错误，不重发动作。 | [independent-error-contract](../../test/independent-error-contract.test.ts)、[independent-ui-session](../../test/independent-ui-session.test.ts) |
 | A26 | 不存在的 fromStepId 返回成功但没跑步骤 | 已修复 | 起点不存在或位于未进入分支时明确失败，禁止零执行成功。 | [script-entry-contract](../../test/script-entry-contract.test.ts)、[run-from-here](../../test/run-from-here.test.ts) |
 | A27 | 部分真机用例未受 LIVE 门控，另一些失败可被吞掉 | 已修复 | 所有 VS Code 真机用例显式门控。去掉吞异常/空数组即通过的验收，业务文件前置缺失要 skip。 | [integration-vscode](../../test/integration-vscode.test.ts) |
@@ -238,7 +273,7 @@ WorkBuddy 5.11.3 复测时，直接进入旧任务后，“查看所有产物”
 | A29 | 显式端口失败时会自动连接其他应用且回报端口不准确 | 已修复 | 候选连接完成目标枚举后原子提交，失败保留旧连接。广播真实connectedPort及应用断开，迟到旧回调不得污染新连接。启动B不会替换已连接A。 | [independent-connection](../../test/independent-connection.test.ts)、[independent-connection-live](../../test/independent-connection-live.test.ts) |
 | A30 | 完成状态、阶段边界和审查复杂度描述不能作为现状证据 | 部分修复 | 区分历史结论、当前自动回归、真实软件证据和用户验收。 | [实施与交付进度](../plan/plan.md#本轮交付进度) |
 | A31 | 未点选的整页文本断言被默认 role=status 限制 | 已修复 | 整页 textContains 不自动附加 status locator。只有用户明确点选时才限定元素范围。 | [ui-core-e2e](../../test/ui-core-e2e.test.ts)、[electron-reliability-live](../../test/electron-reliability-live.test.ts) |
-| A32 | webview 语义定位不能匹配原生 button 的文本名称 | 部分修复 | 查询/select/fill的重复Shadow CSS用语义消歧。fill支持唯一role/text并按实际编辑宿主去重，歧义动作前拒绝，派发后错误不重发。真实Node/tsx入口与Chrome反例通过。 | [independent-fill-identity](../../test/independent-fill-identity.test.ts)、[independent-fill-runtime](../../test/independent-fill-runtime.test.ts) |
+| A32 | webview 语义定位不能匹配原生 button 的文本名称 | 部分修复 | 历史上先核对同名输入。当前按钮复核见本节上表。 | [原生按钮及干扰项](../../test/scoped-exact-click.electron.test.ts) |
 | A33 | workbench.stop 返回成功但服务仍在监听 | 已修复 | 工作台直接经 Node/tsx 启动，使用保存的进程句柄停止。再检查端点不可达，借用工作台保持运行。 | [workbench-lifecycle-contract](../../test/workbench-lifecycle-contract.test.ts)、[electron-reliability-live](../../test/electron-reliability-live.test.ts) |
 | A34 | 清空输入与纯空白输入被丢弃 | 已修复 | 录制、drain、合并、编辑与JSON往返均保留空串/空白。检查实际输入值，不靠trim或保留字过滤。 | [independent-record-replay](../../test/independent-record-replay.test.ts)、[independent-electron-recording](../../test/independent-electron-recording.test.ts) |
 | A35 | 富文本输入的首尾空格被裁剪 | 已修复 | 保留contenteditable实际文本（包括浏览器编辑产生的NBSP），回放用原生fill整段替换。不依赖可能被Electron截获的Ctrl+A。 | [independent-browser-fidelity](../../test/independent-browser-fidelity.test.ts)、[independent-electron-recording](../../test/independent-electron-recording.test.ts) |
@@ -249,4 +284,4 @@ WorkBuddy 5.11.3 复测时，直接进入旧任务后，“查看所有产物”
 | A40 | 健康探测过短导致重复启动或撞占用端口 | 已修复 | 有界并行健康探测、保留端口优先级。身份不明但已占用的端口明确拒绝创建新进程。 | [workbench-lifecycle-contract](../../test/workbench-lifecycle-contract.test.ts)、[shared-session](../../test/shared-session.test.ts) |
 | A41 | 点击异常后继续备用定位可能多次提交 | 已修复 | 只在派发前选择候选。一旦派发，异常直接上报，不能再换定位补发。 | [click-on-page-contract](../../test/click-on-page-contract.test.ts)、[replay-contract](../../test/replay-contract.test.ts) |
 | A42 | 没有条件的 waitUntil 休眠后被判成功 | 已修复 | 允许导入未配置草稿，但整树预检在执行前拒绝。禁止退化为定时 wait。 | [script-entry-contract](../../test/script-entry-contract.test.ts)、[electron-reliability-live](../../test/electron-reliability-live.test.ts) |
-| A43 | 零宽EditContext的识别及应用模型替换/清空不一致 | 部分修复 | 固定唯一原host/Document/EC/局部owner，程序选择后仅一次原生全选，再核对身份与焦点后仅一次文本或Backspace。派发后不确定不重发。不写EC交换文本，不用EC全文或owner文本伪造模型认证。真实结果由Script条件检查。 B1新增共享只读视觉区域供query/viewport/截图绘框，保持原host身份文本。readonly/disabled可见但fill仍拒绝。 | 需单独核对 |
+| A43 | 零宽EditContext的识别及应用模型替换/清空不一致 | 部分修复 | 固定唯一原host/Document/EC/局部owner，程序选择后仅一次原生全选，再核对身份与焦点后仅一次文本或Backspace。派发后不确定不重发。不写EC交换文本，不用EC全文或owner文本伪造模型认证。真实结果由Script条件检查。 B1新增共享只读视觉区域供query/viewport/截图绘框，保持原host身份文本。readonly/disabled可见但fill仍拒绝。 | [编辑区身份](../../test/editcontext-identity.browser.test.ts) |

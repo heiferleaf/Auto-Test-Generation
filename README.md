@@ -33,7 +33,7 @@ npm run demo
 在受信任的项目目录安装依赖后，使用 [Codex 配置](.codex/config.toml)或 [CodeBuddy 配置](.codebuddy/mcp.json)。保留服务名 `electron-auto-test`、Skill 名 `electron-cdp-test` 和已有脚本标识，旧稿可以继续导入。
 
 - 客户端按需启动 stdio 服务，无需另开终端常驻。其他支持 MCP 的客户端可将工作目录设为仓库根目录，启动命令设为 `npm --silent run mcp`。长脚本建议留出 930 秒的工具调用超时。
-- 在工具清单里检查 `app.connect` 和 `actions.execute_steps`。有些客户端显示带前缀的名称，例如 `mcp__electron_auto_test__app_connect`。清单为空时先检查客户端实际使用的 Node.js 版本、工作目录和项目配置是否加载。
+- 在工具清单里检查 `app.connect` 和 `actions.execute_steps`。有些客户端显示带前缀的名称，例如 `mcp__electron_auto_test__app_connect`。清单为空时先检查客户端实际使用的 Node.js 版本、工作目录和项目配置是否加载。更新仓库后，请 Agent 核对 `page.snapshot` 是否同时提供 `targetId` 和 `locator`。如果仍只显示前者，先保留当前稿件，重新连接项目 MCP 或从项目根目录新开会话。限定区域的任务不能退回整页读取。
 - 让 Agent 加载[操作 Skill](.agents/skills/electron-cdp-test/SKILL.md)。首次使用会介绍网页工作台。新建脚本前由你选择保存位置。只看稿、执行已有稿和探索软件可以分开进行。
 
 ### 可以这样提需求
@@ -111,9 +111,9 @@ npm run build
 npm run check:atoms
 npm run check:flows
 npm run check:studio
-npm test
+npm test -- --maxWorkers=1 --minWorkers=1
 ```
 
-先核对原子操作，再验证流程组合和工作台。要执行离屏 Electron 回归，配置 `ATG_RENDERED_TEXT_ELECTRON` 后运行 `npm run check:electron`。默认测试会跳过需要额外环境的用例。查看[测试说明](docs/test/test-cases.md)中的开关、独立桌面和真实客户端前提。
+先核对原子操作，再验证流程组合和工作台。上面的全量命令限制为一个工作线程，以减少 Windows 上同时启动的测试进程数。它不会改变超时或筛掉用例。要执行离屏 Electron 回归，配置 `ATG_RENDERED_TEXT_ELECTRON` 后运行 `npm run check:electron`。默认测试会跳过需要额外环境的用例。查看[测试说明](docs/test/test-cases.md)中的开关、独立桌面和真实客户端前提。
 
 [需求与用例](docs/requirements/requirements.md) · [架构](docs/architecture/architecture.md) · [接口设计](docs/design/design.md) · [执行时序](docs/design/electron-coverage-and-replay.md) · [实施计划](docs/plan/plan.md) · [已验证范围与限制](docs/audit/2026-11-21-open-requirements.md) · [协作规则](AGENTS.md)
