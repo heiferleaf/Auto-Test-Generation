@@ -1,4 +1,5 @@
 import type { Frame, JSHandle, Locator, Page } from 'playwright';
+import { beforeRead, cancellableRead } from '../util/observation';
 import { cropViewport, type CssBox } from './viewport-image.js';
 
 type Capture = { doc: Document; controller: AbortController | null; layers?: Element[] };
@@ -195,19 +196,25 @@ export class FrameLayerInspectionRequired extends Error {
 /** Both the enumerated and the protocol-bound frame use the same clipping and stability checks. */
 export async function captureMeasuredViewport(page: Page, measure: () => Promise<FrameViewport>,
   remaining: () => number | undefined, inspectLayers?: (count: number) => Promise<void>): Promise<Buffer> {
+  beforeRead();
   const before = await measure();
   if (before.layerCount) {
+    beforeRead();
     if (!inspectLayers) throw new FrameLayerInspectionRequired();
     await inspectLayers(before.layerCount);
   }
+  beforeRead();
   const png = await page.screenshot({ clip: before.clip, scale: 'css', caret: 'initial', timeout: remaining() });
+  beforeRead();
   const after = await measure();
+  beforeRead();
   remaining();
   if (JSON.stringify(before) !== JSON.stringify(after) ||
       png.readUInt32BE(16) !== before.clip.width || png.readUInt32BE(20) !== before.clip.height) {
     throw new Error('FRAME_SCREENSHOT: 截图期间位置、滚动或视口尺寸已改变');
   }
   if (after.layerCount) await inspectLayers!(after.layerCount);
+  beforeRead();
   remaining();
   return before.elementBox ? cropViewport(png, before.clip, before.elementBox) : png;
 }
@@ -218,30 +225,37 @@ export async function captureFrameViewport(
 ): Promise<Buffer> {
   const deadline = timeoutMs === undefined ? undefined : performance.now() + timeoutMs;
   const remaining = () => {
+    beforeRead();
     if (deadline === undefined) return undefined;
     const ms = Math.ceil(deadline - performance.now());
     if (ms <= 0) throw new Error('FRAME_SCREENSHOT: 内嵌页配图超时');
     return ms;
   };
+  const signal = beforeRead();
+  const bounded = !!signal || deadline !== undefined;
   const capture = await frame.evaluateHandle(bounded => ({
     doc: document, controller: bounded ? new AbortController() : null,
-  }), deadline !== undefined);
+  }), bounded);
   let timer: ReturnType<typeof setTimeout> | undefined;
   let elementHandle, owner: Awaited<ReturnType<Frame['frameElement']>> | undefined;
   let parent: JSHandle<Capture> | undefined;
+  // Page timers and IntersectionObserver can both stall. Cancel only the original
+  // handles, even if this frame has since navigated to a different document.
+  const abort = () => {
+    void capture.evaluate(({ controller }) => controller?.abort()).catch(() => undefined);
+    void parent?.evaluate(({ controller }) => controller?.abort()).catch(() => undefined);
+  };
   try {
-    // Both IntersectionObserver and page timers can pause. Abort the actual observation
-    // from the driver so its cleanup finishes before the highlight is released.
-    if (deadline !== undefined) timer = setTimeout(() => {
-      void capture.evaluate(({ controller }) => controller?.abort()).catch(() => undefined);
-      void parent?.evaluate(({ controller }) => controller?.abort()).catch(() => undefined);
-    }, remaining());
+    beforeRead();
+    signal?.addEventListener('abort', abort, { once: true });
+    if (deadline !== undefined) timer = setTimeout(abort, remaining());
     if (isolated) {
       owner = await frame.frameElement();
+      remaining();
       parent = await owner.evaluateHandle((host, bounded) => {
         if (!host.ownerDocument || !host.isConnected) throw new Error('FRAME_SCREENSHOT: 宿主已脱离');
         return { doc: host.ownerDocument, controller: bounded ? new AbortController() : null };
-      }, deadline !== undefined);
+      }, bounded);
       remaining();
     }
     elementHandle = await subject?.evaluateHandle(el => el);
@@ -251,6 +265,7 @@ export async function captureFrameViewport(
       // measures the corresponding iframe. Keep both original handles until capture ends.
       const local = await capture.evaluate(measureFrameViewport, options);
       if (!owner || !parent) return local;
+      remaining();
       if (await owner.contentFrame() !== frame) throw new Error('FRAME_SCREENSHOT: 隔离页面已更换');
       remaining();
       const outer = await parent.evaluate(measureFrameViewport, {
@@ -259,9 +274,10 @@ export async function captureFrameViewport(
       });
       return { ...outer, elementBox: local.elementBox, offsets: [...local.offsets, ...outer.offsets] };
     };
-    return await captureMeasuredViewport(frame.page(), measure, remaining);
+    return await cancellableRead(() => captureMeasuredViewport(frame.page(), measure, remaining));
   } finally {
     clearTimeout(timer);
+    signal?.removeEventListener('abort', abort);
     await Promise.allSettled([capture.dispose(), elementHandle?.dispose(), parent?.dispose(), owner?.dispose()]);
   }
 }

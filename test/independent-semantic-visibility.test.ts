@@ -70,7 +70,9 @@ describe('同一文档内按角色和名称观察业务按钮', () => {
 
   it('等待期间保留隐藏副本，直到同名按钮出现才继续', async () => {
     const view = fixture(archived);
-    vi.useFakeTimers();
+    vi.useFakeTimers({
+      toFake: ['Date', 'performance', 'hrtime', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'],
+    });
     try {
       let done = false;
       const waiting = invokeAction(view.adapter, {

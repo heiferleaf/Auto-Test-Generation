@@ -1,3 +1,4 @@
+import { beforeRead, cancellableRead, UnansweredObservation } from '../util/observation';
 import type { CDPSession, Frame, Page } from 'playwright';
 
 /** Only this constant wrapper runs around user code. Do not serialize a renderer object
@@ -62,11 +63,13 @@ async function framePath(frame: Frame) {
 
 async function childDocument(session: CDPSession, frame: Frame) {
   const path = await framePath(frame);
+  beforeRead();
   const owner = await session.send('Runtime.evaluate', {
     expression: `window${path}.frameElement`,
     throwOnSideEffect: true, returnByValue: false, timeout: 2000,
   });
   if (owner.exceptionDetails || !owner.result.objectId) throw missing();
+  beforeRead();
   const { node } = await session.send('DOM.describeNode', { objectId: owner.result.objectId, depth: 0 });
   return { frameId: node.frameId, path };
 }
@@ -87,11 +90,13 @@ async function defaultWorld(session: CDPSession, frame?: Frame) {
     const uniqueContextId = doc.frameId && worlds.get(doc.frameId);
     if (!uniqueContextId) throw missing();
     if (doc.path) {
+      beforeRead();
       const identity = await session.send('Runtime.evaluate', {
         uniqueContextId, ...expressionRequest(`window === top${doc.path}`),
       });
       // Removing a preceding sibling can hand the same index to a different
       // document without detaching the requested frame. Recheck from both ends.
+      beforeRead();
       if (!expressionResult(identity) || !frame || await framePath(frame) !== doc.path) throw missing();
     }
     return uniqueContextId;
@@ -107,12 +112,14 @@ const reading = new WeakSet<Frame>();
  * late result even if the replacement has the same address and numeric ID. */
 export async function readPageExpression(page: Page, source: string, frame?: Frame, confirmHost?: () => Promise<unknown>): Promise<boolean> {
   const selected = frame ?? page.mainFrame();
-  if (reading.has(selected)) throw new Error('该页面的前一次表达式读取仍未结束');
+  if (reading.has(selected)) throw new UnansweredObservation('该页面的前一次表达式读取仍未结束');
+  const outer = beforeRead();
   reading.add(selected);
   let session: CDPSession | undefined;
   let invalid = false;
   const changed = (item: Frame) => { if (item === selected) invalid = true; };
   const check = () => {
+    beforeRead();
     if (invalid || page.isClosed() || selected.isDetached()) throw missing();
   };
   const release = () => {
@@ -120,13 +127,7 @@ export async function readPageExpression(page: Page, source: string, frame?: Fra
     session = undefined;
     return current?.detach().catch(() => undefined);
   };
-  let timer: ReturnType<typeof setTimeout>;
-  const deadline = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => {
-      invalid = true;
-      reject(new Error('只读表达式读取超时，未重试'));
-    }, 4500);
-  });
+  let timer: ReturnType<typeof setTimeout> | undefined;
   const read = async () => {
     try {
       if (confirmHost) await confirmHost();
@@ -147,11 +148,17 @@ export async function readPageExpression(page: Page, source: string, frame?: Fra
   };
   page.on('framenavigated', changed);
   try {
-    const result = await Promise.race([read(), deadline]);
+    // A condition wait owns the entire read. Only standalone checks need a fallback clock.
+    const result = outer ? await cancellableRead(read) : await Promise.race([read(), new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        invalid = true;
+        reject(new UnansweredObservation('只读表达式读取超时，未重试'));
+      }, 4500);
+    })]);
     check();
     return result;
   } finally {
-    clearTimeout(timer!);
+    clearTimeout(timer);
     page.off('framenavigated', changed);
     void release();
   }

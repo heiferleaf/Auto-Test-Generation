@@ -1,3 +1,4 @@
+import { beforeRead, UnansweredObservation } from '../util/observation';
 import { randomUUID } from 'node:crypto';
 import type { Frame, JSHandle, Page } from 'playwright';
 import type { TargetEntry } from './targets';
@@ -33,9 +34,11 @@ async function readDocument(frame: Frame, signal: AbortSignal, retry = true): Pr
     const release = () => { void owner.dispose().catch(() => undefined); };
     if (signal.aborted) { release(); return; }
     signal.addEventListener('abort', release, { once: true });
+    beforeRead();
     registry = documentMap(parent);
     const documents = await registry;
     if (signal.aborted) return;
+    beforeRead();
     return await owner.evaluate((element, { documents, next }) => {
       const doc = (element as HTMLIFrameElement).contentDocument;
       let current: Window | null = doc?.defaultView ?? null;
@@ -53,6 +56,7 @@ async function readDocument(frame: Frame, signal: AbortSignal, retry = true): Pr
   } catch {
     // Reloading a parent keeps its Frame but destroys its execution realm. Refresh only
     // a dead registry. A single detached child must not invalidate the IDs of its siblings.
+    try { beforeRead(); } catch { return; }
     if (registry && retry && !signal.aborted && !frame.isDetached()) {
       const alive = await registry.then(map => map.evaluate(() => true)).catch(() => false);
       if (!alive && !signal.aborted) {
@@ -69,15 +73,21 @@ async function readDocument(frame: Frame, signal: AbortSignal, retry = true): Pr
 // Keep at most one outstanding read per Frame. Its expired result cannot repopulate a later list.
 const probing = new WeakMap<Frame, Promise<Observation>>();
 function observe(frame: Frame): Promise<Observation> {
+  const signal = beforeRead();
   const pending = probing.get(frame);
   if (pending) return pending;
   const result = new Promise<Observation>(resolve => {
     const controller = new AbortController();
-    const deadline = setTimeout(() => {
+    const stop = () => {
+      clearTimeout(deadline);
+      signal?.removeEventListener('abort', stop);
       controller.abort();
       resolve(undefined);
-    }, 1000);
+    };
+    signal?.addEventListener('abort', stop, { once: true });
+    const deadline = setTimeout(stop, 1000);
     void readDocument(frame, controller.signal).then(doc => {
+      signal?.removeEventListener('abort', stop);
       clearTimeout(deadline);
       controller.abort();
       probing.delete(frame);
@@ -92,7 +102,8 @@ function observe(frame: Frame): Promise<Observation> {
 export async function assertEmbeddedAccess(frame: Frame, identity?: string): Promise<ObservedDocument> {
   const doc = frame.isDetached() ? null : await observe(frame);
   if (!doc || frame.isDetached() || (identity !== undefined && doc.identity !== identity)) {
-    throw new Error('CDP_TARGET_UNAVAILABLE: 子页面已更换或无法确认同源归属，请重新读取界面列表');
+    const Failure = doc === undefined ? UnansweredObservation : Error;
+    throw new Failure('CDP_TARGET_UNAVAILABLE: 子页面已更换或无法确认同源归属，请重新读取界面列表');
   }
   return doc;
 }

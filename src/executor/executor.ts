@@ -3,6 +3,7 @@
 
 import type { CdpAdapter } from '../cdp/contracts';
 import { ClickTargetError, UnconfirmedActionError } from '../cdp/action-outcome';
+import { UnansweredObservation } from '../util/observation';
 import type { Assertion, Script, Step, Locator } from '../types/step';
 import { isLeafStep, isPureTimer, needsOriginalScene } from '../types/step';
 import { runAssertion, runControlCondition, AssertionError } from './assert';
@@ -269,7 +270,11 @@ async function runStep(adapter: CdpAdapter, step: Step, state: ExecutionState): 
       await checkExpectation(adapter, step.id, step.expect, state);
     }
   } catch (err) {
-    recordFailure(state, step, err instanceof UnconfirmedActionError ? 'action-acknowledgement' : phase, locator,
+    if (err instanceof UnconfirmedActionError) phase = 'action-acknowledgement';
+    if (err instanceof UnansweredObservation || (err instanceof Error && err.cause instanceof UnansweredObservation)) {
+      phase = 'observation-timeout';
+    }
+    recordFailure(state, step, phase, locator,
       err instanceof ClickTargetError ? err.message : undefined);
     throw withStepContext(err, step.id);
   }

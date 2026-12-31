@@ -1,3 +1,4 @@
+import { beforeRead, releaseObservation } from '../util/observation';
 // 方案 C 核心：沙箱 webview 的独立 CDP 会话（native WebSocket）。
 // VS Code 系 Electron webview 的 UI 在 webview 的"内层 iframe execution context"中，
 // Playwright 的 page.frames() 拿不到。本模块直连 webview 的 webSocketDebuggerUrl，
@@ -307,6 +308,8 @@ class CdpSession {
       this.end('CLOSED');
       this.assertActive();
     }
+    // Only read budgets are scoped here. Cleanup must still release CDP handles.
+    if (method !== 'Runtime.releaseObject' && method !== 'Runtime.releaseObjectGroup') beforeRead();
     const id = ++this.msgId;
     const payload = JSON.stringify({ id, method, params: params ?? {} });
     return new Promise((resolve, reject) => {
@@ -536,7 +539,8 @@ export class WebviewCdpTarget implements CdpTarget {
 
   /** Cancel on the original handle even when the guest is now hidden. */
   async cancelScreenshotObservation(doc: GuestScreenshotDocument) {
-    await this.callDocument(doc, '(evidence => (evidence.controller ??= new AbortController()).abort())', 'subject');
+    await releaseObservation(() =>
+      this.callDocument(doc, '(evidence => (evidence.controller ??= new AbortController()).abort())', 'subject'));
   }
 
   private async callDocument<T>(doc: GuestScreenshotDocument, expression: string, mode: DocumentUse = 'visible'): Promise<T> {
@@ -976,7 +980,9 @@ export class PlaywrightFrameTarget implements CdpTarget {
   private async inDocument<T>(run: (world: JSHandle<{ doc: Document }>) => Promise<T>): Promise<T> {
     const world = await this.frame.evaluateHandle(() => ({ doc: document }));
     try {
+      beforeRead();
       await this.confirmAccess?.();
+      beforeRead();
       return await run(world);
     } finally {
       await world.dispose().catch(() => undefined);

@@ -109,7 +109,9 @@ it('polls a false condition afresh, then accepts a receipt without repeating the
   const read = vi.fn(async (_source: string) => accepted);
   const { adapter, events } = fixture(read);
   const code = 'window.submitOrder()';
-  vi.useFakeTimers();
+  vi.useFakeTimers({
+    toFake: ['Date', 'performance', 'hrtime', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'],
+  });
   try {
     const pending = runCli({ adapter, script: draft(
       { id: 'submit', type: 'eval', source: 'agent', params: { code } },

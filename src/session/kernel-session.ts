@@ -194,6 +194,10 @@ export class KernelSession {
     const target = confirmed ? confirmed.target : step?.target;
     const id = exactId(target);
     const scene: NonNullable<SharedRun['failure']> = { stepId, target: id };
+    if (confirmed?.phase === 'observation-timeout') {
+      scene.error = '等待期间界面未及时响应，未采集截图或高亮区域';
+      return scene;
+    }
     if (confirmed?.phase === 'target') {
       // The selected renderer never became trustworthy; photographing the previous page would invent evidence.
       scene.error = '目标选择失败，无法确认失败界面；未采集截图或高亮区域';

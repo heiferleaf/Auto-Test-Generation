@@ -1,3 +1,4 @@
+import { beforeRead, cancellableRead, UnansweredObservation } from '../util/observation';
 import type { Page } from 'playwright';
 import { MODAL_SCOPE_SOURCE } from './modal-scope';
 import { GUEST_NAVIGATION } from './guest-document';
@@ -46,19 +47,20 @@ async function verifyOwner(host: Page, id: string): Promise<void> {
   const deadline = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
       if (own) own.expired = true;
-      reject(new Error(unavailable));
+      reject(new UnansweredObservation(unavailable));
     }, 3000);
   });
   try {
     for (let prior = pending.get(host); prior; prior = pending.get(host)) {
-      if (prior.expired) throw new Error(unavailable);
-      await Promise.race([prior.done, deadline]);
+      if (prior.expired) throw new UnansweredObservation(unavailable);
+      await cancellableRead(() => Promise.race([prior.done, deadline]));
     }
+    beforeRead();
     const scan = host.evaluate<boolean>(inspectHost(id));
     const release = () => { pending.delete(host); };
     own = { done: scan.then(release, release), expired: false };
     pending.set(host, own);
-    if (!await Promise.race([scan, deadline])) throw new Error(unavailable);
+    if (!await cancellableRead(() => Promise.race([scan, deadline]))) throw new Error(unavailable);
   } finally { clearTimeout(timer); }
 }
 
@@ -71,9 +73,12 @@ export async function guestScope(
   const host = entry.guestHost;
   if (host === undefined) return;
   if (!host || host.isClosed()) throw new Error(unavailable);
+  beforeRead();
   const id = await read(navigationId);
   if (typeof id !== 'string' || !id) throw new Error(unavailable);
+  beforeRead();
   await verifyOwner(host, id);
+  beforeRead();
   const bind = (source: string) => `(() => {
     if (${navigationId} !== ${JSON.stringify(id)}) throw new Error('内嵌页面已变化，未执行操作');
     return ${source};

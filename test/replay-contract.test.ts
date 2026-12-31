@@ -27,6 +27,12 @@ const script = (steps: Step[]): Script => ({ schema: 'electron-auto-test/step/v2
 const click = (id: string, patch: Partial<Step> = {}): Step => ({ id, type: 'click', source: 'agent', locator: { testId: 'submit' }, ...patch });
 const sequence = (id: string, children: Step[]): Step => ({ id, type: 'wait', source: 'manual', control: { kind: 'sequence' }, children });
 
+function startWaitClock() {
+  vi.useFakeTimers({
+    toFake: ['Date', 'performance', 'hrtime', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'],
+  });
+}
+
 afterEach(() => { vi.useRealTimers(); });
 
 describe('non-idempotent action and observation contract', () => {
@@ -47,7 +53,7 @@ describe('non-idempotent action and observation contract', () => {
   });
 
   it('read-only wait polls the result without submitting again', async () => {
-    vi.useFakeTimers();
+    startWaitClock();
     const f = fixture();
     let observations = 0;
     f.adapter.query = async () => { observations += 1; return observations >= 3 ? {} : null; };
@@ -66,7 +72,7 @@ describe('non-idempotent action and observation contract', () => {
     { name: 'omitted', timeout: {}, effective: 10_000 },
     { name: 'explicit', timeout: { timeoutMs: 5000 }, effective: 5000 },
   ])('enforces the $name waiting window against a condition that stays false', async ({ timeout, effective }) => {
-    vi.useFakeTimers();
+    startWaitClock();
     const f = fixture();
     let state = 'waiting';
     const done = runCli({ adapter: f.adapter, script: script([{
@@ -91,7 +97,7 @@ describe('non-idempotent action and observation contract', () => {
   });
 
   it('honours assertion waitMs before reading the result', async () => {
-    vi.useFakeTimers();
+    startWaitClock();
     const f = fixture();
     const read = vi.fn(async () => true);
     f.adapter.readExpression = read;

@@ -6,6 +6,7 @@ import type { CdpAdapter } from '../cdp/contracts';
 import type { Step, Locator, StepType } from '../types/step';
 import { DEFAULT_WAIT_UNTIL_TIMEOUT_MS } from '../types/step';
 import { runAssertion } from './assert';
+import { pollObservation } from '../util/observation';
 import type { AssertionContext } from '../vision/judge';
 
 // 执行宿主提供判定器和预检过的本步文件。它们不写回脚本。
@@ -58,25 +59,14 @@ export const actionHandlers: Record<Exclude<StepType, 'assert'>, ActionHandler> 
     if (!assertion) {
       throw new Error(`waitUntil 步骤 ${step.id} 缺少 assertion 条件`);
     }
-    const deadline = Date.now() + timeout;
-    // Leave room to observe short-lived waits before timer scheduling jitter crosses their deadline.
-    const pollInterval = Math.min(200, Math.max(1, Math.floor(timeout / 2)));
-    let rounds = 0;
-    let lastWhy = '';
-    const context = { ...ctx, describeMismatch: true };
-    do {
-      const result = await runAssertion(adapter, assertion, context);
-      rounds += 1;
-      const remaining = deadline - Date.now();
-      // Zero requests a single observation. A positive budget requires confirmation by its deadline.
-      if (result.passed && (timeout === 0 || remaining >= 0)) return;
-      lastWhy = result.passed ? '断言在时限过后才返回' : result.reason ?? '条件未满足';
-      if (remaining <= 0) break;
-      await new Promise(resolve => setTimeout(resolve, Math.min(pollInterval, remaining)));
-    } while (Date.now() <= deadline);
-    throw new Error(
-      'waitUntil 超时（' + timeout + 'ms，轮询 ' + rounds + ' 次）: ' + assertion.kind +
-      '；期望 ' + JSON.stringify(assertion.value ?? null) + '，最后一次未匹配原因：' + lastWhy,
+    return pollObservation(timeout,
+      () => runAssertion(adapter, assertion, { ...ctx, describeMismatch: true }),
+      (rounds, why, cause) => new Error(
+        'waitUntil 超时（' + timeout + 'ms，轮询 ' + rounds + ' 次）: ' + assertion.kind +
+        '；期望 ' + JSON.stringify(assertion.value ?? null) +
+        (cause ? '；' + cause.message : '，最后一次未匹配原因：' + (why ?? '条件未满足')),
+        { cause },
+      ),
     );
   },
   // repeat 是 while 循环组的表达（带 children），不应作为叶子执行；

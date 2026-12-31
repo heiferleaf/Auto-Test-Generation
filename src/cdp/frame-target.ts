@@ -1,5 +1,6 @@
 import type { Frame, JSHandle, Page } from 'playwright';
 import type { FrameTarget } from '../types/step';
+import { beforeRead, cancellableRead, delay, UnansweredObservation } from '../util/observation';
 import { embeddedFrameEntry } from './embedded-frames';
 import { RENDERED_TEXT_SOURCE } from './rendered-text';
 import type { TargetEntry } from './targets';
@@ -56,8 +57,8 @@ const changed = () => new Error('CDP_FRAME_CHANGED: 原详情子页已移除、�
 const probing = new WeakSet<Page>();
 
 async function probe(page: Page, source: string, line: string, deadline: number, prior?: Binding): Promise<Binding | null> {
-  if (probing.has(page)) throw new Error('CDP_FRAME_BUSY: 上一次详情页读取尚未返回');
-  const expired = new Error('CDP_FRAME_TIMEOUT: 等待详情子页业务标识超时');
+  if (probing.has(page)) throw new UnansweredObservation('CDP_FRAME_BUSY: 上一次详情页读取尚未返回');
+  const expired = new UnansweredObservation('CDP_FRAME_TIMEOUT: 等待详情子页业务标识超时');
   const owned = new Set<JSHandle>();
   let closed = false;
   function retain<T extends JSHandle>(handle: T): T {
@@ -66,6 +67,7 @@ async function probe(page: Page, source: string, line: string, deadline: number,
       throw expired;
     }
     owned.add(handle);
+    beforeRead();
     return handle;
   }
 
@@ -82,6 +84,7 @@ async function probe(page: Page, source: string, line: string, deadline: number,
     const owner = handle.asElement();
     if (!owner) return null;
     const frame = await owner.contentFrame();
+    beforeRead();
     if (closed || !frame || frame.isDetached() || frame.page() !== page ||
         !await owner.evaluate((el, original) => (el as HTMLIFrameElement).contentDocument === original, doc)) {
       throw changed();
@@ -89,13 +92,15 @@ async function probe(page: Page, source: string, line: string, deadline: number,
     return { entry: embeddedFrameEntry(frame, line), document: doc };
   }
 
-  probing.add(page);
   let timer: ReturnType<typeof setTimeout> | undefined;
   const limit = new Promise<never>((_, reject) => {
     timer = setTimeout(() => reject(expired), deadline - performance.now());
   });
   try {
-    const match = await Promise.race([inspect().finally(() => probing.delete(page)), limit]);
+    const match = await cancellableRead(() => {
+      probing.add(page);
+      return Promise.race([inspect().finally(() => probing.delete(page)), limit]);
+    });
     if (performance.now() >= deadline) throw expired;
     if (match) owned.delete(match.document); // Only the run owns a successful binding.
     return match;
@@ -113,7 +118,7 @@ async function locate(page: Page, line: string, timeout: number, prior?: Binding
   while (performance.now() < deadline) {
     const match = await probe(page, source, line, deadline, prior);
     if (match) return match;
-    await new Promise(resolve => setTimeout(resolve, Math.min(100, deadline - performance.now())));
+    await delay(Math.min(100, Math.max(0, deadline - performance.now())), beforeRead());
   }
   throw new Error('CDP_FRAME_TIMEOUT: 等待详情子页业务标识超时');
 }

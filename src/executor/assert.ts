@@ -4,6 +4,7 @@
 // 同时偿还 M1 占位债：visible/titleIs/urlMatches/expr 真实判定，消除"假绿"。
 
 import { stepTargetVerifier } from '../session/run-context';
+import { beforeRead, delay } from '../util/observation';
 import type { CdpAdapter, VisualCapable } from '../cdp/contracts';
 import type { Assertion, AssertionKind, Locator } from '../types/step';
 import { judgeOf, UnavailableVisionResult, type AssertionContext as JudgeContext, type VisionJudgeResult } from '../vision/judge';
@@ -105,12 +106,14 @@ export const assertionHandlers: Record<AssertionKind, AssertionHandler> = {
     }
     if (hasLoc) {
       // Older adapters may implement element queries without evaluating renderer expressions.
+      beforeRead();
       const hit = await adapter.query(loc!);
       if (hit && typeof hit === 'object' && 'text' in hit && typeof hit.text === 'string') {
         return check('visible' in hit && hit.visible === false ? null : hit.text);
       }
     } else if (typeof result === 'string') return check(result);
     // Older adapters may expose only semantic snapshots. This fallback cannot prove CSS/XPath hits.
+    beforeRead();
     const nodes = await adapter.snapshot();
     const value = a.value ?? '';
     // A snapshot can attest to the text of one node, but not to the visual order between nodes.
@@ -124,6 +127,7 @@ export const assertionHandlers: Record<AssertionKind, AssertionHandler> = {
     // semantic locator to the whole page when the adapter cannot express that restriction.
     const cssOnly = loc?.css && !loc.name && !loc.role && !loc.testId && !loc.xpath && !loc.text;
     if ((!hasLoc || cssOnly) && typeof adapter.pageText === 'function') {
+      beforeRead();
       return check(await adapter.pageText(loc?.css).catch(() => null));
     }
     return observed(false, ctx, () => '快照中未找到匹配的可见正文');
@@ -144,6 +148,7 @@ export const assertionHandlers: Record<AssertionKind, AssertionHandler> = {
     if (hit && typeof hit === 'object' && typeof (hit as { visible?: unknown }).visible === 'boolean') {
       return observed((hit as { visible: boolean }).visible, ctx, () => '节点存在但不可见');
     }
+    beforeRead();
     const nodes = await adapter.snapshot();
     const matched = nodes.filter((n) => nodeMatches(n, loc));
     return observed(matched.some((n) => n.visible === true), ctx,
@@ -212,6 +217,7 @@ export const assertionHandlers: Record<AssertionKind, AssertionHandler> = {
 
     // 判定函数优先级：宿主注入 > 按环境变量/本地配置构造的默认实现。
     // 注入优先是为了让宿主能塞自己的网关或 mock，内核不写死供应商。
+    beforeRead();
     const judge = judgeOf(ctx) ?? createOpenAICompatibleJudge();
 
     let result: VisionJudgeResult;
@@ -250,8 +256,10 @@ export async function runAssertion(
   }
   const waitMs = a.waitMs ?? 0;
   if (!Number.isFinite(waitMs) || waitMs < 0) throw new Error('断言 waitMs 必须是非负有限数值');
-  if (waitMs > 0) await new Promise<void>((resolve) => setTimeout(resolve, waitMs));
+  if (waitMs > 0) await delay(waitMs, beforeRead());
+  beforeRead();
   const outcome = await handler(adapter, a, ctx ?? null);
+  beforeRead();
   // Both a successful reply and a false branch must belong to the original record.
   const verifyTarget = stepTargetVerifier(adapter);
   if (verifyTarget) await verifyTarget();

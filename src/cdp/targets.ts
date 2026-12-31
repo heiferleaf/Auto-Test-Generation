@@ -12,6 +12,7 @@ import { isNonActionableName, isNonActionableRole } from '../recorder/inject';
 import { acquireClickSubject, CARD_CLICK_POINT_SOURCE, CLICK_HANDLER_SOURCE, DISCLOSURE_OWNER, ELEMENT_CLICK_POINT_SOURCE, hoverOwnedPoint, UnconfirmedClickError, type ClickPoint } from './click-handler';
 import { COMMAND_GUARD, disambiguation, hasScopedExactText, visibleSubjectSource, elementOperationSource, exactClickOperationSource, hasExactClickSubject, hasRecordedButtonPosition, hoverSubjectReader, namedSubjects } from './dom-query';
 import { discoverEmbeddedFrames } from './embedded-frames';
+import { beforeRead, cancellableRead } from '../util/observation';
 import { draftLookup, editContextSelectionSource, fillPinnedDraft, fillPinnedField, type EditContextSelection } from './draft-fill';
 import { topLevelHitPoint } from './frame-hit-point';
 import { prepareClickGeometry } from './click-geometry';
@@ -55,6 +56,8 @@ export function classifyTargetType(raw: RawCdpTarget): TargetType {
 const fallbackIds = new WeakMap<Page, string>();
 
 /** 内部记录将公开目标信息与实际执行对象绑定。 */
+export type ScreenshotFrame = { frame?: Frame; hosts: readonly Page[] };
+
 export type TargetEntry = {
   info: TargetInfo;
   target: CdpTarget;
@@ -65,7 +68,7 @@ export type TargetEntry = {
   /** Document bound to this explicit target. Text-scoped runs keep their own document handle. */
   frameDocument?: string;
   /** Independent frame renderers can report DOM through CDP but draw onto a host Page. */
-  screenshotFrame?: () => Promise<{ frame?: Frame; hosts: readonly Page[] }>;
+  screenshotFrame?: () => Promise<ScreenshotFrame>;
   /** A native guest has a separate renderer. Null means the host could not be proven. */
   guestHost?: Page | null;
 };
@@ -102,6 +105,7 @@ export async function probeIdentity(
     try {
       session = await attach();
       if (expired) return undefined;
+      beforeRead();
       const id = await read(session);
       if (expired || typeof id !== 'string' || id.trim().length === 0) return undefined;
       return id;
@@ -113,9 +117,11 @@ export async function probeIdentity(
     }
   };
   try {
-    return await Promise.race([probe(), deadline]);
+    return await cancellableRead(() => Promise.race([probe(), deadline]));
   } finally {
+    expired = true;
     if (timer !== undefined) clearTimeout(timer);
+    void detachOnce();
   }
 }
 

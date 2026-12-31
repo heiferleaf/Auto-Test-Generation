@@ -71,7 +71,9 @@ describe('conditions read actual DOM state', () => {
     { kind: 'textContains' as const, locator: undefined, value: 'new ordinary text' },
     { kind: 'textContains' as const, locator: { css: '#scope' }, value: 'new ordinary text' },
   ])('waits for a real DOM change: $kind / $locator', async (assertion) => {
-    vi.useFakeTimers();
+    vi.useFakeTimers({
+      toFake: ['Date', 'performance', 'hrtime', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'],
+    });
     const script: Script = {
       schema: 'electron-auto-test/step/v2', app: { name: 'dom-fixture' },
       steps: [{ id: 'observe', type: 'waitUntil', source: 'agent', params: { timeoutMs: 1000, assertion } }],

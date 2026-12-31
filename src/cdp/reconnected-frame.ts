@@ -1,15 +1,17 @@
 import type { CDPSession, Page } from 'playwright';
 import type { Locator } from '../types/step';
+import { beforeRead, cancellableRead, UnansweredObservation } from '../util/observation';
 import { imageElementSource } from './dom-query';
 import { captureMeasuredViewport, measureFrameViewport } from './frame-screenshot';
 import type { GuestScreenshotDocument, WebviewCdpTarget } from './webview-session';
 
-type Owner = { page: Page; session: CDPSession; backendNodeId: number };
+type HostRead = CDPSession['send'];
+type Owner = { page: Page; session: CDPSession; read: HostRead; backendNodeId: number };
 type Viewport = Awaited<ReturnType<typeof measureFrameViewport>>;
 
-async function ownerNode(session: CDPSession, frameId: string) {
-  const { backendNodeId } = await session.send('DOM.getFrameOwner', { frameId });
-  const { node } = await session.send('DOM.describeNode', { backendNodeId, depth: 0 });
+async function ownerNode(read: HostRead, frameId: string) {
+  const { backendNodeId } = await read('DOM.getFrameOwner', { frameId });
+  const { node } = await read('DOM.describeNode', { backendNodeId, depth: 0 });
   if (node.frameId !== frameId || node.nodeName !== 'IFRAME' || node.backendNodeId !== backendNodeId) {
     throw new Error('FRAME_SCREENSHOT: 隔离页面的框架归属不一致');
   }
@@ -18,10 +20,10 @@ async function ownerNode(session: CDPSession, frameId: string) {
 
 // Keep observation state on a private remote handle. Page timers can be
 // suspended even while CDP is live, so cancellation comes from the driver.
-async function retainHost({ session, backendNodeId }: Owner) {
-  const { object } = await session.send('DOM.resolveNode', { backendNodeId });
+async function retainHost({ read, backendNodeId }: Owner) {
+  const { object } = await read('DOM.resolveNode', { backendNodeId });
   if (!object.objectId) throw new Error('FRAME_SCREENSHOT: 无法保留隔离页面的原宿主');
-  const { result, exceptionDetails } = await session.send('Runtime.callFunctionOn', {
+  const { result, exceptionDetails } = await read('Runtime.callFunctionOn', {
     objectId: object.objectId,
     functionDeclaration: `function () {
       return { host: this, doc: document, root: document.documentElement, controller: new AbortController(), layers: [] };
@@ -32,27 +34,27 @@ async function retainHost({ session, backendNodeId }: Owner) {
 }
 
 /** Check only the exact boxes retained by the measurement, never the entire application DOM. */
-async function inspectLayers(session: CDPSession, objectId: string, count: number) {
+async function inspectLayers(read: HostRead, objectId: string, count: number) {
   const blocked = new Error('FRAME_SCREENSHOT: 无法确认宿主浮层是否遮挡内页');
-  const { result } = await session.send('Runtime.callFunctionOn', {
+  const { result } = await read('Runtime.callFunctionOn', {
     objectId, functionDeclaration: 'function () { return this.layers }',
   });
   if (!result.objectId || result.subtype !== 'array') throw blocked;
-  const list = await session.send('Runtime.getProperties', { objectId: result.objectId, ownProperties: true });
+  const list = await read('Runtime.getProperties', { objectId: result.objectId, ownProperties: true });
   const elements = list.result.filter(property => property.enumerable);
   if (elements.length !== count) throw blocked;
   await Promise.all(elements.map(async ({ value }) => {
     if (value?.subtype !== 'node' || !value.objectId) throw blocked;
-    const { node } = await session.send('DOM.describeNode', { objectId: value.objectId, depth: 0, pierce: true });
+    const { node } = await read('DOM.describeNode', { objectId: value.objectId, depth: 0, pierce: true });
     if (node.nodeName !== 'DIV' || node.shadowRoots?.length || node.pseudoElements?.length) throw blocked;
   }));
 }
 
 async function measureOwner(owner: Owner, frameId: string, objectId: string, local: Viewport) {
-  if (await ownerNode(owner.session, frameId) !== owner.backendNodeId) {
+  if (await ownerNode(owner.read, frameId) !== owner.backendNodeId) {
     throw new Error('FRAME_SCREENSHOT: 隔离页面的宿主已更换');
   }
-  const { result, exceptionDetails } = await owner.session.send('Runtime.callFunctionOn', {
+  const { result, exceptionDetails } = await owner.read('Runtime.callFunctionOn', {
     objectId, awaitPromise: true, returnByValue: true,
     arguments: [{ value: local.clip.width }, { value: local.clip.height }],
     functionDeclaration: `function (innerWidth, innerHeight) {
@@ -76,33 +78,39 @@ export async function captureReconnectedFrame(
   hosts: readonly Page[], frameId: string, guest: WebviewCdpTarget, doc: GuestScreenshotDocument,
   options: { element?: Locator; fullPage?: boolean }, budgetMs: number,
 ): Promise<Buffer> {
-  if (doc.world.auxData?.frameId !== frameId || budgetMs <= 0) {
-    throw new Error('FRAME_SCREENSHOT: 无法确认隔离子页的原文档或配图已超时');
-  }
+  if (doc.world.auxData?.frameId !== frameId) throw new Error('FRAME_SCREENSHOT: 无法确认隔离子页的原文档');
+  if (budgetMs <= 0) throw new UnansweredObservation('FRAME_SCREENSHOT: 隔离页面配图超时');
   const deadline = performance.now() + budgetMs;
   const sessions = new Set<CDPSession>();
   let finished = false;
   let cancelObservation: (() => Promise<unknown>) | undefined;
   let timer: ReturnType<typeof setTimeout>;
   const remaining = () => {
+    beforeRead();
     const ms = Math.ceil(deadline - performance.now());
-    if (finished || ms <= 0) throw new Error('FRAME_SCREENSHOT: 隔离页面配图超时');
+    if (finished || ms <= 0) throw new UnansweredObservation('FRAME_SCREENSHOT: 隔离页面配图超时');
     return ms;
   };
   const find = async (page: Page): Promise<Owner | undefined> => {
     if (page.isClosed()) return;
+    remaining();
     const session = await page.context().newCDPSession(page);
     if (finished) { void session.detach().catch(() => undefined); return; }
     sessions.add(session);
+    // Every host query shares the observation deadline. Cleanup uses the raw session.
+    const read: HostRead = (method, params) => {
+      remaining();
+      return session.send(method, params);
+    };
     // Other windows normally have no owner for this frame.
-    const backendNodeId = await ownerNode(session, frameId).catch(() => undefined);
-    if (backendNodeId !== undefined) return { page, session, backendNodeId };
+    const backendNodeId = await ownerNode(read, frameId).catch(() => undefined);
+    if (backendNodeId !== undefined) return { page, session, read, backendNodeId };
   };
   const capture = async () => {
     const matches = (await Promise.all(hosts.map(find))).filter((owner): owner is Owner => !!owner);
+    remaining();
     if (matches.length !== 1) throw new Error('FRAME_SCREENSHOT: 无法确认隔离页面的唯一宿主');
     const owner = matches[0];
-    remaining();
     const objectId = await retainHost(owner);
 
     const crop = options.element ? imageElementSource(options.element, `
@@ -127,13 +135,13 @@ export async function captureReconnectedFrame(
       const viewport = await measureOwner(owner, frameId, objectId, local);
       cancelObservation = undefined;
       return viewport;
-    }, remaining, count => inspectLayers(owner.session, objectId, count));
+    }, remaining, count => inspectLayers(owner.read, objectId, count));
   };
   try {
     const timeout = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error('FRAME_SCREENSHOT: 隔离页面配图超时')), budgetMs);
+      timer = setTimeout(() => reject(new UnansweredObservation('FRAME_SCREENSHOT: 隔离页面配图超时')), budgetMs);
     });
-    return await Promise.race([capture(), timeout]);
+    return await cancellableRead(() => Promise.race([capture(), timeout]));
   } finally {
     finished = true;
     clearTimeout(timer!);

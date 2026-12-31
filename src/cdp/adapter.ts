@@ -6,10 +6,12 @@ import { actionReceipt } from './action-outcome';
 import type { ChildProcess } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { chromium, type Browser, type Frame, type Page } from 'playwright';
+import { chromium, type Browser, type Frame, type Locator as PageLocator, type Page } from 'playwright';
 import WebSocket from 'ws';
 import type { Locator, Script } from '../types/step';
 import { DEFAULT_WAIT_UNTIL_TIMEOUT_MS, isDurationMs } from '../types/step';
+import { beforeRead, delay, pollObservation } from '../util/observation';
+import { ScreenshotQueue } from './screenshot-queue';
 import type { RunResult } from '../types/run';
 import { runCli } from '../cli';
 import type { InteractionEvent, RecordingUpdate } from '../recorder/recorder';
@@ -33,7 +35,7 @@ import {
   withClickOnPage,
   type ClickAttempt,
   fillOnPage,
-  type TargetEntry,
+  type ScreenshotFrame, type TargetEntry,
   type TargetInfo,
 } from './targets.js';
 import { PlaywrightFrameTarget, PlaywrightPageTarget, WebviewCdpTarget } from './webview-session';
@@ -140,7 +142,7 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
   private refreshing?: { generation: number; task: Promise<TargetInfo[]> };
   private connectionListeners = new Set<(state: CdpConnectionState) => void>();
   /** 同一连接的宿主可能合成内嵌页的画面。所有截图依次完成绘框、捕获和清理。 */
-  private screenshotTail?: Promise<void>;
+  private readonly screenshots = new ScreenshotQueue();
 
   constructor() {
     registerRunTargets(this, async () => {
@@ -589,36 +591,20 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
     if (opts.text !== undefined) {
       const entry = this.operationEntry();
       const timeout = opts.durationMs ?? DEFAULT_WAIT_UNTIL_TIMEOUT_MS;
-      const deadline = Date.now() + timeout;
-      // Observe rendered page text once per poll. Hidden elements can expose their raw text through innerText.
       const check = textConditionSource(opts.text);
-      const interval = Math.min(200, Math.max(1, Math.floor(timeout / 2)));
-      do {
-        const result = textConditionResult(await entry.target.evaluate(await bindGuestOperation(entry, check)));
+      return pollObservation(timeout, async () => {
+        const source = await bindGuestOperation(entry, check);
+        beforeRead();
+        const result = textConditionResult(await entry.target.evaluate(source));
+        beforeRead();
         const verifyTarget = stepTargetVerifier(this);
         if (verifyTarget) await verifyTarget();
-        const remaining = deadline - Date.now();
-        if (result.matchesText) {
-          if (timeout === 0 || remaining >= 0) return;
-          throw new CdpError('CDP_WAIT_TIMEOUT', `等待文本「${opts.text}」超时，匹配在时限过后才返回`);
-        }
-        if (remaining <= 0) break;
-        await new Promise(resolve => setTimeout(resolve, Math.min(interval, remaining)));
-      } while (Date.now() <= deadline);
-      throw new CdpError('CDP_WAIT_TIMEOUT', `等待文本「${opts.text}」超时，正文中未出现该文本`);
+        return { passed: result.matchesText };
+      }, (_, __, cause) => new CdpError(
+        'CDP_WAIT_TIMEOUT', `等待文本「${opts.text}」超时，${cause?.message ?? '正文中未出现该文本'}`, cause,
+      ));
     }
-    if (opts.durationMs !== undefined) {
-      // Node shortens overflowing delays to 1 ms and truncates fractions.
-      // Measure elapsed time, so an early wakeup never authorizes the next step.
-      const started = performance.now();
-      let remaining = opts.durationMs;
-      while (remaining > 0) {
-        const delay = Math.min(2_147_483_647, Math.ceil(remaining));
-        await new Promise<void>(resolve => setTimeout(resolve, delay));
-        remaining = opts.durationMs - (performance.now() - started);
-      }
-      return;
-    }
+    if (opts.durationMs !== undefined) return delay(opts.durationMs);
     throw new CdpError('CDP_WAIT_INVALID', 'wait 需提供 text 或 durationMs');
   }
 
@@ -635,8 +621,10 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
     const entry = this.operationEntry();
     if (!entry.target.readExpression) throw new Error('当前界面不支持只读表达式');
     const scope = await guestScope(entry);
+    beforeRead();
     const result = await entry.target.readExpression(source);
     if (scope) {
+      beforeRead();
       await entry.target.evaluate(scope.bind('true'));
       await scope.verify();
     }
@@ -1252,15 +1240,22 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
       ? guest.evaluateInDocument(capturedContext, source, use)
       : pinned!.evaluate(source, true);
     let retained = false;
-    return this.withScreenshotTransaction(async () => {
+    return this.screenshots.run(async () => {
       // An older request can be waiting for another screenshot while this Frame navigates.
       if (entry.frame) await assertEmbeddedAccess(entry.frame, entry.frameDocument);
+      beforeRead();
       await pinned?.verify();
+      beforeRead();
       const scope = guest && await guestScope(entry, paint);
+      beforeRead();
       const frameDeadline = performance.now() + (purpose === 'requested' ? 10_000 : 4_000);
-      const isolated = guest && entry.screenshotFrame &&
-        await guest.evaluateInDocument<boolean>(capturedContext!, 'window.top !== window && window.frameElement === null')
-        ? await entry.screenshotFrame() : undefined;
+      let isolated: ScreenshotFrame | undefined;
+      if (guest && entry.screenshotFrame &&
+          await guest.evaluateInDocument<boolean>(capturedContext!, 'window.top !== window && window.frameElement === null')) {
+        beforeRead();
+        isolated = await entry.screenshotFrame();
+        beforeRead();
+      }
       try {
         if (o.highlight) {
           const loc = o.highlight;
@@ -1297,6 +1292,7 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
             retained = true;
           }
         }
+        beforeRead();
         let png: Buffer;
         if (isolated) {
           const remaining = Math.ceil(frameDeadline - performance.now());
@@ -1317,13 +1313,16 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
           png = page ? await this.pagePixels(page, entry.frame, o, purpose !== 'requested')
             : await guest!.captureViewport(o, capturedContext!);
         }
+        beforeRead();
         if (isolated) {
           await guest!.evaluateInDocument(capturedContext!, 'true');
         }
         if (scope) await scope.verify();
         // The application can switch records while a capture is queued or painted.
+        beforeRead();
         const verifyTarget = this.actionVerifier(entry);
         if (verifyTarget) await verifyTarget();
+        beforeRead();
         await pinned?.verify();
         if ((strict || isClick) && document && o.highlight && !await paint<boolean>(HIGHLIGHT_ALIGNED)) {
           this.noteHighlight({ ok: false, reason: 'not-visible' });
@@ -1342,7 +1341,7 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
           await clear.catch(() => undefined);
         }
       }
-    }).finally(() => retained ? undefined : document?.release());
+    }, !o.highlight && !o.savePath).finally(() => retained ? undefined : document?.release());
   }
 
   /**
@@ -1384,41 +1383,27 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
     // A window may stop painting while still reporting visible. Only automatic evidence is time-limited.
     const isolated = isolatedBudget !== undefined;
     const timeout = isolatedBudget ?? (runEvidence ? 4_000 : undefined);
-    if (frame) {
-      if (!o.element) return captureFrameViewport(frame, o.fullPage, undefined, timeout, isolated);
-      return hasExactClickSubject(o.element)
-        ? withClickOnPage(frame, o.element, el => captureFrameViewport(frame, false, el, timeout, isolated))
-        : captureFrameViewport(frame, false, await resolveImageLocator(frame, o.element), timeout, isolated);
-    }
     if (o.element) {
+      const capture = (subject: Pick<PageLocator, 'evaluateHandle' | 'screenshot'>) => {
+        beforeRead();
+        return frame ? captureFrameViewport(frame, false, subject, timeout, isolated) : subject.screenshot();
+      };
+      const root = frame ?? page;
       try {
-        if (hasExactClickSubject(o.element)) return await withClickOnPage(page, o.element, el => el.screenshot());
-        const subject = await resolveImageLocator(page, o.element);
-        return await subject.screenshot();
+        return hasExactClickSubject(o.element)
+          ? await withClickOnPage(root, o.element, capture)
+          : await capture(await resolveImageLocator(root, o.element));
       } catch (err) {
+        if (frame) throw err;
         throw new CdpError('CDP_SCREENSHOT_ELEMENT', '元素截图失败（可能不可见或不在 DOM）', err);
       }
     }
+    if (frame) return captureFrameViewport(frame, o.fullPage, undefined, timeout, isolated);
     try {
       if (runEvidence) return await page.screenshot({ timeout });
       return await page.screenshot(o.fullPage ? { fullPage: true } : {});
     } catch (err) {
       throw new CdpError('CDP_SCREENSHOT_FAILED', '整窗/视口截图失败', err);
-    }
-  }
-
-  /** 只保留活跃队列的尾门；失败不传给后继，且清理结束后才放行下一次捕获。 */
-  private async withScreenshotTransaction<T>(capture: () => Promise<T>): Promise<T> {
-    const previous = this.screenshotTail;
-    let release!: () => void;
-    const pending = new Promise<void>((resolve) => { release = resolve; });
-    this.screenshotTail = pending;
-    try {
-      await previous;
-      return await capture();
-    } finally {
-      release();
-      if (this.screenshotTail === pending) this.screenshotTail = undefined;
     }
   }
 

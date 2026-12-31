@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { runCli } from '../src/cli';
 import type { CdpAdapter } from '../src/cdp/adapter';
 import type { StepProgress } from '../src/executor/executor';
@@ -57,6 +57,13 @@ describe('restoring a completed shared run in a fresh workbench', () => {
 });
 
 describe('the configured wait deadline guards the following business action', () => {
+  beforeEach(() => {
+    vi.useFakeTimers({
+      now: 0,
+      toFake: ['Date', 'performance', 'hrtime', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'],
+    });
+  });
+
   function runWait(timeoutMs: number, observe: () => Promise<unknown>) {
     const adapter = { ...memoryAdapter(), query: vi.fn(observe) };
     const script = draft([
@@ -70,7 +77,6 @@ describe('the configured wait deadline guards the following business action', ()
     { title: 'receipt arrived inside the short window', appearsAt: 25, expectedPass: true },
     { title: 'receipt first appeared after the window closed', appearsAt: 120, expectedPass: false }
   ])('$title', async ({ appearsAt, expectedPass }) => {
-    vi.useFakeTimers({ now: 0 });
     const run = runWait(50, async () => Date.now() >= appearsAt ? {} : null);
     await vi.advanceTimersByTimeAsync(50);
     if (expectedPass) expect(run.adapter.click).toHaveBeenCalledTimes(1);
@@ -80,7 +86,6 @@ describe('the configured wait deadline guards the following business action', ()
   });
 
   it('a positive observation which returns after its deadline cannot release the next action', async () => {
-    vi.useFakeTimers({ now: 0 });
     const run = runWait(50, async () => { await new Promise(resolve => setTimeout(resolve, 80)); return {}; });
     await vi.advanceTimersByTimeAsync(100);
     expect(await run.result).toMatchObject({ ok: false, failedStepId: 'receipt' });
@@ -88,7 +93,6 @@ describe('the configured wait deadline guards the following business action', ()
   });
 
   it('a short wait still sees a stable receipt when timer callbacks wake seven milliseconds late', async () => {
-    vi.useFakeTimers({ now: 0 });
     const schedule = globalThis.setTimeout;
     // Reproduce a normal delayed timer callback without depending on the host timer resolution.
     vi.stubGlobal('setTimeout', (callback: () => void, delay = 0) => schedule(callback, delay + 7));
@@ -101,7 +105,6 @@ describe('the configured wait deadline guards the following business action', ()
   });
 
   it.each([true, false])('zero milliseconds permits one immediate observation (present=%s)', async present => {
-    vi.useFakeTimers({ now: 0 });
     const run = runWait(0, async () => present ? {} : null);
     expect(await run.result).toMatchObject(present ? { ok: true } : { ok: false, failedStepId: 'receipt' });
     expect(run.adapter.query).toHaveBeenCalledTimes(1);

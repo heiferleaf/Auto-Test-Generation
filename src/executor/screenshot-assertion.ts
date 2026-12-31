@@ -1,3 +1,4 @@
+import { beforeRead } from '../util/observation';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { isAbsolute, relative, resolve } from 'node:path';
 import { DEFAULT_SCREENSHOT_BASELINE, isValidBaselineName } from '../script/baseline-name';
@@ -33,7 +34,9 @@ export async function screenshotMatches(adapter: CdpAdapter, assertion: Assertio
   if (typeof name !== 'string') throw new Error('SCREENSHOT_BASELINE_PATH: 基线名称必须是字符串');
   const file = existingBaseline(name);
   const baseline = decodePng(readFileSync(file), '基线');
+  beforeRead();
   const captured = await visual.screenshot(assertion.locator ? { element: assertion.locator } : {});
+  beforeRead();
   const actual = decodePng(captured, '实际截图');
   return { passed: equalPngSamples(baseline, actual) };
 }
