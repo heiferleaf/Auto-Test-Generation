@@ -4,7 +4,7 @@
 
 ## 先确认工具
 
-在客户端的工具清单找 `app.connect` 和 `actions.execute_steps`。若不可用，检查项目依赖、工作目录和客户端是否加载项目 MCP 配置。由客户端在仓库根目录以 stdio 启动 `npm --silent run mcp`。单开终端进程不能把工具接入当前会话。没有工具时说明阻断，不用其它自动化替代。
+在客户端的工具清单找 `app.connect` 和 `actions.execute_steps`。客户端可能把点号换为下划线并加上服务名，例如 `mcp__electron_auto_test__app_connect`。若不可用，检查项目依赖、工作目录和客户端是否加载项目 MCP 配置。由客户端在仓库根目录启动 stdio 服务。项目 Codex 配置用 `npm --silent run mcp`，CodeBuddy 配置用 `node --import tsx src/mcp/main.ts`。单开终端进程不能把工具接入当前会话。没有工具时说明阻断，不用其它自动化替代。
 
 在同一 MCP 会话操作。工作台需要指定端口时，在连接软件前调用 `workbench.start({port})`。否则使用默认自动启动，`workbench.start` 可返回实际地址。仅查看已有稿请直接去[工作台](workbench.md)。
 

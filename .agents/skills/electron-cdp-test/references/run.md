@@ -34,4 +34,6 @@
 - 整稿刚执行完，可以用 `script.export({runId,path})`。单组副本的 `runId` 只能导出副本。查看 `capturedStepIds`（本轮有图）、`missingStepIds`（已走但缺图）、`notRunStepIds`（未走）、`noTargetStepIds`（无单一元素）。过期回执不能用最新稿替代。不得为补图自动重跑。
 - 保存要执行的手中稿用 `script.export({script,path,requireRunnable:true})`。保存明确未完成的草稿或旧版服务用 `script.export({script,path})`。不传路径的 `script.export({script})` 只返回 `json`，不写文件。
 
-从交付文件 `script.import({path,includeShots:false})` 读回核对组、ID、条件和正文。能安全复跑时，在等价起点按交付文件的 `path` 执行并核对效果。否则写明文件未复跑。向用户给出返回的实际路径。覆盖说明另写，记录前提、结果、未走分支及缺图，不把图片贴进对话。用户想看稿和试跑时，准备[在线工作台](workbench.md)。只释放自己创建且不再使用的资源。
+用 `script.import({path,includeShots:false})` 读回文件，核对组、ID、条件和正文。含图交付还要核对配图。上面四类仅统计叶步骤，失败现场不随 `runId` 导出。可用默认导入核对 `shots` 中的步骤 ID。大图用 `script.preview({path})` 提供只读查看链接。链接生成只说明可预览，未逐步查看时不能声称高亮准确。
+
+能安全复跑时，从等价起点按交付文件的 `path` 执行并核对效果。否则写明文件未复跑。给出实际路径，另列前提、结果、未走分支和缺图，不把图片贴进对话。要试跑时准备[在线工作台](workbench.md)。只释放自己创建且不再使用的资源。

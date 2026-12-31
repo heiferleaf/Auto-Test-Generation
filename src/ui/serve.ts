@@ -1,8 +1,8 @@
-// 本地宿主 server（M3.3）：托管可视化蒙版面板页面（index.html + 转译后的 app.js），
+// Electron Flow Studio 本机宿主，提供工作台页面及 WebSocket 接口。
 // 挂载 /kernel-ws，使工作台可以经 WebSocket 操作所连接的 Electron 应用。
 //
-// 运行：`npm run ui`（见 package.json scripts）。访问 http://localhost:5173/ 为演示模式（DemoKernel），
-// 访问 http://localhost:5173/?live=1 即真机模式（WsKernel ↔ bridge-server ↔ PlaywrightCdpAdapter）。
+// npm run ui 输出本机地址。普通首页连接真实内核，?demo=1 仅模拟交互。
+// ?preview=1 优先进入只读脚本查看器，不创建执行内核。
 //
 // 设计：Node 原生 http + esbuild 即时转译 app.ts（浏览器 ESM）。
 

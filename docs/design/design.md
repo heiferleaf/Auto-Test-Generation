@@ -5,7 +5,7 @@
 
 ## 从主界面打开详情子页
 
-Script 的叶步骤和 if、while 条件可把 `target` 写成 `{"frameText":"订单 A17"}`，可选的 `timeoutMs` 只限制首次找页。字符串仍表示当前会话的精确编号，省略仍取运行起点的唯一主界面。条件的目标不下传给子步骤。工作台展示并保留业务行，运行时按实际绑定的页面配图。调用单步观察工具时仍使用当前 targetId。详见[运行约束](electron-coverage-and-replay.md#564-按可见业务标识绑定同源详情页)。
+叶步骤、组的进入条件和结束期望都可使用 `target: {"frameText":"订单 A17"}`。它只匹配唯一可信主界面下同源详情页的可见业务整行。`timeoutMs` 只限制首次查找，默认 5 秒。后续核对同一文档，页面被替换或标识不再唯一时停止。组的目标不下传给子步骤。工作台保留业务行，运行时按实际绑定的页面配图。单步观察工具仍使用当前 `targetId`。详见[运行约束](electron-coverage-and-replay.md#564-按可见业务标识绑定同源详情页)。
 
 ---
 
@@ -19,9 +19,9 @@ Script 的叶步骤和 if、while 条件可把 `target` 写成 `{"frameText":"�
 
 1. **工作台**是本地网页。普通入口供编辑、运行、录制及查看现场。离线入口可独立查看流程和保存的步骤图，只有本地导入和查看操作。
 2. **stdio MCP** 由客户端在项目根目录通过 `npm --silent run mcp` 启动。Agent 可以发现软件、观察和操作、导入导出、回归、获取结果或生成预览链接。脚本回放不依赖用户打开浏览器。
-3. **Skill** 指导 Agent 识别用户任务并交付和维护脚本。[主入口](../../.agents/skills/electron-cdp-test/SKILL.md)只按意图选择资料。[CodeBuddy 项目入口](../../.codebuddy/skills/electron-cdp-test/SKILL.md)使用仓库中同一套参考页。功能分析独立于参数，公开 MCP 负责观察、操作与核实。脚本示例采用可直接导入的 JSON。
+3. **Skill** 指导 Agent 识别用户任务、交付和维护脚本。[主入口](../../.agents/skills/electron-cdp-test/SKILL.md)与 [CodeBuddy 项目入口](../../.codebuddy/skills/electron-cdp-test/SKILL.md)共用按任务划分的参考页。首次使用先告知网页工作台的能力，按用户要求打开。写新稿前确认保存位置，已有选择就沿用。
 
-人工录制与 Agent 编写 JSON 共用步骤模型和工作台会话。用户在软件里操作，录制器识别操作归属。Agent 从用户要完成的任务出发，用 `app.list_targets` 和 `page.snapshot` 观察实际界面。唯一可信主界面的步骤可省略 `target`，内嵌页的步骤绑定其当前实际 ID。不同入口实现同一业务效果时归入原功能组，应用变化时据新观察维护同一 Script。
+人工录制与 Agent 编写的脚本共用步骤模型和工作台会话。录制器识别操作所在的界面。Agent 依据实际任务和界面观察组织步骤，同一业务效果的不同入口归入原功能组。应用变化时更新受影响的序列，保留稳定步骤标识与已有结果检查。
 
 可选的模型视觉断言通过已有 `visionPrompt` 策略提供，需先配置判定能力。脚本版本控制仍为后续插件。
 
@@ -33,14 +33,14 @@ Script 的叶步骤和 if、while 条件可把 `target` 写成 `{"frameText":"�
 
 | 谁 | 怎么得到步骤 | 怎么跑 |
 |---|---|---|
-| Agent（常用） | `app.list_targets`、`page.snapshot`、`page.read_text` 确认用户操作和真实结果，结合已有稿维护完整序列 | `actions.execute_steps` 获得本轮回执，可直接交付带配图的稿件 |
-| 人（低频录制） | Agent 准备软件和工作台，按录制意图开始捕获，人在真实软件里点/填 | 复用同一 Script、CFG 编辑、MCP 回放或「运行全部」（内核 `playback` → `runCli`） |
+| Agent 编写 | `app.list_targets`、`page.snapshot`、`page.read_text` 核实任务入口和结果，结合已有稿维护完整序列 | `actions.execute_steps` 接受文件路径或手中稿。请求进度或轨迹后，可用本轮 `runId` 另存带图稿件 |
+| 用户录制 | Agent 准备软件和工作台，按录制意图开录。用户在软件中操作，发起端停录 | 核实录制稿、补充结果检查并恢复初态后，经 MCP 或工作台「运行全部」回放 |
 
 录制中的 `fill` 表示用户编辑字段。点击按钮的同步处理过程中，原输入框可以持续保持焦点或重新获得焦点。若按钮此时改变同一字段并通知页面，只回放该点击即可重现结果。用户自己删除到空值仍产生 `fill("")`，点击后继续输入仍要记录新值。点击派发结束后的异步更新可能来自独立编辑，缺少因果依据时保留原有采集语义。验收同时比较脚本动作、业务终态和实际输入事件次数，并以键盘选择、中文输入法提交和缺少标准输入事件的编辑器作对照。
 
-`page.click` / `page.fill` / `page.wait` / `page.waitUntil` 是可选的 **单步探针**：locator 不确定时试一次。它们和脚本步骤用同一套原子（同一 `Step`、同一执行器）。产品路径是把步骤写进 Script，再 open + execute，不是再发明一条「只点不写脚本」的模型。
+`page.click`、`page.fill`、`page.wait`、`page.waitUntil` 是按单步脚本执行的探针。点击和填写会实际操作软件。正式写入从第一次就走脚本，先确认授权、业务初态和已有结果。
 
-`script.open` 经桥调用 `loadScript`，广播替换在线工作台稿件。确认没有未保存的冲突再使用。`script.preview` 在独立查看页展示指定的稿件快照，不动已打开的在线稿。输入文件和运行结果的保存见[设计 §5.108 和 §5.109](electron-coverage-and-replay.md#5108-离线查看脚本与逐步核对高亮)。
+在线编辑用 `script.open`。它会通过 `loadScript` 替换共享稿并清除上次运行。整稿执行无需先打开，也会更新共享稿。两者都要避开未保存的编辑。单步探针保留稿件，但会替换最近运行。需要当次配图时，先[按运行标识导出](electron-coverage-and-replay.md#5109-交付本次执行的步骤配图)。仅看稿件用独立的[只读预览](electron-coverage-and-replay.md#5108-离线查看脚本与逐步核对高亮)，不影响在线稿。
 
 文件执行使用 `actions.execute_steps({path})`，与传入 `script` 互斥。工作台的轻量 `session.state` 返回连接代次 `connectionGeneration`。按文件执行时通过内部 `playback` 或 `playbackTrace` 的选项传回原代次。未确认软件或切换连接须在执行前停止。旧工作台须更新后使用按文件执行，传入脚本的调用不需要新字段。参见[交接与上限](electron-coverage-and-replay.md#5113-运行回执与图片传输)。
 
@@ -53,7 +53,7 @@ Script 的叶步骤和 if、while 条件可把 `target` 写成 `{"frameText":"�
 ```
 ┌──────────────────────────────────────────────────────────┐
 │  Codex / MCP 宿主 + Skill（electron-cdp-test）             │
-│  stdio MCP：npm run mcp  →  src/mcp/main.ts               │
+│  stdio MCP：npm --silent run mcp → src/mcp/main.ts           │
 ├──────────────────────────────────────────────────────────┤
 │  Electron Flow Studio网页：src/ui/（app.ts / shell.ts / cfg-view） │
 │  真机经 WS 桥：ws-kernel ↔ bridge-server                   │
@@ -66,9 +66,9 @@ Script 的叶步骤和 if、while 条件可把 `target` 写成 `{"frameText":"�
 └──────────────────────────────────────────────────────────┘
 ```
 
-浏览器跑不了 Playwright，所以真机必须走 Node 桥。演示模式 `?demo=1` 用内存内核看交互，默认打开是连真机。按已确认的共享会话方案，工作台服务持有唯一 `PlaywrightCdpAdapter`；MCP 使用 `WorkbenchAdapter` 经 RPC 调同一服务，持有自己启动的工作台进程句柄，不再构造第二个 CDP 内核。`script.open` 通过该服务推进同一会话。
+工作台服务持有 `PlaywrightCdpAdapter`。浏览器的 `WsKernel` 和 MCP 的 `WorkbenchAdapter` 经 RPC 共用这条连接。普通首页尝试连接真实软件，`?preview=1` 只读查看，`?demo=1` 仅模拟界面。项目的 `npm run demo` 则用隔离的本机样例实际运行脚本，具体环境见[快速开始](../../README.md#快速开始)。
 
-跨 JSON、WS 和 CDP 时按各工具契约校验。允许省略目标的探针才把 `targetId: null` 当作当前页。`page.read_text`、`page.read_options` 和 `app.restore_window` 需要本次连接的非空白 `targetId`，不得回退到当前页。
+`page.snapshot` 和 `page.screenshot` 省略 `targetId` 或传 `null` 时使用当前观察界面。单步点击、填写和等待按脚本规则确定默认界面。`page.read_text`、`page.read_options` 和 `app.restore_window` 要求本次连接的非空白 `targetId`。
 
 ---
 
@@ -92,13 +92,13 @@ Script 的叶步骤和 if、while 条件可把 `target` 写成 `{"frameText":"�
 
 断言 `kind` 现有：`exists` `visible` `textContains` `titleIs` `urlMatches` `expr` `elementVisibleInViewport` `screenshotMatches` `visionPrompt`。[存在性与可见性](electron-coverage-and-replay.md#559-可见性条件遵守完整查询结果)按真实查询结果判断，精确名称或正文不能用截断预览代替。`textContains` 的 `locator` 可选：有则读取该元素的实际文本，无则读取指定目标的真实页面文本；普通只读段落也必须可读，交互快照的截断文本或辅助名称不能代替它。正文条件要求混合线索一致且区域唯一可见。其它操作的混合定位见 RD-07。`expr` 经过[同步只读检查](electron-coverage-and-replay.md#579-读取表达式与执行动作分离)。`CdpAdapter.readExpression` 缺失、读取需要副作用、返回异步结果、界面身份丢失均作为读取失败，停止运行。`eval` 仍为显式动作。
 
-可选根字段 `shots`：`stepId → png data URL`。步骤对象本身不加 png。本地导入与连接都不会自动拍摄软件。共享会话打开稿件时，可为缺图的步骤采集当前界面。执行时的配图和失败现场分别标明对应步骤。
+可选根字段 `shots` 按步骤 ID 保存 PNG data URL。本地导入和连接不会自动截图。在线工作台可为尚未运行的共享稿补拍当前观察，不能补造历史。点击、悬停、填写、选择和文件选择在派发前采图，步骤通过才保留。失败现场单独关联本次运行。
 
 `source`：`manual` | `agent` | `repaired` | `recorded`。模型写的步骤用 `agent`。
 
-`target` 是步骤所属界面的运行期标识。执行开始时捕获本次连接的界面。省略标识的界面操作使用唯一可信主界面；需要主界面却无法确定时，在派发前报告失败。显式标识仅作用于当前操作。Agent 根据当前观察填写内嵌界面的标识，人工录制由系统识别操作归属。应用重启后需重新识别显式绑定。具体时序与证据见[默认操作归属](default-operation-context-20261106.md)。
+`target` 只约束当前步骤或组自身的判断。省略时，需要界面的操作使用运行开始时确定的唯一可信主界面，无法确定则停止。字符串标识绑定本次连接中已核实的界面，重启后需重新识别。运行中才打开的同源子页可按[业务行绑定](#从主界面打开详情子页)，独立窗口和独立 webview 不套用此规则。详见[默认操作归属](default-operation-context-20261106.md)。
 
-运行态 `pending/running/pass/fail` **不进 Step**，只存在工作台的 Map 里。原因：Step 要导出落盘，瞬时 UI 态混进去会污染脚本文件。
+`pending/running/pass/fail` 供工作台展示。本次运行状态保存在共享会话和工作台内存，按请求返回进度，不写入 Step。
 
 ---
 
@@ -110,11 +110,9 @@ Script 的叶步骤和 if、while 条件可把 `target` 写成 `{"frameText":"�
 
 工具声明共用定位字段定义，明确 `name` 和 `text` 的包含匹配与 `textExact: true` 完整匹配。后者同时约束两项，适合直接使用完整快照名称。保留已有脚本、参数位置和省略时的兼容规则。点击和填写仍按同一执行器处理。遇到语义定位歧义，保留原失败类型和步骤归属。只有包含匹配才提示用完整文字收紧。完整名称也重复时提示核对所属区域或稳定标识。任一路径都不重试、不自动选第一项、不回显无关文本。
 
-入口：`package.json` 的 `npm run mcp` → `src/mcp/main.ts`。Codex 项目配置为 `.codex/config.toml`，`command` 为 `npm`、`args` 为 `["--silent", "run", "mcp"]`。打开克隆根目录使用；npm 可从项目子目录向上找到 `package.json`，并在包根执行脚本，因此不用写死 cwd 或本机 Desktop 路径。`--silent` 避免 npm 启动横幅进入协议输出。stdout 只给 JSON-RPC，诊断打 stderr。
+项目入口和接入配置见[架构 §3-C](../architecture/architecture.md#c-mcp-server)。启动、按名查询与释放资源的操作说明见[接入与退出](../../.agents/skills/electron-cdp-test/references/connect.md)。
 
-Windows 手动入口 `scripts/launch-vscode.cmd`、`scripts/launch-workbuddy.cmd` 与 `scripts/launch-codebuddy.cmd` 按目标名称调用同一启动程序，与 MCP 共用安装发现、端口选择、CDP 就绪及进程归属检查。成功时输出本次实例的实际调试地址，并将控制权交还调用方，应用保持运行供后续 `app.connect` 接入。失败时保留具体原因并返回非零退出码。可分别用 `VSCODE_EXE`、`WORKBUDDY_EXE` 或 `CODEBUDDY_EXE` 指定安装位置，用 `CDP_PORT` 指定端口。
-
-CodeBuddy 通过 `.codebuddy/mcp.json` 在工作区根目录启动同一服务。详细 Codex 接入步骤见 `docs/architecture/architecture.md` §3-C。
+Windows 手动入口 `scripts/launch-vscode.cmd`、`scripts/launch-workbuddy.cmd`、`scripts/launch-codebuddy.cmd` 与 MCP 共用安装发现、端口选择和进程归属检查。成功时输出实际调试地址，应用保持运行。手动启动的实例没有 MCP 停止句柄。
 
 公开工具及其参数由[注册表](../../src/mcp/tool-catalog.ts)定义。`src/mcp/dispatch.ts` 分派会话与内核调用，工作台和 MCP 共用执行器。
 
@@ -124,26 +122,29 @@ CodeBuddy 通过 `.codebuddy/mcp.json` 在工作区根目录启动同一服务�
 |---|---|
 | `launch-target` | 读取 `scripts/targets.json` 的平台配置。非 Windows 平台复用 `scripts/launch-target.mjs`。Windows 解析本机 exe 并直接启动独立测试实例；CDP/目标与 browser PID 核实后返回**实际**端口。默认端口占用时递增，显式端口占用则拒绝。若子进程在 CDP 就绪前以 0 退出，说明这次尝试未接入，并提示可连接已有实例的调试端口，或保存工作、完整退出应用后重试。非零退出及信号须带回真实原因。 |
 | `target.stop` | 按 `port` 查本会话 Windows 启动记录，省略时用上次 `launch-target` 返回的端口。同一记录的并发调用共享一次停止。仅确认原应用主进程退出后才可报告 `stopped: true`。无权停止借用实例。 |
-| `workbench.start` / `workbench.stop` | 等价 `npm run ui`，返回打印出来的 URL（占用时可能不是 5173）。已在听则复用；stop 不杀外部实例。 |
+| `workbench.start` / `workbench.stop` | `port` 是网页服务端口。启动返回 `{url, reused}`。只复用身份可核实的工作台，拟启动端口被未知服务占用时拒绝。停止只作用于本会话创建的服务。 |
 | `app.discover` | Windows 上只读查询具体软件名。返回最多十项 `{name, appPath, running, ports}` 和是否截断，详见[按名接入](electron-coverage-and-replay.md#575-以应用名作为日常接入入口)。 |
-| `app.connect` / `app.disconnect` / `app.list_targets` | 按已授权端口连接，列出当前页面和内嵌页。断开时保留按端口借用的应用。指定 `appPath` 且省略端口时自动选择空闲端口，显式端口占用时报错。若通过 `appPath` 启动，断开或成功换连时由适配器请求终止此前启动的子进程。 |
+| `app.connect` / `app.disconnect` / `app.list_targets` | 连接返回 `connected` 和已知的实际 `port`，再列举页面和内嵌页。按端口接入的应用在断开后保留。显式传 `appPath` 启动时，省略端口自动选空闲端口，指定端口被占用则拒绝。断开或成功换连时请求结束此前经 `appPath` 启动的子进程。 |
 | `app.restore_window` | Windows 上已连接且工作台空闲时，传入 `{targetId, maximize?}`。须指定 `app.list_targets` 中唯一普通页面的 ID。缺省或 `false` 只还原最小化窗口，保留正常或最大化布局。`true` 请求最大化。返回 `{state: "normal" \| "maximized", changed: boolean}`。 |
 
 Windows 目录启动保留应用自身的窗口显示设置。遇到常驻引导程序，仅在确认本次直接子进程、独立配置目录、调试端口和实例身份后一并管理。关闭回执、引导程序退出或端口消失均不足以证明应用已退出。标准输入结束（EOF）后释放 MCP 连接并请求停止自建工作台，保留 `launch-target` 启动的应用。需要关闭应用时在会话结束前显式停止。进程核验见[启动和停止时序](electron-coverage-and-replay.md#566-桌面软件更新后的安装与启动)。
 
 恢复窗口拒绝未知字段、非布尔 `maximize`、失效或内嵌页标识、隐藏窗口、归属不清及不支持的平台。仅调整窗口状态，不修改稿件或触发输入。观察和回放均不自动调用恢复。恢复后重新观察，若先前动作结果未确认，先读回同一结果区。
 
-工作台回执 `stopped: true` 只确认自身创建的进程已退出。超时或拒绝时保留控制权供再次停止。启动失败尚未退出的工作台不能被用来执行业务。复用的工作台由原持有者管理。会话结束时不关闭被测应用。详见[退出与清理](./electron-coverage-and-replay.md#578-工作台停止回执)。
+`workbench.stop` 的 `stopped: true` 只确认自建服务已退出。退出未确认时保留句柄供再次停止，启动失败的残留服务不得执行业务。复用的工作台由原持有者管理。详见[退出与清理](./electron-coverage-and-replay.md#578-工作台停止回执)。
+
+真实工作台链接显式提供 `cdp` 时，只接受一个 1 至 65535 的十进制端口，格式错误时不建立控制连接。未指定时优先复用已有软件连接。连接建立或断开期间，涉及软件的操作和列表刷新报告忙碌，不把缓存当作新结果。详见[接入与交接](electron-coverage-and-replay.md#5143-接入时先区分明确失败和未指定a14a15)。
 
 ### 5.2 观察 + 跑脚本
 
 | Tool | 行为 |
 |---|---|
-| `page.snapshot` | 可交互节点。可选 `targetId`，默认当前目标。 |
+| `page.snapshot` | 观察已挂载的候选控件。可选 `targetId`。分别报告可见和启用状态，`text` 是至多 200 个 UTF-16 码元的预览。 |
 | `page.read_options` | 指定 `targetId` 和 `locator` 检查原生单选项，`offset` 可选。返回控件是否禁用、选项和续读偏移。详见[选项发现与回放](electron-coverage-and-replay.md#565-原生单选下拉框的发现与回放)。 |
 | `page.read_text` | 必填 `targetId`，可选 `locator` 限定唯一可见结果区。返回 `{text, truncated}`，排除编辑内容，最多 4000 个 Unicode 码点。详见[读取结果文字](electron-coverage-and-replay.md#555-读取当前软件的结果文字)。 |
-| `page.screenshot` | 返回 png base64；可选 highlight / 落盘。不改 Script schema。 |
-| `script.import` / `script.export` | 导入默认返回完整 Script，`includeShots:false` 只省略根配图。仅传 `script` 导出返回 `{json}`。加 `path` 保存为新文件。传 `{runId, path}` 只保存当前匹配运行的步骤图，返回路径和按状态分类的步骤 ID。 |
+| `page.screenshot` | 可指定 `targetId`、`highlight` 和 `savePath`。返回 `pngBase64` 与 `byteLength`，不写入脚本。 |
+| `script.import` | 通过 `path` 或 `json` 读取。默认返回完整 Script，`includeShots:false` 只从返回稿去掉根字段 `shots`。另存这份副本不会保留历史图。 |
+| `script.export` | 仅传 `script` 返回 `{json}`，加 `path` 保存新文件。传 `{runId, path}` 保存当前已结束的匹配稿及本次有明确对象的已通过叶步骤图，返回已配图、缺图、未走和无单一对象的叶步骤清单。历史图和失败现场不随本轮导出。 |
 | `script.open` | 载入在线共享稿，会影响其他在线视图。 |
 | `script.preview` | 传 `path` 或 `script`，返回独立预览的 `url` 和顶层条数 `steps`。无需连接目标。 |
 | `actions.execute_steps` | 传 `script` 或 `path` 执行整稿。按路径读取时跳过历史图传输，遵守步骤的 `target`。`fromStepId` 精确引用起点，后续组仍可执行。只复验一组时传入仅含该组的独立 Script。省略或 null 从头执行。空白或不存在的 ID 在派发前报错。可选 `includeProgress: true` 在原结果上附本次 `runId` 和按步骤 ID 记录最后实际状态的 `progress`。`includeTrace: true` 同时返回进度和[最近的步骤顺序、条件结果与累计次数](electron-coverage-and-replay.md#558-本次运行的步骤顺序与判断结果)。 |
@@ -154,21 +155,17 @@ Windows 目录启动保留应用自身的窗口显示设置。遇到常驻引导
 
 只检查步骤自身的结构与参数，覆盖未走的分支和循环体，不连接工作台、不访问附件、不判断控件是否实际存在。错误包含定位到步骤的字段路径。如果把动作的定位写在 `params.locator` 而该步没有有效定位，指出应将 `locator` 与 `params` 并列，不回显草稿或输入值。失败不创建文件或副本，可以修正后保存到同一路径。仍按已有约定保护已存在的文件。
 
-### 5.3 可选单步探针（与脚本步骤同一套原子）
+### 5.3 单步探针、断言和录制
 
-`page.click` / `page.fill` / `page.wait` / `page.waitUntil`、`assert.run`、`record.start` / `record.stop` / `record.get_steps`。
+`page.click`、`page.fill`、`page.wait`、`page.waitUntil` 可显式指定 `targetId`。`assert.run` 在当前观察界面执行单条断言，读取 `passed` 判断结果。多界面条件检查可用指定 `targetId` 的 `page.waitUntil`，`timeoutMs: 0` 表示只查一次。
 
-从准备、录制到收尾均由同一连接持有本轮录制。工作台可[跟看其它客户端的录制](electron-coverage-and-replay.md#581-由其它客户端开始的录制)。旁观者只接收预览和增量，不能代为停止或断开目标。开录响应和完整停录的判据见[录制确认](electron-coverage-and-replay.md#582-录制准备与结束的确认)。
+录制从准备到结束由同一连接持有。本页开录时步骤实时追加到本页稿件。由 MCP 或另一页开录时，当前工作台只显示[独立预览](electron-coverage-and-replay.md#581-由其它客户端开始的录制)，不能代停或断开目标。正常停录后可将完整非空结果「追加到脚本」或「忽略」。中断撤下旁观预览，发起页保留已收到的步骤并标明不完整。
 
 `record.stop` 返回对象的 `events` 字段是事件数组。`record.get_steps` 读取当前 MCP 会话最近一次已完成的录制，结果对象的 `steps` 字段是步骤数组。反复读取同一段录制应得到相同的步骤 ID、顺序和参数，使第一次导出的稿件仍能用这些 ID 指向同一动作。本会话成功开始并正常停止新一轮录制时才替换上一批，录得零步也要生效。没有在本会话开启新一轮时，`record.stop` 返回本会话上次完成的结果，首次为空。并用同一工作台的其他 Agent 各自保有结果。用户通过工作台按钮开录时，在工作台停录并保存稿件，需要交给 Agent 时可导出同一份 Script。
 
-`record.start` 须确认至少一个界面已能采集。`record.stop` 的 `RECORDING_INCOMPLETE` 表示服务已经结束本轮，但无法确认收齐。此时保留上一完整稿及其步骤 ID，后续空闲停录只取回旧稿。超时或回执丢失时不推定本轮结束。
+`record.start` 须确认至少一个界面已能采集。`record.stop` 返回 `RECORDING_INCOMPLETE` 表示该轮已结束，但不能确认收齐。上次完整归档及其步骤 ID 保留。若停录回执丢失，结果仍未确认，不重发停录，也不自动续录。重新连接后核实软件和已有稿件，按用户意图开始新轮。详见[开录和停录确认](electron-coverage-and-replay.md#582-录制准备与结束的确认)和[断线处理](electron-coverage-and-replay.md#5141-录制失去目标后的回执a13a14)。
 
-正在录制时关闭或更换工作台，或者断开受测软件，本轮采集结果可能缺失。停录只发给成功开录时所用的工作台和软件连接。原连接已失效时应提示失败，上次完成的步骤仍可取回。连接新的工作台或软件后可重新开始录制，由新的一轮产生下一批步骤。
-
-Agent 默认不要替人按录制。人要自己在窗口里点时，告诉他去已连接的真实软件里操作。
-
-**本期未封装（不是插件，是工程剩余）**：`script.update_step`（改步仍走工作台或导出后再 `script.open`）。**以后的插件，不要写进本设计当 v1 Tool**：`agent.suggest_steps`、视觉断言专用 Tool、脚本版本库。
+公开 MCP 没有 `script.update_step`。维护已有稿可用工作台编辑，也可在手中稿修改受影响的组，核对稳定 ID、条件、必要配图和结果，再按用户指定的位置另存。详见[维护与防重](../../.agents/skills/electron-cdp-test/references/maintain.md)。
 
 ---
 
@@ -176,19 +173,19 @@ Agent 默认不要替人按录制。人要自己在窗口里点时，告诉他�
 
 命令行连入已有调试端口录制时，端口本身无法证明应用名称或版本，导出稿使用中性名称，省略未知版本。显式传入可执行文件时，先检查所选端口可用于新实例；待新进程就绪，核实 CDP 服务属于该进程后才开始录制或回放。在别的进程占用端口或无法确认归属时，保留已有应用状态并返回启动失败。已确认的录制以可执行文件名（去除扩展名）标识目标。工作台启动消息只需给出用于连接目标应用的调试端口。
 
-**录制**：`startRecording` 向已枚举、具备注入能力的 CDP target（主 page 与 webview）注入监听，并听 `Target.targetCreated` 处理新目标；这不证明所有 Electron 表面可达。当前顶栏的技术身份显示/录制锁定只是兼容实现，普通用户不必先理解或选择窗口，自动归属契约仍按 RD-09/11 补齐。事件带所在 `target`，停止后写入步骤。空串 fill 是清空，必须保留；同一 target/locator 的连续输入只留最终值。动作对象提升至 button/link/input 等可交互祖先，不把 `presentation` / 屏幕阅读器长文案当 `name`。条件点选保留实际观察 Element，两者只共用 locator 编码，详细时序见 UI §2.3。
+**录制**。`startRecording` 向可采集的主页面和独立内嵌页注入监听，跟踪同源子文档并尝试接入新目标。用户无需先选技术窗口。事件携带实际界面标识。只有同一对象的相邻连续编辑才合并，定位相同的不同编辑对象仍须分开。`fill` 的空字符串表示清空，原生密码框只记录编辑事实，缺值时不能执行。录制点击按可交互祖先识别动作，条件点选保留实际选中的观察对象。
 
 **回放**。普通页和同源子页通过 Playwright 移动真实指针，独立内嵌页通过 CDP 派发。脚本 `hover` 只移入并复核，不按下。点击首次移入后若对象仍在移动，短时只读采样，稳定后最多修正一次移入并再次核对。位置原本稳定时不增加固定等待。持续移动、遮挡或移入未确认时不得按下。按下后丢失回执按结果未确认处理。详见[短暂位移动画](electron-coverage-and-replay.md#570-短暂位移动画中的点击)。
 
-独立内嵌页的操作、正文和截图须能确认宿主可见、尺寸有效且未被模态框阻挡。归属不明时停止，不能把读取失败当作空正文、条件为假或改拍后台页面。重连后重新枚举并核实业务内容，[多个内嵌文档的重连处理](electron-coverage-and-replay.md#572-重新连接时的内嵌业务页)仍待验证。
+独立内嵌页的操作、正文和截图须确认宿主可见、尺寸有效且未被模态框阻挡。重连后[重新核实业务文档](electron-coverage-and-replay.md#572-重新连接时的内嵌业务页)。无法唯一确定时停止，不能把读取失败当作空正文、条件为假或改拍后台页面。
 
-[版本示例](electron-coverage-and-replay.md#571-真实脚本的发现回读与维护)按当前连接回填标识。涉及写入时，逐组构造只含该阶段的 Script，核对前置、执行一次并读回结果。不能用 `fromStepId` 限制结束位置。出现中断先查原记录和权限，在授权范围内独立执行恢复阶段。
+[版本示例](electron-coverage-and-replay.md#571-真实脚本的发现回读与维护)按当前连接回填标识。正式写入前核实已有结果和草稿，独立结果只补缺项。单独验证一个组时，用保留其必要前提和父级条件的副本，不能用 `fromStepId` 限制结束位置。中断后先查记录和权限，在授权范围内独立执行恢复阶段。
 
 **waitUntil** 按 `timeoutMs` 轮询 `runAssertion`，默认间隔 200ms。缺少有效条件在派发前失败。元素出现和可见分别使用 exists 和 visible；整页或指定元素内文本使用 textContains。业务终态须有对应结果。固定延时使用 wait 步骤。脚本省略 timeoutMs 时，执行器、CFG 与表单使用 10000ms。显式设置保持原值，修改其它字段时继续保留缺省字段的省略状态。
 
-常规轮询间隔为 200ms，短预算在时窗中途安排一次复查，为计时器唤醒延迟留出余量。最后一次等待受剩余时间约束。正超时要求在截止时刻或之前取得满足条件的读数，迟到的结果不能放行下一步。已发出的读取沿用适配器自身的超时，结束后再返回本步结果。显式 0ms 只观察一次。
+正时限覆盖整个轮询和单次读取。常规间隔 200 ms，短时限缩短间隔，最后一次等待受剩余时间约束。读取没有答复时，到期即结束等待，迟到结果不能放行下一步，也不再向同一无响应界面取图。显式 0 ms 只观察一次。此规则仅适用于[只读等待](electron-coverage-and-replay.md#5128-等待中的只读检查失联)，不能据此重发写操作。
 
-旧稿 `wait.params.key` 与 MCP 的 `page.wait(text, durationMs)` 都等待整页呈现给定的非空文本。`durationMs` 是上限，缺省 10000 ms。精确匹配保留空格和换行，工作台分别展示文本和时限。无文本字段时，`durationMs` 是固定延时。显式空串在整稿校验时失败，单步 MCP 调用报告工具错误。
+旧稿 `wait.params.key` 与 MCP 的 `page.wait({text, durationMs})` 都检查整页正文是否包含给定文字，保留空格和换行。`durationMs` 是等待上限，缺省 10000 ms。无文本字段时必须提供固定时长。显式空串在整稿校验时失败，单步 MCP 调用报告工具错误。
 
 `page.wait` 和 `page.waitUntil` 按工具声明读取毫秒数字。`page.waitUntil.timeoutMs` 缺省为 10000 ms，与脚本 `waitUntil` 保持一致。区分缺省与显式无效值，拒绝错误参数后不得调用软件。固定等待由驱动根据单调时钟的剩余时间定时，每次最多 2,147,483,647 ms。计时回调不能直接判定期限已到，同一次等待只保留一个定时器。文字和条件等待继续读取真实状态。
 
@@ -231,22 +228,9 @@ src/
 
 ## 8.5 网页靶机（不止 Electron）
 
-本平台靠 **CDP** 控制被测对象，而 CDP 是浏览器通用协议，不是 Electron 专有。因此**任意网页**也是合法靶机，且不需要新内核：`chromium.connectOverCDP('http://127.0.0.1:<port>')` 连 Electron 与连 Chrome 走完全同一条路。
+授权的 Chromium 页面可以通过 CDP 使用同一适配器。`app.connect` 连接已核实的调试端口，`launch-target` 也可使用目录中的 `chrome` 预设。现有公开工具没有打开任意 URL 的入口。授权范围和页面是否可读、可操作仍须逐项核实，外部网站的后续流程不计入 Electron 软件内任务。
 
-### 怎么用
-
-两条路，都不改代码：
-
-| 方式 | 做法 |
-|---|---|
-| 连用户自己启动的浏览器 | 用户带 `--remote-debugging-port=<port>` 启动 Chrome，再用 `app.connect { port }` 连上。靶机清单里有预置条目 `chrome`（默认口 9255），也可 `scripts/launch-target.mjs --name chrome --port <端口>` 代劳。 |
-| 直接给路径 | `app.connect { port, appPath: "<chrome.exe 完整路径>" }`，装在非默认位置时走这条。 |
-
-平台自己起浏览器的场景（不给路径、由平台拉起并打开 URL）**尚未实现**，见 §9 的待决策项。
-
-### 为什么不需要新适配器
-
-`enumerateTargets` 对 webview 是「有则建、无则跳」，网页上没有 webview 就只枚举 page，不会报错；`mainTarget` 三级回退在只有一个普通网页时行为正确。录制注入脚本（`src/recorder/inject.ts`）全篇只用 DOM / ARIA，不碰 `ipcRenderer` / `contextBridge` / `nodeIntegration`，在网页上可直接工作——故截图、录制、点选三条能力一并可用。
+普通页面、同源子页和独立内嵌页分别绑定。没有独立 webview 时仍可枚举普通页面及可访问的同源子页。截图、录制和点选各自要求目标可用，不能仅凭连接成功推断覆盖。
 
 ### 已验证的能力（见 `test/integration-webpage.test.ts`）
 
@@ -276,6 +260,4 @@ src/
 
 脚本生成和改版维护由 Agent 使用 Skill 和公开 MCP 完成。自动调度和独立脚本版本库为后续增强。
 
-### 待决策（网页拓展相关的 C 类决策点）
-
-1. **是否让平台自己起浏览器并打开 URL**：需新增 `browser.launch` / `browser.open` 之类的 MCP Tool，或给 `app.connect` 扩一个 `url` 参数。两者都是 schema / 协议变更。注意 `chromium.launchServer()` 不监听 HTTP，`/json` 会 `ECONNREFUSED`——实测可行做法是 `chromium.launch({ args: ['--remote-debugging-port=<port>'] })`。目前是 Tier A：用户自己开好页面，平台连上去测。
+是否新增通用浏览器启动并打开指定网址的公开接口仍待决定。
