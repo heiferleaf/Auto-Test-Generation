@@ -69,6 +69,8 @@ export type TargetEntry = {
   frame?: Frame;
   /** Document bound to this explicit target. Text-scoped runs keep their own document handle. */
   frameDocument?: string;
+  /** Business line for a run-bound same-origin frame, never an inferred frame title. */
+  frameText?: string;
   /** Independent frame renderers can report DOM through CDP but draw onto a host Page. */
   screenshotFrame?: () => Promise<ScreenshotFrame>;
   /** A native guest has a separate renderer. Null means the host could not be proven. */

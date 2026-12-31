@@ -40,7 +40,7 @@ import {
 } from './targets.js';
 import { PlaywrightFrameTarget, PlaywrightPageTarget, WebviewCdpTarget } from './webview-session';
 import { hasLongExactCaption } from './long-caption';
-import { frameResolver } from './frame-target';
+import { bindFrameRead, frameResolver } from './frame-target';
 import { assertEmbeddedAccess } from './embedded-frames';
 import { RecordingFrames } from './recording-frames';
 import { hasExactClickSubject, hasRecordedButtonPosition, readElementSource, regionSnapshotSource, SNAPSHOT_COLLECT, textConditionSource, textObservationSource } from './dom-query';
@@ -641,7 +641,8 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
     const scope = await guestScope(entry);
     if (entry.frame) {
       // A modal affects actionability, but only a hidden host makes its frame unreadable.
-      return entry.target.evaluate<SerializedNode[]>(`(() => { ${REQUIRE_VISIBLE_FRAME_HOSTS} return (${SNAPSHOT_COLLECT}); })()`);
+      const source = `(() => { ${REQUIRE_VISIBLE_FRAME_HOSTS} return (${SNAPSHOT_COLLECT}); })()`;
+      return entry.target.evaluate<SerializedNode[]>(bindFrameRead(entry, source));
     }
     if (!scope) return entry.target.snapshot();
     const nodes = await entry.target.evaluate<SerializedNode[]>(scope.bind(SNAPSHOT_COLLECT));
@@ -693,11 +694,13 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
     return text;
   }
 
-  async snapshotRegion(id: string, locator: Locator): Promise<SerializedNode[]> {
+  async snapshotRegion(id: string | undefined, locator: Locator): Promise<SerializedNode[]> {
     const entry = this.operationEntry(id);
     const scope = await guestScope(entry);
-    const source = regionSnapshotSource(locator);
+    beforeRead();
+    const source = bindFrameRead(entry, regionSnapshotSource(locator));
     const result = await entry.target.evaluate<SerializedNode[] | { readError: string }>(scope?.bind(source) ?? source);
+    beforeRead();
     await scope?.verify();
     if (!Array.isArray(result)) throw new CdpError('CDP_SNAPSHOT_REGION', result.readError);
     return result;

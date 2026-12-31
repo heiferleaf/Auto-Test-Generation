@@ -13,6 +13,7 @@ import { prepareScriptFiles } from './script-files';
 import type { AssertionContext } from '../vision/judge';
 import { currentRunTarget, enterScript, withStepAttempt, withStepTarget } from '../session/run-context';
 import { ScriptError } from '../script/validate';
+import { requiredCapabilities } from '../script/capabilities';
 import { assertionFailureLocator, snapshotFailureSubject, type FailureSubject } from './failure-context';
 
 /**
@@ -24,6 +25,13 @@ import { assertionFailureLocator, snapshotFailureSubject, type FailureSubject } 
  * 等待异步上报完成，特别是 running 事件的高亮截图必须先于目标操作。
  */
 export type StepProgress = (stepId: string, status: 'running' | 'pass' | 'fail', decision?: boolean) => unknown;
+
+/** Check before a CLI connection and again after asynchronous preparation. */
+export function assertAdapterCapabilities(adapter: CdpAdapter, script: Script): void {
+  if (typeof adapter.snapshotRegion !== 'function' && requiredCapabilities(script).includes('snapshotRegion')) {
+    throw new ScriptError('当前适配器不支持限定区域的快照，未执行脚本');
+  }
+}
 
 /**
  * 执行整个脚本：对每条顶层 step 调递归 runNode。
@@ -64,6 +72,7 @@ export async function runScriptWithFailureSubject(
   ctx?: AssertionContext | null,
 ): Promise<void> {
   return enterScript(adapter, script, fromStepId, async () => {
+    assertAdapterCapabilities(adapter, script);
     const files = await prepareScriptFiles(script, typeof adapter.selectFile === 'function');
     // 进度上报是辅助能力：订阅方回调抛错不得中断脚本执行。
     const report: StepProgress = onStep
@@ -174,6 +183,11 @@ async function selectScriptTarget(adapter: CdpAdapter, node: Step, state: Execut
   if (typeof node.target === 'string') {
     await adapter.selectTarget(node.target);
     state.explicitTargetSelected = true;
+  } else if (node.target === undefined && node.type === 'snapshot' && node.locator && isLeafStep(node) && !currentRunTarget(adapter)) {
+    // Cursor-only adapters do not have the executor's immutable renderer binding.
+    const main = adapter.listTargets().filter(target => target.isMain);
+    if (main.length !== 1) throw new Error('无法确认区域快照的默认界面');
+    await adapter.selectTarget(main[0].id);
   } else if (node.target === undefined && !isLeafStep(node) && state.explicitTargetSelected && !currentRunTarget(adapter)) {
     // A legacy adapter with just a mutable cursor cannot recover the original page.
     throw new Error('当前适配器无法确认组的默认界面，不能沿用上一个显式目标');

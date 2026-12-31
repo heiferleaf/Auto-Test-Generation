@@ -6,7 +6,7 @@ import type { OptionsRequest, OptionsPage } from '../cdp/option-observation';
 import type { TextRequest, TextObservation } from '../cdp/text-observation';
 import type { Script, Locator } from '../types/step';
 import { isLeafStep } from '../types/step';
-import { requiredCapabilities } from '../script/capabilities';
+import { requiredCapabilities, supportsScript } from '../script/capabilities';
 import { interruptedRecording, isIncompleteRecording } from '../session/recording-status';
 import type { RunExport } from '../session/run-export';
 import type { InteractionEvent } from '../recorder/recorder';
@@ -242,8 +242,7 @@ export class WorkbenchAdapter implements CdpAdapter, VisualCapable {
       if (error instanceof RpcTransportError) throw new Error('工作台连接中断或超时，未发送脚本', { cause: error });
       throw new Error(unsupported, { cause: error });
     }
-    if (!Array.isArray(advertised) || !advertised.every(value => typeof value === 'string')
-        || !required.every(key => advertised.includes(key))) throw new Error(unsupported);
+    if (!supportsScript(advertised, required)) throw new Error(unsupported);
     return client;
   }
 

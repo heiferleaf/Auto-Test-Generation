@@ -7,6 +7,7 @@ import type { Step, Locator, StepType } from '../types/step';
 import { DEFAULT_WAIT_UNTIL_TIMEOUT_MS } from '../types/step';
 import { runAssertion } from './assert';
 import { pollObservation } from '../util/observation';
+import { stepTargetVerifier } from '../session/run-context';
 import type { AssertionContext } from '../vision/judge';
 
 // 执行宿主提供判定器和预检过的本步文件。它们不写回脚本。
@@ -49,8 +50,23 @@ export const actionHandlers: Record<Exclude<StepType, 'assert'>, ActionHandler> 
     // The renderer owner knows which request can mutate the app after lookup.
     await adapter.eval(step.params?.code ?? '', 'action');
   },
-  snapshot: async (adapter) => {
-    await adapter.snapshot();
+  snapshot: async (adapter, step) => {
+    const verify = stepTargetVerifier(adapter);
+    if (step.locator === undefined) await adapter.snapshot();
+    else {
+      if (!adapter.snapshotRegion) throw new Error('当前适配器不支持限定区域的快照');
+      const target = typeof step.target === 'string' ? step.target : undefined;
+      const locator = step.locator;
+      const read = adapter.snapshotRegion.bind(adapter);
+      // Reuse the observation deadline. One reply is final, even for an empty region.
+      await pollObservation(5000, async () => {
+        const nodes = await read(target, locator);
+        if (!Array.isArray(nodes)) throw new Error('限定区域的控件清单无效');
+        return { passed: true };
+      }, (_, _reason, cause) => new Error('读取区域控件清单超时', { cause }));
+    }
+    // A frame can stay attached and display the same controls for another record.
+    if (verify) await verify();
   },
   // A missing condition is an unfinished draft, never a successful timed wait.
   waitUntil: async (adapter, step, ctx) => {

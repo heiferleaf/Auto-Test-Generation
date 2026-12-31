@@ -291,7 +291,10 @@ export function validateExecutionFields(script: Script, fromStepId?: string): vo
         case 'waitUntil': runnableAssertion(p?.assertion, `${path}.params.assertion`, s.id); break;
         case 'assert': runnableAssertion(s.expect ?? p?.assertion, `${path}.assertion`, s.id); break;
         case 'eval': if (!nonempty(p?.code)) fail(`${path}.params.code`, '缺少执行代码', s.id); break;
-        case 'snapshot': break;
+        case 'snapshot':
+          if (p && Object.hasOwn(p, 'locator')) fail(`${path}.params.locator`, '请把定位移到步骤的 locator 字段，与 params 并列', s.id);
+          if (s.locator !== undefined && !validTextLocator(s.locator)) fail(`${path}.locator`, '快照区域定位条件无效', s.id);
+          break;
         case 'repeat': fail(path, 'repeat 必须是 while 控制组', s.id);
         default: { const neverType: never = s.type; throw new Error(`未处理步骤 ${neverType}`); }
       }

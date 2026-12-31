@@ -63,6 +63,7 @@ const SCRIPT_JSON_RULES =
   + matchingHelp('locator')
   + `唯一主界面可省略 target。点击后新建的同源详情子页可用 target:{frameText:"订单 A17"}，填 page.read_text 中持续可见的唯一业务整行，条件和动作分别指定。首次等 5 秒，target 内可加 timeoutMs。`
   + `输入值用 fill，勾选用 click，原生下拉先用 page.read_options，select 步骤的 params.value 填实际值或 params.optionText 填唯一显示标签，等待用 wait/waitUntil。`
+  + `snapshot 步骤只确认能读取控件清单，限定区域用步骤的 locator。空清单也能成功。核对业务结果要用 assert、expect 或 waitUntil。`
   + `选择组用 control.kind="if" 和 control.condition，步骤的 children[0] 对应真，children[1] 对应假，可省略假分支。多步用 sequence 组。不要另写 thenChildren 或 elseChildren。`
   + `选择文件用 selectFile，定位唯一的 input[type=file]，params.files 填 ATG_TEST_FILE_ROOT 下的相对路径数组。另行检查软件内结果。`;
 

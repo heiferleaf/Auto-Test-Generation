@@ -4,7 +4,7 @@
 import type { CdpAdapter, ConnectOptions } from './cdp/contracts';
 import type { Script } from './types/step';
 import type { AssertionContext } from './vision/judge';
-import { runScriptWithFailureSubject, type StepProgress } from './executor/executor';
+import { assertAdapterCapabilities, runScriptWithFailureSubject, type StepProgress } from './executor/executor';
 import { SessionBusyError } from './session/activity';
 import { delegateRun, enterScript } from './session/run-context';
 import { formatExecutionError } from './executor/error-report';
@@ -47,5 +47,8 @@ export async function runCli(opts: RunCliOpts): Promise<CliResult> {
       const stepId = (err as { stepId?: string }).stepId;
       return retainFailureSubject({ ok: false, failedStepId: stepId ?? undefined, error: formatExecutionError(err) }, failureSubject);
     }
-  }, () => adapter.connect(connectOpts));
+  }, () => {
+    assertAdapterCapabilities(adapter, script);
+    return adapter.connect(connectOpts);
+  });
 }

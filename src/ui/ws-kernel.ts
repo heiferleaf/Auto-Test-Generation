@@ -13,6 +13,7 @@ import type { RecordingCoverage } from '../recorder/coverage';
 import { RpcClient, type RpcOptions } from '../transport/rpc-client';
 import { readSessionUpdate, type SessionCursor, type SessionSnapshot } from '../session/shared-state';
 import { WORKBENCH_MESSAGE_BYTES } from '../session/transfer-limit';
+import { requiredCapabilities, supportsScript } from '../script/capabilities';
 import { ApplicationOffline, checkService, ConnectionMismatch, reopenWorkbench, restoreWorkbench, type WorkbenchIdentity } from './workbench-reconnect';
 
 type Listener = (data: unknown) => void;
@@ -184,7 +185,15 @@ export class WsKernel implements UiKernel {
   cancelPick(): Promise<void> { return this.call('cancelPick'); }
 
   // ---- UiKernel.playback ----
-  playback(script: Script, fromStepId?: string, shotPlan?: StepShotPlan): Promise<PlaybackResult> {
+  async playback(script: Script, fromStepId?: string, shotPlan?: StepShotPlan): Promise<PlaybackResult> {
+    const required = requiredCapabilities(script);
+    if (required.length) {
+      const client = this.transport, port = this.expectedPort;
+      const advertised = await client.call<unknown>('script.capabilities', [], 3000, port).catch(() => undefined);
+      if (this.transport !== client || this.expectedPort !== port || !supportsScript(advertised, required)) {
+        throw new Error(`当前工作台无法确认脚本所需的能力（${required.join('、')}），请更新并重新连接。未发送脚本`);
+      }
+    }
     const args: unknown[] = [script, fromStepId, shotPlan];
     // 不传尾部 undefined 参数：JSON.stringify 会把它变 null，使桥端默认参数失效（§4.1）。
     while (args.length > 1 && args[args.length - 1] === undefined) args.pop();

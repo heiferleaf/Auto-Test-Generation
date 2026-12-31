@@ -222,7 +222,8 @@ export function attachKernelBridge(
           throw new Error('被测软件连接已变更，本次操作未执行。请重新打开正确的工作台。');
         }
         if (method === 'script.capabilities') {
-          const features = SCRIPT_CAPABILITIES.filter(feature => feature !== 'readExpression' || typeof adapter.readExpression === 'function');
+          const features = SCRIPT_CAPABILITIES.filter(feature =>
+            feature === 'groupExpectation' || typeof adapter[feature] === 'function');
           send({ id: req.id, ok: true, result: features });
           return;
         }

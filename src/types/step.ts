@@ -202,9 +202,9 @@ export function needsOriginalScene(step: Step): boolean {
 export function hasShotTarget(step: Step): boolean {
   if (!isLeafStep(step)) return false;
   switch (step.type) {
-    case 'wait': case 'eval': case 'snapshot': case 'repeat':
+    case 'wait': case 'eval': case 'repeat':
       return false;
-    case 'click': case 'fill': case 'select': case 'selectFile': case 'hover': case 'assert': case 'waitUntil': {
+    case 'click': case 'fill': case 'select': case 'selectFile': case 'hover': case 'assert': case 'waitUntil': case 'snapshot': {
       const locator = stepLocator(step);
       return !!locator && Object.entries(locator).some(([key, value]) =>
         TEXT_CLUES.includes(key) && typeof value === 'string' && value.trim().length > 0);

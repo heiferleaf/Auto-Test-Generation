@@ -82,6 +82,8 @@
 
 叶子类型包括 `click`、`fill`、`select`、`selectFile`、`wait`、`assert`、`hover`、`eval`、`snapshot` 和 `waitUntil`。`repeat` 不能用作叶子。新稿用它表示循环组，兼容读取已有顺序组或选择组使用这种类型的脚本。控制方式由 `control.kind` 决定。
 
+`snapshot` 叶子在本步绑定的界面读取控件清单。步骤上的 `locator` 可把范围限制为唯一可见区域，省略时读取整页。空清单也能成功。清单不写入回执或脚本，工作台保存的步骤图仍为整个界面。核对业务结果应写 `expect`、`assert` 或 `waitUntil`。带范围的脚本需服务声明支持 `snapshotRegion`，旧稿若曾误填定位需移除或修正。
+
 `selectFile` 使用 `params.files` 保存相对引用。执行宿主先打开整稿涉及的每个测试文件，确认可读后释放句柄，再按业务顺序选择文件。派发回执缺失时停止后续步骤，本轮状态为 `unknown`。详见[文件选择与结果核对](electron-coverage-and-replay.md#510-通过业务附件检验操作覆盖)。
 
 定位 `Locator` 优先用 `role`、`name`、`text` 和 `testId` 区分对象。指定 CSS 或 XPath 时，多个结构范围取交集，即使只命中一个节点也须核对附带的业务线索。主页面、同源子页和独立内嵌页均遵守该约束。悬停、聚焦或输入前回调使原对象被替换、改名、失去可操作性或变得不唯一时，停止后续操作。允许向可确认归属的唯一隐藏文件控件交接文件，宿主仍须可用。

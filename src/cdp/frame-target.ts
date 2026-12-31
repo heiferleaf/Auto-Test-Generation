@@ -7,7 +7,7 @@ import type { TargetEntry } from './targets';
 
 /** Inspect the visible child documents in one renderer turn. A title, frame index or
  * staggered observations from different renderers cannot establish uniqueness. */
-function findFrameSource(line: string): string {
+function findFrameSource(line: string, fromChild = false): string {
   return `(() => {
     const marker = ${JSON.stringify(line)};
     let found = null;
@@ -28,7 +28,7 @@ function findFrameSource(line: string): string {
       }
       return true;
     }
-    const roots = [document];
+    const roots = [${fromChild ? 'window.top.document' : 'document'}];
     while (roots.length) {
       const root = roots.pop();
       for (const node of root.querySelectorAll('*')) {
@@ -44,6 +44,18 @@ function findFrameSource(line: string): string {
       }
     }
     return found;
+  })()`;
+}
+
+/** A list can switch records and switch back between two CDP replies.
+ * Verify the unique visible business line in the same JS turn as the read. */
+export function bindFrameRead(entry: TargetEntry, source: string): string {
+  if (!entry.frameText) return source;
+  return `(() => {
+    if (${findFrameSource(entry.frameText, true)} !== document) {
+      throw new Error('CDP_FRAME_CHANGED: 读取时的详情子页与原业务标识不符');
+    }
+    return (${source});
   })()`;
 }
 
@@ -89,7 +101,7 @@ async function probe(page: Page, source: string, line: string, deadline: number,
         !await owner.evaluate((el, original) => (el as HTMLIFrameElement).contentDocument === original, doc)) {
       throw changed();
     }
-    return { entry: embeddedFrameEntry(frame, line), document: doc };
+    return { entry: { ...embeddedFrameEntry(frame, line), frameText: line }, document: doc };
   }
 
   let timer: ReturnType<typeof setTimeout> | undefined;

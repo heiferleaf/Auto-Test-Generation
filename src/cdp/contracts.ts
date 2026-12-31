@@ -138,8 +138,8 @@ export interface CdpAdapter {
   snapshot(): Promise<SerializedNode[]>;
   /** Remote adapters select and capture on the process that owns the renderer. */
   snapshotTarget?(id: string): Promise<SerializedNode[]>;
-  /** Resolve one visible subtree without selecting the renderer or exporting adjacent controls. */
-  snapshotRegion?(targetId: string, locator: Locator): Promise<SerializedNode[]>;
+  /** Use the physical step binding when the executor omits an ID. Public reads always supply an ID. */
+  snapshotRegion?(targetId: string | undefined, locator: Locator): Promise<SerializedNode[]>;
   /** Read a single explicit renderer without changing the cursor used by other clients. */
   readText?(request: TextRequest): Promise<TextObservation>;
   restoreWindow?(request: RestoreWindowRequest): Promise<WindowState>;
