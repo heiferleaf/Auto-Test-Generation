@@ -1,4 +1,3 @@
-import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
@@ -117,18 +116,54 @@ describe('真实适配器等待正文时的传输边界', () => {
     });
   });
 
-  it('page.wait 匹配回包迟到应说明超出时限，不能误报文字从未出现', async () => {
-    const wait = (durationMs: number) => client.callTool({ name: 'page.wait', arguments: { text: receipt, durationMs } });
+  it.each([
+    { timely: true, label: '在时限内返回应成功' },
+    { timely: false, label: '迟到应说明超出时限，不能误报文字从未出现' },
+  ])('page.wait 匹配回包$label', async ({ timely }) => {
+    const wait = (durationMs: number, text = receipt) => client.callTool({ name: 'page.wait', arguments: { text, durationMs } });
     const expected = await matchedReading(() => wait(0), 'page.wait', { ok: true });
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
     const slow = interceptOnce(expected, async reading => {
-      await delay(120);
+      await gate;
       return reading;
     });
-    const reply = await wait(30);
-    expect(slow).toHaveBeenCalledOnce();
-    const reason = expectReadFailure(reply);
-    expect(reason).toMatch(/迟到|过晚|太晚|晚于|超出时限|时限(?:以)?外|(?:截止|期限|时限|超时).{0,6}后|too late|after (?:the )?deadline/i);
-    expect(reason).not.toMatch(/未出现|从未|没有出现|never appeared/i);
+    vi.useFakeTimers({ now: 0, toFake: ['Date', 'performance', 'hrtime', 'setTimeout', 'clearTimeout'] });
+    try {
+      const returned = vi.fn();
+      const request = wait(30);
+      void request.then(returned, returned);
+      await vi.advanceTimersByTimeAsync(29);
+      expect(slow).toHaveBeenCalledOnce();
+      expect(returned).not.toHaveBeenCalled();
+      // Keep the matching reply in transit until after checking the deadline failure.
+      if (timely) release();
+      await vi.advanceTimersByTimeAsync(timely ? 0 : 1);
+      expect(returned).toHaveBeenCalledOnce();
+      const reply = await request;
+      if (timely) {
+        expect(reply.isError, replyText(reply)).not.toBe(true);
+        expect(JSON.parse(replyText(reply))).toMatchObject({ ok: true });
+        return;
+      }
+      const reason = expectReadFailure(reply);
+      expect(reason).toMatch(/超时|时限|期限|timed?\s*out|deadline/i);
+      expect(reason).toMatch(/读取|读到|读出|检查|查询|结果|回包|回执|响应|read|result|response/i);
+      expect(reason).toMatch(/未能|未在|未及时|未按时|未返回|未收到|未取得|未确认|未响应|未知|不确定|没有|无法|迟到|过晚|太晚|晚于|超出时限|时限(?:以)?外|(?:截止|期限|时限|超时).{0,6}后|too late|after (?:the )?deadline|not received|unknown/i);
+      expect(reason).not.toMatch(/未出现|从未|没有出现|不存在|未找到|未匹配|未包含|不包含|never appeared|not found/i);
+      await vi.advanceTimersByTimeAsync(1); // Release the reply strictly after the deadline.
+    } finally {
+      release();
+      try { await vi.advanceTimersByTimeAsync(0); }
+      finally { vi.useRealTimers(); }
+    }
+    // The late match for A17 must not satisfy a new check after the page has changed.
+    const nextReceipt = '订单 B18 已受理';
+    resultArea.textContent = nextReceipt;
+    expect(expectReadFailure(await wait(0))).toMatch(/超时|timed?\s*out/i);
+    const fresh = await wait(0, nextReceipt);
+    expect(fresh.isError, replyText(fresh)).not.toBe(true);
+    expect(JSON.parse(replyText(fresh))).toMatchObject({ ok: true });
   });
 });
 
