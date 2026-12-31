@@ -244,7 +244,7 @@ npm.cmd run test:desktop -- test/desktop-start-visibility.electron.test.ts test/
 - `test/recording-confirmation.test.ts` 把页面注入、启用、失去响应、停止和统计拆开核对。正常尾批及停录期间才返回的增量都必须按序交付。拒绝、无效字段、部分损坏、租约过期不能交完整稿。统计丢失与真实空数组有正向对照。
 - `test/recording-departed-host.test.ts` 核对独立窗口关闭时未交付的最后一次输入。`test/recording-stop-archive.test.ts` 用独立会话和实际 WS 消息核对完整稿、下一次收尾失败、空闲再读和新稿替换。分别考察明确失败和丢失回执。另用长会话核对归档替换、数量和首尾次序。这是内存归档检查，不能证明传输层可处理任意长度的消息。
 - 设 `RECORD_STOP_LIVE=1` 并指定本机 `ATG_CHROME_PATH`。用 `test/recording-navigation.browser.test.ts` 区分锚点、同文档路由与替换主文档的提交。搭配 `test/recording-connection-loss.browser.test.ts` 检查半开连接、冻结恢复和重新连接。
-- 多窗口录制用真实 DOM 事件，分别延迟读取和回执。核对穿插点击、慢速填写、实时推送、停录回收与断线时已收到的历史。
+- [多窗口录制](../../test/independent-record-stop-order.test.ts)用真实 DOM 事件，分别延迟读取和回执。控制端和两个页面使用同一时间基准，核对一秒后各自的墙钟和事件时间。扣住一次增量读取，确认其他窗口仍可交付，同一窗口在途请求最多一个。对照停录与实时交付的顺序、最后输入不失焦立即停录、断线后新一轮不受旧响应影响。
 - 在工作台经运行按钮检查等待中、已通过和未执行的空配图文案。分支组的状态不得出现在未选子卡中。
 - 占用端口或发送非法端口，检查启动、连接和停止次数。用两个不同的浏览器端点模拟端口易主，确认关闭只到已验证的进程。跨平台启动替身提前退出或仅暴露后台任务时应拒绝接入。
 

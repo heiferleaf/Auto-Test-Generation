@@ -14,6 +14,7 @@ async function recordWindows(
   onEvent?: (event: InteractionEvent) => void,
   evaluate?: (id: string, read: (renderer?: TestDom['window']) => unknown, source: string, renderer: TestDom['window']) => Promise<unknown>,
   ids = ['open', 'submit'],
+  beforeConnect?: (windows: TestDom['window'][]) => void,
 ) {
   // Run actual DOM listeners. The transport can delay either renderer execution or delivery of its response.
   const windows = ids.map(id => new JSDOM(
@@ -30,8 +31,10 @@ async function recordWindows(
     evaluate: async (expression: string) => {
       const read = (renderer = windows[index]) => renderer.eval(expression);
       const result = evaluate ? await evaluate(id, read, expression, windows[index]) : read();
-      if (Array.isArray(result) && result.length) await onDrain(id);
-      if (Array.isArray(result) && result.some(event => event?.type === 'click')) clickReplies.push(id);
+      if (Array.isArray(result) && result.length) {
+        await onDrain(id);
+        for (const event of result) if (event?.type === 'click') clickReplies.push(id);
+      }
       return result;
     },
   }));
@@ -52,9 +55,13 @@ async function recordWindows(
   )));
   const adapter = new PlaywrightCdpAdapter();
   onTestFinished(async () => {
-    await adapter.disconnect();
-    for (const win of windows) win.close();
+    try {
+      await adapter.disconnect();
+    } finally {
+      for (const win of windows) win.close();
+    }
   });
+  beforeConnect?.(windows);
   await adapter.connect({ port: 9222 });
   expect(adapter.listTargets().map(t => t.id)).toEqual(ids);
   await adapter.startRecording(onEvent);
@@ -241,8 +248,27 @@ it('retains a returned window batch when the connection drops during stop', asyn
   }
 });
 
+function useRecordingClock(windows: TestDom['window'][]) {
+  // 只推进定时器时，多轮读取可能全落在点击同一毫秒内。各页面保留自己的时间原点，
+  // 让事件时间、读取截止时间和断线期限都跟随控制端，并保证开始时 performance.now() 非负。
+  const clocks = [performance, ...windows.map(win => win.performance)];
+  vi.useFakeTimers({
+    now: Math.ceil(Math.max(Date.now(), ...clocks.map(clock => clock.timeOrigin))),
+    toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'],
+  });
+  for (const win of windows) {
+    if (win.Date !== Date) vi.spyOn(win.Date, 'now').mockImplementation(() => Date.now());
+  }
+  for (const clock of clocks) {
+    vi.spyOn(clock, 'now').mockImplementation(() => Date.now() - clock.timeOrigin);
+  }
+}
+
+function isIncrementalRead(source: string, renderer: TestDom['window']): boolean {
+  return source.includes('/*atg-record-drain*/') && renderer.eval('window.__recActive === true');
+}
+
 it('窗口增量读取超时后不叠加在途请求，其他窗口仍可交付，停录报告缺口并释放占用', async () => {
-  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
   let release!: () => void;
   const held = new Promise<void>(resolve => { release = resolve; });
   let polling = false, pending = 0, peak = 0;
@@ -251,10 +277,10 @@ it('窗口增量读取超时后不叠加在途请求，其他窗口仍可交付�
   try {
     const { adapter, click, typeNote, windows } = await recordWindows(async () => {}, event => live.push(event),
       async (id, read, source, renderer) => {
-        const active = polling && id === 'submit' && renderer.eval('window.__recActive === true');
+        const active = polling && id === 'submit' && isIncrementalRead(source, renderer);
         const result = read();
         // 停录请求发出后仍需检查增量读取，直到该页实际停用。停用后的末批排空不算轮询。
-        if (active && source.includes('/*atg-record-drain*/')) {
+        if (active) {
           // 截止时间与点击同毫秒时可能先收到空批。扣住首次点击后，后续空批也计入在途请求。
           if (firstBatch === undefined) {
             if (!Array.isArray(result) || !result.some(event => event?.type === 'click')) return result;
@@ -264,10 +290,15 @@ it('窗口增量读取超时后不叠加在途请求，其他窗口仍可交付�
           try { await held; } finally { pending--; }
         }
         return result;
-      });
+      }, undefined, useRecordingClock);
     polling = true;
+    const clickedAt = Date.now();
     click('submit');
     await vi.advanceTimersByTimeAsync(1000);
+    for (const { Date: date, performance: clock } of [globalThis, ...windows]) {
+      expect(date.now()).toBe(clickedAt + 1000);
+      expect(clock.timeOrigin + clock.now()).toBe(clickedAt + 1000);
+    }
     expect(pending).toBe(1);
     expect(firstBatch).toMatchObject([{ type: 'click', locator: { name: 'submit' } }]);
     // 跨过多轮读取期限后才在正常窗口点击，防止只交付最早一轮就通过。
@@ -311,39 +342,74 @@ it('窗口增量读取超时后不叠加在途请求，其他窗口仍可交付�
 it.each(['stop', 'live'])('keeps click order across staggered window reads during %s', async mode => {
   let armed = false;
   let openReadEmpty = false;
-  let submitWaiting = false;
+  let submitPending = 0;
+  const heldReplies: unknown[] = [];
   let release!: () => void;
   const busy = new Promise<void>(resolve => { release = resolve; });
   const live: InteractionEvent[] = [];
-  const { adapter, click } = await recordWindows(async () => {}, event => live.push(event), async (id, read) => {
-    if (!armed) return read();
-    if (id === 'submit') {
-      submitWaiting = true;
-      await busy;
-      return read();
-    }
-    const batch = read();
-    if (Array.isArray(batch) && batch.length === 0) openReadEmpty = true;
-    return batch;
-  });
-  armed = true;
   try {
-    await vi.waitFor(() => expect(openReadEmpty && submitWaiting).toBe(true), { timeout: 2500 });
-    // Only submit can still see its click in this poll. The earlier open click must wait for the next poll.
+    const { adapter, click, clickReplies } = await recordWindows(async () => {}, event => live.push(event),
+      async (id, read, source, renderer) => {
+        if (!armed || !isIncrementalRead(source, renderer)) return read();
+        if (id === 'submit') {
+          submitPending++;
+          try {
+            await busy;
+            const batch = read();
+            heldReplies.push(structuredClone(batch));
+            return batch;
+          } finally { submitPending--; }
+        }
+        const batch = read();
+        if (Array.isArray(batch) && batch.length === 0) openReadEmpty = true;
+        return batch;
+      }, undefined, useRecordingClock);
+    armed = true;
+    await vi.waitFor(() => expect(openReadEmpty && submitPending === 1).toBe(true), { timeout: 2500 });
+    // open 已空读，submit 的同轮读取仍未在页面执行。点击顺序不能由回执先后决定。
     click('open');
-    await delay(8);
+    await vi.advanceTimersByTimeAsync(8);
     click('submit');
+    expect(submitPending).toBe(1);
+    expect(heldReplies).toEqual([]);
+    expect(clickReplies).toEqual([]);
+    armed = false;
+    release();
+
+    if (mode === 'live') await vi.waitFor(() => expect(live).toHaveLength(2), { timeout: 2500 });
+    else await vi.advanceTimersByTimeAsync(30);
+    expect(submitPending).toBe(0);
+    expect(heldReplies).toHaveLength(1);
+    // 截止时间若早于点击，被扣住的那一批可为空。两个页面最终须各返回一次点击。
+    const [batch] = heldReplies;
+    expect(Array.isArray(batch)).toBe(true);
+    if (Array.isArray(batch) && batch.length) {
+      expect(batch).toMatchObject([{ type: 'click', locator: { name: 'submit' } }]);
+    }
+    const history = await adapter.stopRecording();
+    expect([...clickReplies].sort()).toEqual(['open', 'submit']);
+    const actions = (events: InteractionEvent[]) => events.map(e => [e.target, e.type, e.locator?.name]);
+    const expected = [['open', 'click', 'open'], ['submit', 'click', 'submit']];
+    if (mode === 'live') expect(actions(live)).toEqual(expected);
+    expect(actions(history)).toEqual(expected);
   } finally {
     armed = false;
     release();
+    vi.useRealTimers();
   }
-  if (mode === 'live') await vi.waitFor(() => expect(live).toHaveLength(2), { timeout: 2500 });
-  else await delay(30);
+});
+
+it('输入框仍聚焦时立即停录，最后一次编辑只交付一次', async () => {
+  const { adapter, typeNote, windows: [page] } = await recordWindows(async () => {}, undefined, undefined, ['open']);
+  const input = page.document.querySelector('input')!;
+  typeNote('open', 'dra', false);
+  typeNote('open', 'draft', false);
+  expect(page.document.activeElement).toBe(input);
   const history = await adapter.stopRecording();
-  const actions = (events: InteractionEvent[]) => events.map(e => [e.target, e.type, e.locator?.name]);
-  const expected = [['open', 'click', 'open'], ['submit', 'click', 'submit']];
-  if (mode === 'live') expect(actions(live)).toEqual(expected);
-  expect(actions(history)).toEqual(expected);
+  expect(history).toMatchObject([{ target: 'open', type: 'fill', locator: { name: 'Note' }, params: { value: 'draft' } }]);
+  expect(adapter.lastRecordingCoverage()).toMatchObject({ total: 1, emitted: 1, dropped: 0 });
+  expect(adapter.recordingIssue()).toBeUndefined();
+  expect(page.eval('window.__recActive === true')).toBe(false);
 });
 
 it('counts one final fill for slow typing in a single window without a live listener', async () => {
