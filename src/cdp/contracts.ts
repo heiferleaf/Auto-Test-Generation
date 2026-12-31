@@ -124,7 +124,7 @@ export interface CdpAdapter {
   getConnectionState?(): CdpConnectionState;
   onConnectionChanged?(listener: (state: CdpConnectionState) => void): () => void;
   listTargets(): TargetInfo[];
-  selectTarget(id: string): void;
+  selectTarget(id: string): void | Promise<void>;
   click(loc: Locator): Promise<void>;
   fill(loc: Locator, value: string): Promise<void>;
   select(loc: Locator, option: string, options?: SelectOptions): Promise<void>;

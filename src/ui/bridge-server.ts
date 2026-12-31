@@ -27,6 +27,7 @@ import { assertConnectionStable } from '../session/activity';
 import { assertResume } from '../session/connection-resume';
 import { exportRun } from '../session/run-export';
 import { RecordingBridge } from './recording-bridge';
+import { PickBridge } from './pick-bridge';
 import type { KernelAdapter, RunSceneOptions } from '../session/kernel-adapter';
 
 type RpcReq = { id: number; method: keyof UiKernel | 'loadScript' | 'previewScript' | 'exportRun' | 'script.capabilities' | 'session.state' | 'refreshTargets' | 'snapshotTarget' | 'readText' | 'readOptions' | 'restoreWindow' | 'playbackTrace'; args: unknown[]; expectedPort?: number };
@@ -129,8 +130,6 @@ export function attachKernelBridge(
   const previews = new Map<string, string>();
 
   const wss = new WebSocketServer({ noServer: true });
-  let pickingOwner: WebSocket | undefined;
-  let captureEpoch = 0;
 
   /** 向所有已连接客户端广播服务端事件（录制增量 / 运行进度）。 */
   const pushEvent = (event: string, data: unknown, only?: WebSocket, except?: WebSocket) => {
@@ -155,8 +154,7 @@ export function attachKernelBridge(
     if (event === 'session-state' && (data as { connected?: boolean }).connected === false) {
       // The adapter has ended capture on CDP loss; retired clients no longer own a later session.
       recording.disconnected();
-      pickingOwner = undefined;
-      captureEpoch += 1;
+      picking.disconnected();
     }
     // Do not serialize a whole image history when the only listener is an MCP client.
     let full: string | undefined, compact: string | undefined;
@@ -176,6 +174,7 @@ export function attachKernelBridge(
   previous = session.state.connected ? session.state.connectedPort : false;
   previousPort = session.state.connectedPort;
   const recording = new RecordingBridge(session, pushEvent);
+  const picking = new PickBridge(session, pushEvent);
 
   server.on('upgrade', (req: IncomingMessage, socket, head) => {
     if (req.url === '/kernel-ws') {
@@ -197,10 +196,7 @@ export function attachKernelBridge(
     ws.on('error', () => { /* 单连接错误不应影响 server 进程 */ });
     ws.on('close', () => {
       clients.delete(ws);
-      if (pickingOwner === ws) {
-        captureEpoch += 1;
-        pickingOwner = undefined; adapter.cancelPick(); session.state.mode = 'idle'; session.publish();
-      }
+      picking.left(ws);
       recording.left(ws);
     });
     ws.on('message', async (raw: Buffer) => {
@@ -297,43 +293,12 @@ export function attachKernelBridge(
           return;
         }
         if (method === 'startPick') {
-          const epoch = ++captureEpoch;
-          let finished = false;
-          // 点选子模式（spec §2.3）：命中后把完整 locator 经 'pick' 事件推给浏览器端，
-          // 由 UiShell 写回当前编辑步骤的 assertion.locator / control.condition.locator。
-          const ready = adapter.startPick((locator, targetId) => {
-            if (epoch !== captureEpoch) return;
-            finished = true; captureEpoch += 1;
-            pickingOwner = undefined; session.state.mode = 'idle'; pushEvent('pick', { locator, targetId }); session.publish();
-          }, () => {
-            if (epoch !== captureEpoch) return;
-            captureEpoch += 1;
-            pickingOwner = undefined;
-            session.state.mode = 'idle';
-            session.publish();
-          });
-          if (!finished) { pickingOwner = ws; session.state.mode = 'picking'; }
-          try {
-            await ready;
-          } catch (error) {
-            if (epoch === captureEpoch) {
-              captureEpoch += 1;
-              pickingOwner = undefined;
-              session.state.mode = 'idle';
-              session.publish();
-            }
-            throw error;
-          }
-          if (!finished && epoch !== captureEpoch) throw new Error('点选准备期间会话已结束');
-          session.publish();
+          await picking.start(ws);
           send({ id: req.id, ok: true, result: undefined });
           return;
         }
         if (method === 'cancelPick') {
-          if (session.state.mode === 'picking') captureEpoch += 1;
-          await adapter.cancelPick();
-          pickingOwner = undefined;
-          if (session.state.mode === 'picking') session.state.mode = 'idle'; session.publish();
+          await picking.cancel(ws);
           send({ id: req.id, ok: true, result: undefined });
           return;
         }

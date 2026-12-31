@@ -1,7 +1,7 @@
 import type { SharedRun } from '../session/shared-state';
 
 /** Disabling a focused text field blurs it in Chromium. A probe still locks edits and Save. */
-export function syncActivityFields(mount: HTMLElement, locked: boolean, recording: boolean, probing: boolean): void {
+export function syncActivityFields(mount: HTMLElement, locked: boolean, targetLocked: boolean, probing: boolean): void {
   const fields = mount.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>(
     '[data-edit-field], [data-import-file], [data-target-select]',
   );
@@ -10,7 +10,7 @@ export function syncActivityFields(mount: HTMLElement, locked: boolean, recordin
       field.readOnly = locked && probing;
       field.disabled = locked && !probing;
     } else {
-      field.disabled = locked || (field.hasAttribute('data-target-select') && recording);
+      field.disabled = locked || (field.hasAttribute('data-target-select') && targetLocked);
     }
   }
 }

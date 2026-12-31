@@ -455,6 +455,7 @@ export class UiShell {
   private recorder = new Recorder();
   /** 当前选中的目标（窗口/webview）；缺省=主目标。 */
   private currentTargetId?: string;
+  private targetSelection = 0;
   /** 截图流定时器句柄（Node 用 Timeout，浏览器用 number；用 any 兼容二者）。 */
   private frameTimer: any = undefined;
   /** 步骤列表容器缓存（增量 append 用，避免录制高频全量重渲染）。 */
@@ -523,8 +524,9 @@ export class UiShell {
   // ---- 嵌入式点选录制（spec §2.3）----
   /** 当前是否处于点选态（waitUntil/assert/选择组条件共用一套）。 */
   private pickMode = false;
+  private cancellingPick = false;
   /** 点选回写目标：哪个步骤的哪个 locator 字段。 */
-  private pickTarget?: { stepId: string; field: 'assertion-locator' | 'condition-locator'; ready: boolean };
+  private pickTarget?: { stepId: string; field: 'assertion-locator' | 'condition-locator'; ready: boolean; observed: boolean };
   /** 'pick' 事件回调：把靶机点到的完整 locator 写回当前编辑步骤。 */
   private onPick = (data: unknown): void => {
     // 跨 WS 边界兜底：不依赖解构默认值，显式 ?? {}（§4.1）。
@@ -835,17 +837,16 @@ export class UiShell {
   /** End local capture without discarding its received draft or requesting another remote action. */
   private endDisconnectedCapture(): boolean {
     const wasRecording = this.recording || this.recordingStopping;
-    if (!wasRecording && !this.pickMode) return false;
+    if (!wasRecording && !this.pickMode && !this.cancellingPick) return false;
+    this.cancellingPick = false;
     this.captureGeneration += 1;
     this.recording = false;
     this.recordingStopping = false;
     this.recordingStart = undefined;
     this.pendingRecording = undefined;
     this.recordedHistory = [];
-    this.pickMode = false;
-    this.pickTarget = undefined;
+    this.stopListeningForPick();
     this.kernel.off?.('recording', this.onRecordingPush);
-    this.kernel.off?.('pick', this.onPick);
     this.bannerDemo = false;
     this.bannerText = wasRecording
       ? '调试连接已断开，录制已停止。已保留收到的步骤；尾部未取回，录制可能不完整，请核对后再运行。'
@@ -870,6 +871,7 @@ export class UiShell {
     this.kernel.off?.('recording-preview', this.onRecordingPreview);
     const run = this.sharedSnapshot?.run;
     const awaitingResult = run?.kind === 'script' && run.status === 'running';
+    this.targetSelection++;
     this.connected = false;
     this.externalMode = 'idle';
     this.cancelPendingShots();
@@ -952,9 +954,11 @@ export class UiShell {
       return;
     }
     const previousRun = this.sharedSnapshot?.run;
-    const wasPicking = this.sharedSnapshot?.mode === 'picking';
     this.sharedSnapshot = snapshot;
-    if (this.connected && !snapshot.connected) this.cancelPendingShots();
+    if (this.connected && !snapshot.connected) {
+      this.targetSelection++;
+      this.cancelPendingShots();
+    }
     this.connected = snapshot.connected;
     if (snapshot.connected && snapshot.connectedPort) this.lastPort = snapshot.connectedPort;
     if (update.scriptUnchanged) {
@@ -967,10 +971,13 @@ export class UiShell {
       this.externalMode = snapshot.mode;
       this.syncActivityControls(); return;
     }
-    if (wasPicking && this.pickMode && snapshot.mode === 'idle') {
+    if (this.pickTarget?.observed && snapshot.mode === 'idle') {
       // A successful pick is delivered before the idle snapshot. No hit here means capture was lost.
       this.externalMode = 'idle';
-      this.exitPickMode(false);
+      // The start request may still carry a specific installation error. Stop listening
+      // without retiring its generation until that reply or a new user request arrives.
+      this.stopListeningForPick();
+      this.render();
       this.setBanner('点选监听已结束，未修改定位。请重新点选。');
       return;
     }
@@ -1015,6 +1022,7 @@ export class UiShell {
       }
       this.syncActivityControls(); return;
     }
+    if (this.pickTarget && snapshot.mode === 'picking') this.pickTarget.observed = true;
     if (this.recording || this.pickMode || this.recordingStopping) { this.syncActivityControls(); return; }
     // 新旧由会话实际见过的运行区分。被拒绝的本地请求没有运行编号。
     const newRun = !!run && run.id !== previousRun?.id;
@@ -1096,6 +1104,9 @@ export class UiShell {
   private syncActivityControls(): void {
     this.syncConnectionHeader();
     const editingLocked = this.editingLocked;
+    // A cancellation in flight fences the next remote command. Local edits can
+    // still be saved once the pick listener has been removed.
+    const applicationLocked = editingLocked || this.cancellingPick;
     const edits = new Set(['insert', 'insert-type', 'import', 'clear', 'remove', 'save-edit', 'wrap-sequence', 'wrap-if', 'wrap-while', 'pack-choice', 'unpack', 'add-else', 'remove-else', 'add-loop-condition', 'remove-loop-condition']);
     for (const button of this.mount.querySelectorAll<HTMLButtonElement>('button[data-action]')) {
       const action = button.dataset.action;
@@ -1103,15 +1114,15 @@ export class UiShell {
         button.hidden = this.connected;
         button.disabled = this.connected || this.reconnecting || this.running;
         button.textContent = this.reconnecting ? '正在连接…' : '重新连接';
-      } else if (action === 'run-all') button.disabled = this.running || this.externalMode !== 'idle' || this.recording || this.pickMode || this.recordingStopping;
-      else if (action === 'toggle-record') button.disabled = !!this.pendingRecording || this.running || this.externalMode !== 'idle' || this.pickMode || this.recordingStopping || (!this.connected && !this.recording);
-      else if (action === 'pick') button.disabled = this.running || this.externalMode !== 'idle' || this.recording || this.recordingStopping || !this.connected || !this.kernel.startPick || !this.kernel.cancelPick;
+      } else if (action === 'run-all') button.disabled = applicationLocked || this.recording;
+      else if (action === 'toggle-record') button.disabled = !!this.pendingRecording || applicationLocked || (!this.connected && !this.recording);
+      else if (action === 'pick') button.disabled = applicationLocked || this.recording || !this.connected || !this.kernel.startPick || !this.kernel.cancelPick;
       else if (action === 'append-recording') button.disabled = editingLocked || this.recording || !this.observed.ready;
       else if (action === 'discard-recording') button.disabled = editingLocked || this.recording;
       else if (action && edits.has(action)) button.disabled = editingLocked;
     }
     const probe = this.sharedSnapshot?.run?.kind === 'probe' ? this.sharedSnapshot.run : undefined;
-    syncActivityFields(this.mount, editingLocked, this.recording, probe?.status === 'running');
+    syncActivityFields(this.mount, editingLocked, this.recording || this.cancellingPick, probe?.status === 'running');
     syncProbeNotice(this.mount, this.running || this.recoveryConflict || this.interrupted ? undefined : probe);
   }
 
@@ -1126,6 +1137,7 @@ export class UiShell {
   // ---- 连接 ----
 
   async connect(opts?: ConnectOptions): Promise<void> {
+    this.targetSelection++;
     // An explicit first destination still constrains this page if connection fails.
     // Only the server's own history can authorize an actual resume attempt.
     if (opts?.port !== undefined) this.lastPort = opts.port;
@@ -1176,6 +1188,7 @@ export class UiShell {
 
   async disconnect(): Promise<void> {
     await this.kernel.disconnect();
+    this.targetSelection++;
     this.connected = false;
     this.cancelPendingShots();
     this.syncActivityControls();
@@ -1253,7 +1266,7 @@ export class UiShell {
   };
 
   async startRecording(): Promise<void> {
-    if (this.running || this.externalMode !== 'idle' || this.pickMode) { this.setBanner('当前正在运行或点选，请结束后再录制。'); return; }
+    if (this.editingLocked || this.cancellingPick) { this.setBanner('当前正在运行或点选，请结束后再录制。'); return; }
     if (this.recording || this.recordingStopping) return;
     const generation = ++this.captureGeneration;
     // Reserve the controls, but retain a completed preview until start is confirmed.
@@ -1447,11 +1460,26 @@ export class UiShell {
     return this.kernel.listTargets();
   }
 
-  /** 选中目标（委托内核 selectTarget，并记录当前目标）。 */
-  selectTarget(id: string): void {
-    this.kernel.selectTarget(id);
-    this.currentTargetId = id;
-    this.render();
+  /** The native select changes before its event fires. Keep the confirmed value until the kernel accepts it. */
+  async selectTarget(id: string): Promise<void> {
+    if (this.cancellingPick) {
+      this.syncConnectionHeader();
+      return;
+    }
+    const request = ++this.targetSelection;
+    this.syncConnectionHeader();
+    try {
+      const confirmation = this.kernel.selectTarget(id);
+      if (confirmation) await confirmation;
+      if (request !== this.targetSelection) return;
+      this.currentTargetId = id;
+      this.syncConnectionHeader();
+      this.syncBanner();
+    } catch (error) {
+      if (request !== this.targetSelection) return;
+      this.syncConnectionHeader();
+      this.syncBanner('切换界面失败，' + (error instanceof Error ? error.message : String(error)));
+    }
   }
 
   getCurrentTarget(): string | undefined {
@@ -2083,6 +2111,7 @@ export class UiShell {
     stepId: string,
     field: 'assertion-locator' | 'condition-locator',
   ): Promise<void> {
+    if (this.pickMode || this.cancellingPick || this.externalMode !== 'idle') return;
     const original = this.findStep(stepId);
     if (!original) return;
     const base = this.editorDraft?.id === stepId ? this.editorDraft : original;
@@ -2097,7 +2126,7 @@ export class UiShell {
     if (!this.kernel.startPick || !this.kernel.cancelPick) return; // 旧内核无点选能力：兜底静默
     const generation = ++this.captureGeneration;
     this.pickMode = true;
-    this.pickTarget = { stepId, field, ready: false };
+    this.pickTarget = { stepId, field, ready: false, observed: false };
     this.kernel.on?.('pick', this.onPick);
     // 准备时允许取消。监听安装前去点击，仍可能触发软件的业务动作。
     this.render();
@@ -2108,7 +2137,7 @@ export class UiShell {
       this.render();
     } catch (e) {
       if (generation !== this.captureGeneration) return;
-      this.exitPickMode(false); // 失败：清理订阅但不再次调 cancelPick
+      if (this.pickMode) this.exitPickMode(false);
       const msg = e instanceof Error ? e.message : String(e);
       this.setBanner(`点选启动失败：${msg}`);
       return;
@@ -2131,7 +2160,7 @@ export class UiShell {
     const shared = !isLeafStep(step) && !!step.control?.condition && !!step.expect;
     if (shared && targetId && typeof step.target !== 'object' && targetId !== (step.target ?? this.uniquePageId())) {
       this.editorDraft = step;
-      this.exitPickMode();
+      this.exitPickMode(!t.observed);
       this.setBanner('进入条件和组期望共用同一界面。已保留原稿，跨界面结果请另插入独立校验步骤。');
       return;
     }
@@ -2147,20 +2176,41 @@ export class UiShell {
     // Picking edits the locator. A transient observation ID cannot replace a reusable binding.
     if (targetId && !shared && typeof step.target !== 'object') patch.target = targetId;
     this.editorDraft = { ...step, ...patch };
-    this.exitPickMode();
+    // A shared pick is single-use. Its hit already closed the remote listener.
+    this.exitPickMode(!t.observed);
     if (typeof step.target === 'object') this.setBanner('已更新定位，回放时仍按详情页业务标识查找。');
   }
 
-  /** 退出点选态：退订事件、调内核 cancelPick、清目标、重渲染。
-   * @param cancelKernel 为 false 时不调 kernel.cancelPick（用于 startPick 本身失败时清理）。 */
-  private exitPickMode(cancelKernel = true): void {
-    this.captureGeneration += 1;
-    const was = this.pickMode;
+  private stopListeningForPick(): void {
     this.pickMode = false;
     this.pickTarget = undefined;
     this.kernel.off?.('pick', this.onPick);
-    if (cancelKernel && was) void this.kernel.cancelPick?.();
+  }
+
+  private exitPickMode(cancelKernel = true): void {
+    const generation = ++this.captureGeneration;
+    const cancel = cancelKernel && this.pickMode;
+    // Even the first busy event may still be in transit. The cancellation reply
+    // separates the previous pick's queued events from the next subscription.
+    this.cancellingPick = cancel && !!this.sharedSnapshot?.connected;
+    if (cancel && this.pickTarget?.observed) this.externalMode = 'picking';
+    this.stopListeningForPick();
+    if (cancel) void this.cancelRemotePick(generation);
     this.render();
+  }
+
+  private async cancelRemotePick(generation: number): Promise<void> {
+    try {
+      await this.kernel.cancelPick?.();
+    } catch (error) {
+      if (generation !== this.captureGeneration || !this.connected) return;
+      this.setBanner('点选取消未确认，' + (error instanceof Error ? error.message : String(error)));
+    } finally {
+      if (generation === this.captureGeneration && this.cancellingPick) {
+        this.cancellingPick = false;
+        this.syncActivityControls();
+      }
+    }
   }
 
   /** 导出脚本为 JSON 文件下载。配图写进同一份 JSON 的 shots。 */
@@ -2334,7 +2384,7 @@ export class UiShell {
    * @param fromStepId 可选「从此处运行」起点（spec §2.7）：前序跳过该步之前的步骤。
    */
   async runAll(fromStepId?: string): Promise<PlaybackResult> {
-    if (this.running || this.externalMode !== 'idle' || this.recording || this.pickMode || this.recordingStopping) return { ok: false };
+    if (this.editingLocked || this.cancellingPick || this.recording) return { ok: false };
     this.running = true;
     this.requestedStart = fromStepId;
     this.cancelPendingShots();
@@ -3133,7 +3183,11 @@ export class UiShell {
     if (!brand) return;
     let targets: ReturnType<UiKernel['listTargets']> = [];
     try { if (this.connected) targets = this.listTargets() ?? []; } catch { /* unavailable until connected */ }
-    const selected = targets.find(t => t.id === this.currentTargetId) ?? targets[0];
+    const confirmed = targets.find(t => t.id === this.currentTargetId);
+    // The header may use a default label. A new assertion must never inherit a
+    // retired interface, nor pin that default as if the user had selected it.
+    if (!this.connected || (targets.length && !confirmed)) this.currentTargetId = undefined;
+    const selected = confirmed ?? targets[0];
     const title = selected?.title?.trim() || '';
     const conn = brand.querySelector<HTMLElement>('[data-conn-status]')!;
     conn.textContent = this.connected ? '已连接' : '未连接';
@@ -3155,7 +3209,7 @@ export class UiShell {
         sel.className = 'ui-shell-target-select';
         sel.dataset.action = 'select-target';
         sel.dataset.targetSelect = 'true';
-        sel.addEventListener('change', e => this.selectTarget((e.currentTarget as HTMLSelectElement).value));
+        sel.addEventListener('change', e => void this.selectTarget((e.currentTarget as HTMLSelectElement).value));
         lab.appendChild(sel);
         brand.appendChild(lab);
       }
@@ -3703,9 +3757,9 @@ export class UiShell {
           }
           this.selectForView(stepId);
         },
-        canReorder: () => !this.running && this.externalMode === 'idle' && !this.pickMode && !this.recordingStopping,
+        canReorder: () => !this.editingLocked,
         onReorder: (dragId, dropId, placement) => {
-          if (this.running || this.externalMode !== 'idle' || this.pickMode || this.recordingStopping) return;
+          if (this.editingLocked) return;
           this.script = ScriptEditor.relocate(this.script, dragId, dropId, placement);
           this.render();
         },
