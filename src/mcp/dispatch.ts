@@ -145,6 +145,9 @@ function asAssertion(args: Record<string, unknown>): Assertion {
     condition = flat;
   }
   validateRunnableAssertion(condition);
+  if (condition.kind === 'textContains' && condition.locator === undefined && !omitted(args.locator)) {
+    throw new Error('嵌套的文字检查请把范围放入 assertion.locator。检查整页时请移除外层定位');
+  }
   return condition;
 }
 

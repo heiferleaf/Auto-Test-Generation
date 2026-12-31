@@ -28,7 +28,16 @@ beforeEach(async () => {
     async click(locator: Locator) { document.querySelector<HTMLButtonElement>(locator.css!)!.click(); },
     async fill() {}, async select() {}, async hover() {}, async wait() {},
     async eval(expression: string) { reads++; return dom.window.eval(expression); },
-    async query() { return null; }, async snapshot() { return []; },
+    async query({ css }: Locator) {
+      reads++;
+      const node = css && document.querySelector(css);
+      return node ? { text: node.textContent ?? '', visible: true } : null;
+    },
+    async snapshot() { reads++; return []; },
+    async pageText(css?: string) {
+      reads++;
+      return (css ? document.querySelector(css) : document.body)?.textContent ?? null;
+    },
     async screenshot() { captures++; return readFile(redPng); },
   } satisfies CdpAdapter & { screenshot(): Promise<Buffer> };
   const server = createMcpServer({
@@ -55,9 +64,57 @@ function data(reply: Awaited<ReturnType<Client['callTool']>>) {
   return JSON.parse(text);
 }
 
+it('lists nested assertion and the optional flat fields for both observation tools', async () => {
+  const { tools } = await client.listTools();
+  for (const name of ['assert.run', 'page.waitUntil']) {
+    const schema = tools.find(tool => tool.name === name)?.inputSchema;
+    expect.soft(schema?.properties?.assertion, name).toMatchObject({ type: 'object' });
+    expect.soft(schema?.properties?.kind, name).toBeDefined();
+    expect.soft(schema?.properties?.locator, name).toBeDefined();
+    for (const field of ['assertion', 'kind', 'locator']) {
+      expect.soft(schema?.required ?? [], name).not.toContain(field);
+    }
+  }
+});
+
 describe.each([
   { tool: 'assert.run', type: 'assert' }, { tool: 'page.waitUntil', type: 'waitUntil' },
 ])('$tool respects the Script input types', ({ tool, type }) => {
+  const receipt = { kind: 'textContains', value: 'Receipt ready' };
+  const current = { css: 'output' };
+
+  it('rejects a misplaced outer locator before reading the page or querying the receipt', async () => {
+    const reply = await client.callTool({ name: tool, arguments: { assertion: receipt, locator: current, timeoutMs: 0 } });
+    expect.soft(reads).toBe(0);
+    expect.soft(captures).toBe(0);
+    expect.soft(reply.isError).toBe(true);
+    expect(JSON.stringify(reply.content)).toContain('assertion.locator');
+  });
+
+  it.each([
+    { form: 'flat', input: { ...receipt, locator: current } },
+    { form: 'nested with a redundant outer locator', input: { assertion: { ...receipt, locator: current }, locator: { css: 'p' } } },
+  ])('checks only the requested receipt for $form input', async ({ input }) => {
+    const observe = () => client.callTool({ name: tool, arguments: { ...input, timeoutMs: 0 } });
+    // Initially only the earlier receipt matches. Then only the current one does.
+    const pending = await observe();
+    expect(reads).toBeGreaterThan(0);
+    if (type === 'assert') {
+      expect(pending.isError).not.toBe(true);
+      expect(data(pending)).toMatchObject({ passed: false });
+    } else {
+      expect(pending.isError).toBe(true);
+      expect(JSON.stringify(pending.content)).toMatch(/超时|timed? ?out/i);
+    }
+    const before = reads;
+    document.querySelector('p')!.textContent = 'Archived';
+    document.querySelector('output')!.textContent = receipt.value;
+    const ready = await observe();
+    expect(reads).toBeGreaterThan(before);
+    expect(ready.isError).not.toBe(true);
+    expect(data(ready)).toMatchObject(type === 'assert' ? { passed: true } : { ok: true });
+  });
+
   it.each([
     { title: 'a string locator cannot become a whole-page search', valid: { kind: 'textContains', value: 'Receipt ready' }, invalid: { kind: 'textContains', value: 'Receipt ready', locator: '#invalid-shape' } },
     { title: 'a numeric value cannot become the actual string title', valid: { kind: 'titleIs', value: '42' }, invalid: { kind: 'titleIs', value: 42 } },

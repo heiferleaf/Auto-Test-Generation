@@ -13,6 +13,7 @@ import type { RecordingCoverage } from '../recorder/coverage';
 import { RpcClient, type RpcOptions } from '../transport/rpc-client';
 import { readSessionUpdate, type SessionCursor, type SessionSnapshot } from '../session/shared-state';
 import { WORKBENCH_MESSAGE_BYTES } from '../session/transfer-limit';
+import { validateExecutionFields } from '../script/validate';
 import { requiredCapabilities, supportsScript } from '../script/capabilities';
 import { ApplicationOffline, checkService, ConnectionMismatch, reopenWorkbench, restoreWorkbench, type WorkbenchIdentity } from './workbench-reconnect';
 
@@ -186,6 +187,7 @@ export class WsKernel implements UiKernel {
 
   // ---- UiKernel.playback ----
   async playback(script: Script, fromStepId?: string, shotPlan?: StepShotPlan): Promise<PlaybackResult> {
+    validateExecutionFields(script);
     const required = requiredCapabilities(script);
     if (required.length) {
       const client = this.transport, port = this.expectedPort;

@@ -35,7 +35,7 @@ const locatorFields = (strict: boolean, field: 'locator' | 'highlight' = 'locato
 });
 
 const actionTargetHelp =
-  'CSS 要选中控件本身。例如 {css:"#results button",role:"button",name:"打开"} 的条件须匹配同一控件。列表变化后重新用 page.snapshot 确认对象。';
+  'CSS 要选中控件本身。例如 {css:"#results button",role:"button",name:"打开",textExact:true} 的条件须匹配同一控件。列表变化后重新用 page.snapshot 确认对象。';
 
 const locatorProp = {
   type: 'object',
@@ -64,6 +64,7 @@ const SCRIPT_JSON_RULES =
   `步骤 type 是封闭集合，只接受: ${STEP_TYPE_LIST}；不在列表内的一律在导入期拒绝。`
   + `用自有 Script JSON，勿写 Playwright 的 press/type/dblclick/check/uncheck/tap。最小稿 {schema:"electron-auto-test/step/v2",app:{name:"示例"},steps:[{id:"open",type:"click",source:"agent",locator:{role:"button",name:"打开"}}]}。动作的 locator 与 params 并列。变化需要时间时用 waitUntil 的 params.assertion 等待，assert 只检查当前状态。`
   + matchingHelp('locator') + actionTargetHelp
+  + `核对区域文字时把 locator 放进条件。例 {type:"waitUntil",params:{assertion:{kind:"textContains",value:"已完成",locator:{css:"#results"}}}}。assert 用 expect.locator。省略范围会检查整页。`
   + `唯一主界面可省略 target。点击后新建的同源详情子页可用 target:{frameText:"订单 A17"}，填 page.read_text 中持续可见的唯一业务整行，条件和动作分别指定。首次等 5 秒，target 内可加 timeoutMs。`
   + `输入值用 fill，勾选用 click，原生下拉先用 page.read_options，select 步骤的 params.value 填实际值或 params.optionText 填唯一显示标签，等待用 wait/waitUntil。`
   + `snapshot 步骤只确认能读取控件清单，限定区域用步骤的 locator。空清单也能成功。核对业务结果要用 assert、expect 或 waitUntil。`
@@ -206,7 +207,7 @@ export const TOOL_DEFS: ToolDef[] = [
   {
     name: 'page.waitUntil',
     description:
-      '轮询直到断言成立。textContains 读取指定目标的真实整页文本或 locator 元素文本。可带 targetId；不重发先前动作。',
+      '轮询直到断言成立，可带 targetId。textContains 默认读取整页。限定区域时把 locator 和 kind 放在一起。嵌套写法用 assertion.locator。等待期间不会重发先前动作。',
     inputSchema: obj({
       kind: { type: 'string', description: '如 textContains / exists / visible' },
       value: { type: 'string' },
@@ -260,7 +261,7 @@ export const TOOL_DEFS: ToolDef[] = [
   },
   {
     name: 'script.export',
-    description: '按用户指定位置保存新的 UTF-8 脚本文件，不覆盖已有文件。传 {script,path} 保存手中稿并返回绝对路径 path。'
+    description: '按用户指定位置保存新的 UTF-8 脚本文件，不覆盖已有文件。可逆流程可先用手中稿试跑，确认后再写入目标文件。传 {script,path} 保存手中稿并返回绝对路径 path。'
       + '交付前用 {script,requireRunnable:true} 检查全部步骤必填字段，可加 path 同时保存。不会执行或验证业务效果。省略开关可保存未完成稿。'
       + '传 {runId,path} 保存当前已结束的整稿及本轮配图，另返回 runId、capturedStepIds、missingStepIds、notRunStepIds 和 noTargetStepIds。'
       + '用 actions.execute_steps 开启 includeProgress 取得 runId。勿为配图重跑。'
@@ -283,11 +284,12 @@ export const TOOL_DEFS: ToolDef[] = [
   },
   {
     name: 'assert.run',
-    description: '执行单条断言（含 textContains）。',
+    description: '执行单条断言（含 textContains）。限定文字范围时把 locator 和 kind 放在一起。嵌套写法用 assertion.locator。',
     inputSchema: obj({
       kind: { type: 'string' },
       value: { type: 'string' },
       locator: locatorProp,
+      assertion: { type: 'object', additionalProperties: true },
       waitMs: { type: 'number' },
     }),
   },

@@ -1128,6 +1128,10 @@ HTTP 页面、资源与预览和 WebSocket 升级共用一个请求判定。仅�
 
 实时录制第一次写入时复制顶层步骤列表，之后仅修改本次独占的尾部。合并输入用新步骤替换末项。公开脚本快照在继续录制后不变。普通编辑仍用不可变编辑器。增量更新步骤索引与页内展示，结构变化时重建，停录时核对完整事件序列。
 
+### 5.150 文本条件携带的范围（S1、S2、S3）
+
+在整棵脚本执行前检查叶子 assert 和 waitUntil 的生效条件。textContains 没有内层 locator，但外层步骤或 params 上另有定位时，不能按整页条件运行。保留可编辑原稿，报错时指出步骤及对应的 expect.locator 或 params.assertion.locator。内层有效时以它为准。动作的目标和动作后的整页期望仍相互独立。公开工具和脚本指引给出嵌套的等待示例。独立的 page.waitUntil 和 assert.run 支持扁平条件，采用嵌套 assertion 时同样检查未放入内部的区域定位。
+
 ## 6 外部依据
 
 - [HTML 标签激活](https://html.spec.whatwg.org/multipage/forms.html#the-label-element)与[表单提交配置](https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#attr-fs-action)用于核对真实接收方、提交覆盖项及最终地址。

@@ -6,6 +6,7 @@ import type { OptionsRequest, OptionsPage } from '../cdp/option-observation';
 import type { TextRequest, TextObservation } from '../cdp/text-observation';
 import type { Script, Locator } from '../types/step';
 import { isLeafStep } from '../types/step';
+import { validateExecutionFields } from '../script/validate';
 import { requiredCapabilities, supportsScript } from '../script/capabilities';
 import { interruptedRecording, isIncompleteRecording } from '../session/recording-status';
 import type { RunExport } from '../session/run-export';
@@ -276,6 +277,7 @@ export class WorkbenchAdapter implements CdpAdapter, VisualCapable {
 
   /** Older bridges must reject this request before any action, with no fallback to ordinary playback. */
   async executeWithTrace(script: Script, fromStepId?: string) {
+    validateExecutionFields(script);
     const client = await this.scriptClient(script);
     const generation = this.verifyConnection();
     const args: unknown[] = [script, fromStepId];
@@ -290,6 +292,7 @@ export class WorkbenchAdapter implements CdpAdapter, VisualCapable {
   }
 
   async execute(script: Script, fromStepId?: string, kind: 'script' | 'probe' = 'script', includeProgress = false) {
+    validateExecutionFields(script);
     const client = await this.scriptClient(script);
     const generation = this.verifyConnection();
     const options = { kind, ...(includeProgress && { includeProgress }),

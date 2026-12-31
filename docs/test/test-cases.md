@@ -762,6 +762,8 @@ npm.cmd run test:desktop -- test/desktop-start-visibility.electron.test.ts test/
 
 在预览、区域读取、成功配图和错误取证各挂起一次，分别核对五秒前后、未回复时再次执行、迟到结果和恢复。以软件实际收到的动作计数，核对运行状态及新旧图片。对应[会话测试](../../test/session-visual-deadline.test.ts)。用[既有步骤读取计数](../../test/recording-prefix-cost.test.ts)分别观测连续追加和同框合并，检查调用者的原稿、录制中读取的快照、选中项和停录后整稿。字段访问量只衡量扫描，数组复制另做静态检查。
 
+[文本范围预检](../../test/observation-scope-preflight.test.ts)检查断言、等待和未走分支中的错位定位，核对零派发及错误路径。用历史区域里的文字和当前区域的不同状态作对照。[直调工具](../../test/mcp-condition-input-shape.test.ts)核对扁平和嵌套条件。另有[取像队列超时](../../test/screenshot-queue-deadline.test.ts)与[独立取图](../../test/observation-deadline-cdp.test.ts)的区分。
+
 #### 快照叶子的区域约束
 
 从公开 MCP 写入、读回并执行带 locator 的 snapshot，核实定位字段、所在界面和执行轨迹。普通页和同源子页中使用相同标识，缺失或重复时不能转向另一个对象。错误条件不得触发后续写入，空区域可读不证明业务断言。对照旧服务、无定位快照、内层分支和运行前已有动作。 另核对只含组期望、只读表达式、跨分支混合能力的稿，旧服务确认之前零交付。模拟读取时临时切换记录后恢复、读取一直不返回及迟到回执。检查后继零次，运行权可释放。

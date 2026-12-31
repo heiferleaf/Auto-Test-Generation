@@ -1,5 +1,5 @@
 // Shared browser/Node preflight: preserve editable drafts, reject invalid execution before any effect.
-import { SCRIPT_SCHEMAS, STEP_TYPES, STEP_SOURCES, CONTROL_KINDS, ASSERTION_KINDS, isDurationMs, isLeafStep, isLoopCount, validTextLocator } from '../types/step';
+import { SCRIPT_SCHEMAS, STEP_TYPES, STEP_SOURCES, CONTROL_KINDS, ASSERTION_KINDS, isDurationMs, isLeafStep, isLoopCount, stepAssertion, validTextLocator } from '../types/step';
 import { isValidBaselineName } from './baseline-name';
 import type { Script, Step, Assertion, Locator } from '../types/step';
 
@@ -269,6 +269,14 @@ export function validateExecutionFields(script: Script, fromStepId?: string): vo
     }
     if (isLeafStep(s)) {
       const p = s.params;
+      if (s.type === 'assert' || s.type === 'waitUntil') {
+        const check = stepAssertion(s);
+        if (check?.kind === 'textContains' && check.locator === undefined &&
+            (s.locator !== undefined || (p && Object.hasOwn(p, 'locator')))) {
+          const field = s.type === 'assert' && s.expect ? 'expect.locator' : 'params.assertion.locator';
+          fail(`${path}.${field}`, `步骤 ${s.id} 请将文字检查范围移入 ${field}。检查整页时请移除外层定位`, s.id);
+        }
+      }
       switch (s.type) {
         case 'click': case 'fill': case 'select': case 'selectFile': case 'hover':
           if (s.type === 'selectFile' && !p?.files?.length) fail(`${path}.params.files`, `步骤 ${s.id} 缺少测试文件`, s.id);

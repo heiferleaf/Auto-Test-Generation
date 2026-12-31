@@ -21,7 +21,7 @@
 
 **界面会变化时用等待。** 例如点开菜单，下一步用 `waitUntil` 等到具体选项可见。搜索后核对结果列表中的目标行，单独读一次列表或只检查输入框无法证明搜索生效。立即断言可能赶在渲染前失败。检查示例填入的内容时，先读框内实际文字，标题可能只是摘要。结果检查失败时先查明原因，保留验证意图。
 
-`exists` 检查存在，`visible` 检查可见，都要给 `locator`。`textContains` 的 `value` 写预期文字，省略定位时检查整页，指定定位时只查该区域。循环结束后另查待办确已清空。
+`exists` 检查存在，`visible` 检查可见，都要给 `locator`。`textContains` 的 `value` 写预期文字。把 `locator` 放在条件内，例如 `expect:{kind:"textContains",value:"已完成",locator:{css:"#results"}}`。等待时把同样的条件放在 `params.assertion` 里。省略定位会检查整页。循环结束后另查待办确已清空。
 
 组合条件可在可信稿里使用 `expr` 做同步只读检查。先在当前页试 `assert.run`，多个页面时用 `page.waitUntil({targetId,kind:"expr",value,timeoutMs:0})`。优先用 `querySelectorAll`、元素属性和真实显示状态。把“未找到”和“条件执行错误”分开，条件中不点击、不写值、不发请求。
 
