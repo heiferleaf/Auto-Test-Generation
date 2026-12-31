@@ -45,6 +45,10 @@ export async function bootAppFixture(surfaces?: FixtureSurfaces) {
         error = `Missing highlight locator for ${request.method}`;
       }
       else if (request.method === 'listTargets') result = surfaces?.targets ?? [{ id: 'main', type: 'page', title: 'Controlled' }];
+      else if (request.method === 'script.capabilities') {
+        if (!Array.isArray(request.args) || request.args.length) error = 'script.capabilities expects no arguments';
+        else result = ['groupExpectation', 'readExpression', 'snapshotRegion'];
+      }
       else if (request.method === 'selectTarget') state.observedTarget = request.args[0];
       else if (request.method === 'stopRecording') result = state.stopEvents;
       else if (photo) result = {
