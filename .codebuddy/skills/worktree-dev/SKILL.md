@@ -33,8 +33,7 @@ git merge feat/<name> --no-ff -m "merge(feat/<name>): <why>"
 
 ## 共用 node_modules
 
-只在主树执行一次 `npm install`。根 `.npmrc` 已设 `node-linker=hoisted`，各 worktree 沿目录树向上复用根 `node_modules`，不要再装。
-仅当根 `node_modules` 缺新依赖时在主树装一次，所有 worktree 立即可用。若某 worktree 内误装了独立 `node_modules`，删掉它退回根共享。
+在主树按锁文件安装依赖。仓库内嵌工作树可通过 Node 向上查找复用根 `node_modules`。外部托管工作树先核实依赖解析，必要时建立指向主树依赖的本地链接。不要自动删除已有 `node_modules`。
 
 ## Windows 避坑：交互确认卡死（本仓库反复踩过）
 

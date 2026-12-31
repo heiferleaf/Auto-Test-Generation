@@ -29,7 +29,7 @@ git merge codex/<name> --no-ff -m "merge(codex/<name>): <why>"
 
 ## 共用 node_modules
 
-只在主树安装依赖。仓库内嵌工作树通过 Node 向上查找复用根 `node_modules`；外部托管工作树先核实依赖解析，必要时建立指向主树依赖的本地链接。`.npmrc` 的 `node-linker=hoisted` 不是 npm 自动共享依赖的机制。不要在 worktree 再装一份，不要自动删除已有 `node_modules`。
+在主树按锁文件安装依赖。仓库内嵌工作树可通过 Node 向上查找复用根 `node_modules`。外部托管工作树先核实依赖解析，必要时建立指向主树依赖的本地链接。不要自动删除已有 `node_modules`。
 
 ## Windows 避坑
 
