@@ -140,9 +140,10 @@ export const TOOL_DEFS: ToolDef[] = [
   {
     name: 'page.snapshot',
     description:
-      '当前已挂载的候选控件。原生模态对话框后的控件可见时仍为 enabled=false。自绘遮罩需另查，执行整稿前确认首步可用。text 是至多 200 个 UTF-16 码元的预览；同前缀条目可能相同。可用 page.screenshot 核实可见差异，在软件显示下批条目后再次观察。可选 targetId，省略或 null 使用当前目标。',
+      '列出当前已挂载的候选控件。限定区域时同时给 targetId 和 locator，只返回该可见区域及其子控件，不改变当前观察位置。浮层可能单独挂载。整页可省略 targetId 或用 null。原生模态对话框后的控件可见时仍为 enabled=false。自绘遮罩需另查。text 预览至多 200 个 UTF-16 码元，同前缀条目可能相同。',
     inputSchema: obj({
       targetId: { type: ['string', 'null'], description: 'list_targets 的 id；省略/null=当前页' },
+      locator: observationLocator('所有线索须指向同一可见区域。指定区域时须同时给 targetId。'),
     }),
   },
   {

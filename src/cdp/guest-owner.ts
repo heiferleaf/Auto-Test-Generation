@@ -3,6 +3,7 @@ import type { Page } from 'playwright';
 import { MODAL_SCOPE_SOURCE } from './modal-scope';
 import { GUEST_NAVIGATION } from './guest-document';
 import { REQUIRE_VISIBLE_FRAME_HOSTS } from './frame-hit-point';
+import { OPEN_ROOT_READER } from './dom-access';
 import type { TargetEntry } from './targets';
 
 // Electron gives the guest a separate renderer. Its own layout boxes can remain
@@ -15,9 +16,11 @@ const unavailable = '内嵌页面的宿主不可见或无法确认，未执行�
 function inspectHost(id: string): string {
   return `(async () => {
     const roots = [document], views = [];
+    const openRootOf = ${OPEN_ROOT_READER};
     for (const root of roots) {
       for (const node of root.querySelectorAll('*')) {
-        if (node.shadowRoot) roots.push(node.shadowRoot);
+        const shadow = openRootOf(node);
+        if (shadow) roots.push(shadow);
         if (node.localName === 'webview' && typeof node.executeJavaScript === 'function') views.push(node);
       }
     }

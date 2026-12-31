@@ -121,6 +121,15 @@ export class WorkbenchAdapter implements CdpAdapter, VisualCapable {
     }
   }
   snapshot(): ReturnType<CdpAdapter['snapshot']> { return this.call('snapshot'); }
+  async snapshotRegion(id: string, locator: Locator): ReturnType<CdpAdapter['snapshot']> {
+    try { return await this.call('snapshotRegion', id, locator); }
+    catch (error) {
+      if (error instanceof Error && error.message === '未知方法: snapshotRegion') {
+        throw new Error('当前工作台不支持限定区域读取控件，请更新工作台');
+      }
+      throwReadFailure(error, '区域控件');
+    }
+  }
   async snapshotTarget(id: string): ReturnType<CdpAdapter['snapshot']> {
     try { return await this.call('snapshotTarget', id); }
     catch (error) {

@@ -10,7 +10,7 @@ import { randomUUID } from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
 import { PlaywrightCdpAdapter } from '../cdp/adapter';
 import { CdpError, DEFAULT_CDP_PORT } from '../cdp/contracts';
-import { readTargetSnapshot } from '../cdp/target-snapshot';
+import { readRegionSnapshot, readTargetSnapshot } from '../cdp/target-snapshot';
 import { runAssertion } from '../executor/assert';
 import { SCRIPT_CAPABILITIES } from '../script/capabilities';
 import { restoreTargetWindow } from '../cdp/window-restore';
@@ -31,7 +31,7 @@ import { RecordingBridge } from './recording-bridge';
 import { PickBridge } from './pick-bridge';
 import type { KernelAdapter, RunSceneOptions } from '../session/kernel-adapter';
 
-type RpcReq = { id: number; method: keyof UiKernel | 'loadScript' | 'previewScript' | 'exportRun' | 'script.capabilities' | 'session.state' | 'refreshTargets' | 'snapshotTarget' | 'readText' | 'readOptions' | 'restoreWindow' | 'playbackTrace' | 'captureStepShot' | 'locateHighlight'; args: unknown[]; expectedPort?: number };
+type RpcReq = { id: number; method: keyof UiKernel | 'loadScript' | 'previewScript' | 'exportRun' | 'script.capabilities' | 'session.state' | 'refreshTargets' | 'snapshotTarget' | 'snapshotRegion' | 'readText' | 'readOptions' | 'restoreWindow' | 'playbackTrace' | 'captureStepShot' | 'locateHighlight'; args: unknown[]; expectedPort?: number };
 type RpcRes = { id: number; ok: true; result?: unknown } | { id: number; ok: false; error: string };
 /** 服务端主动推送消息（非请求/响应），用于录制增量事件、运行进度等。 */
 type WsEvent = { type: 'event'; event: string; data: unknown };
@@ -395,6 +395,13 @@ export function attachKernelBridge(
             ? await readTargetOptions(adapter, req.args[0])
             : await readTargetText(adapter, req.args[0]);
           send({ id: req.id, ok: true, result });
+          return;
+        }
+        if (method === 'snapshotRegion') {
+          session.assertIdle();
+          if (!Array.isArray(req.args) || req.args.length !== 2) throw new Error('snapshotRegion 需要目标和区域定位');
+          const nodes = await readRegionSnapshot(adapter, req.args[0], req.args[1]);
+          send({ id: req.id, ok: true, result: nodes });
           return;
         }
         if (method === 'snapshotTarget') {

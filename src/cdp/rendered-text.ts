@@ -1,3 +1,5 @@
+import { OPEN_ROOT_READER } from './dom-access';
+
 export const NATIVE_OBSERVATION_TEXT = String.raw`
   function nativeObservationText(el) {
     const get = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'innerText')?.get;
@@ -23,6 +25,7 @@ export const RENDERED_TEXT_SOURCE = String.raw`
     return !(scope.parentElement instanceof HTMLElement && editable.call(scope.parentElement));
   }
   function renderedTextOf(scope, omitEditors = false, pass, checkInput = false, skipChild) {
+    const getRoot = ${OPEN_ROOT_READER};
     const styleOf = el => {
       if (!pass) return getComputedStyle(el);
       if (!pass.styles.has(el)) pass.styles.set(el, getComputedStyle(el));
@@ -51,7 +54,7 @@ export const RENDERED_TEXT_SOURCE = String.raw`
         el = el.assignedSlot;
       } else {
         const parent = el.parentNode;
-        if (parent?.shadowRoot || (parent instanceof HTMLSlotElement && parent.assignedNodes().length)) return '';
+        if ((parent instanceof Element && getRoot(parent)) || (parent instanceof HTMLSlotElement && parent.assignedNodes().length)) return '';
         el = el.parentElement || parent?.host;
       }
     }
@@ -80,7 +83,8 @@ export const RENDERED_TEXT_SOURCE = String.raw`
         return style.display !== 'none'; // native innerText already drops display:none descendants
       }
       let children = el.childNodes;
-      if (el.shadowRoot) children = el.shadowRoot.childNodes;
+      const shadow = getRoot(el);
+      if (shadow) children = shadow.childNodes;
       else if (el instanceof HTMLSlotElement) {
         const assigned = el.assignedNodes();
         if (assigned.length) children = assigned;

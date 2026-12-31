@@ -68,7 +68,7 @@
 
 工作台服务持有 `PlaywrightCdpAdapter`。浏览器的 `WsKernel` 和 MCP 的 `WorkbenchAdapter` 经 RPC 共用这条连接。普通首页尝试连接真实软件，`?preview=1` 只读查看，`?demo=1` 仅模拟界面。项目的 `npm run demo` 则用隔离的本机样例实际运行脚本，具体环境见[快速开始](../../README.md#快速开始)。
 
-`page.snapshot` 和 `page.screenshot` 省略 `targetId` 或传 `null` 时使用当前观察界面。单步点击、填写和等待按脚本规则确定默认界面。`page.read_text`、`page.read_options` 和 `app.restore_window` 要求本次连接的非空白 `targetId`。
+整页 `page.snapshot` 和 `page.screenshot` 省略 `targetId` 或传 `null` 时使用当前观察界面。限制控件清单的返回范围时，`page.snapshot` 必须同时提供 `targetId` 和 `locator`，详见[限定区域观察](electron-coverage-and-replay.md#5147-限定区域观察控件s1)。单步点击、填写和等待按脚本规则确定默认界面。`page.read_text`、`page.read_options` 和 `app.restore_window` 要求本次连接的非空白 `targetId`。
 
 ---
 
@@ -139,7 +139,7 @@ Windows 目录启动保留应用自身的窗口显示设置。遇到常驻引导
 
 | Tool | 行为 |
 |---|---|
-| `page.snapshot` | 观察已挂载的候选控件。可选 `targetId`。分别报告可见和启用状态，`text` 是至多 200 个 UTF-16 码元的预览。 |
+| `page.snapshot` | 观察已挂载的候选控件。整页可选 `targetId`。给 `locator` 时只返回指定界面内唯一可见区域及其子控件，包括开放组件。区域无控件返回 `[]`，找不到或有歧义时拒绝。分别报告可见和启用状态，`text` 是至多 200 个 UTF-16 码元的预览。 |
 | `page.read_options` | 指定 `targetId` 和 `locator` 检查原生单选项，`offset` 可选。返回控件是否禁用、选项和续读偏移。详见[选项发现与回放](electron-coverage-and-replay.md#565-原生单选下拉框的发现与回放)。 |
 | `page.read_text` | 必填 `targetId`，可选 `locator` 限定唯一可见结果区。返回 `{text, truncated}`，排除编辑内容，最多 4000 个 Unicode 码点。详见[读取结果文字](electron-coverage-and-replay.md#555-读取当前软件的结果文字)。 |
 | `page.screenshot` | 可指定 `targetId`、`highlight` 和 `savePath`。返回 `pngBase64` 与 `byteLength`，不写入脚本。 |

@@ -43,7 +43,7 @@ import { hasLongExactCaption } from './long-caption';
 import { frameResolver } from './frame-target';
 import { assertEmbeddedAccess } from './embedded-frames';
 import { RecordingFrames } from './recording-frames';
-import { hasExactClickSubject, hasRecordedButtonPosition, readElementSource, SNAPSHOT_COLLECT, textConditionSource, textObservationSource } from './dom-query';
+import { hasExactClickSubject, hasRecordedButtonPosition, readElementSource, regionSnapshotSource, SNAPSHOT_COLLECT, textConditionSource, textObservationSource } from './dom-query';
 import { textConditionResult, type TextRequest, type TextObservation } from './text-observation';
 import { nativeClickPointReader, nativeClickSubjectSource } from './native-click';
 import { REQUIRE_VISIBLE_FRAME_HOSTS } from './frame-hit-point';
@@ -691,6 +691,16 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
     const text = await entry.target.pageText(selector);
     if (scope) await scope.verify();
     return text;
+  }
+
+  async snapshotRegion(id: string, locator: Locator): Promise<SerializedNode[]> {
+    const entry = this.operationEntry(id);
+    const scope = await guestScope(entry);
+    const source = regionSnapshotSource(locator);
+    const result = await entry.target.evaluate<SerializedNode[] | { readError: string }>(scope?.bind(source) ?? source);
+    await scope?.verify();
+    if (!Array.isArray(result)) throw new CdpError('CDP_SNAPSHOT_REGION', result.readError);
+    return result;
   }
 
   snapshotTarget(id: string): Promise<SerializedNode[]> {

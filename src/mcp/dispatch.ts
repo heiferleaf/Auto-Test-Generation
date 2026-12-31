@@ -7,7 +7,7 @@ import { appName, type AppMatches } from './app-discovery';
 import { restoreTargetWindow } from '../cdp/window-restore';
 import { readTargetOptions } from '../cdp/option-observation';
 import { readTargetText } from '../cdp/text-observation';
-import { readTargetSnapshot } from '../cdp/target-snapshot';
+import { readRegionSnapshot, readTargetSnapshot } from '../cdp/target-snapshot';
 import type { Assertion, Locator, Script, Step, StepType } from '../types/step';
 import type { RunProgress, RunResult, RunResultWithProgress, RunResultWithTrace } from '../types/run';
 import { StepTrace } from '../session/step-trace';
@@ -223,6 +223,11 @@ async function dispatchRequest(name: string, rawArgs: unknown, deps: McpDeps): P
       case 'page.read_text':
         return ok(await readTargetText(deps.adapter, rawArgs));
       case 'page.snapshot': {
+        const scoped = Object.hasOwn(args, 'locator');
+        if (Object.keys(args).some(key => key !== 'targetId' && key !== 'locator' && (scoped || key !== 'target'))) {
+          return fail('page.snapshot 参数无效，限定区域只接受 targetId 和 locator');
+        }
+        if (scoped) return ok(await readRegionSnapshot(deps.adapter, args.targetId, args.locator));
         const tid = targetIdOf(args);
         if (typeof deps.adapter.refreshTargets === 'function') {
           await deps.adapter.refreshTargets();

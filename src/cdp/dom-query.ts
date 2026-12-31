@@ -1,5 +1,7 @@
 import { MODAL_SCOPE_SOURCE } from './modal-scope';
 import { REGION_EXPOSED_SOURCE } from './region-hit';
+import { REQUIRE_VISIBLE_FRAME_HOSTS } from './frame-hit-point';
+import { OPEN_ROOT_READER } from './dom-access';
 import { CHECK_MENU_OWNER } from './menu-owner';
 import { hasLongExactCaption, LONG_CAPTION_SUBJECT_SOURCE } from './long-caption';
 import type { Locator } from '../types/step';
@@ -11,12 +13,13 @@ import { CLICK_HANDLER_SOURCE, SUBMISSION_OWNER_SOURCE, CLICK_SUBJECT_SOURCE, DE
 /** Follow only the recorder's tag-and-index child paths when native CSS stops at a shadow host. */
 export const RECORDED_SHADOW_PATH_SOURCE = `
   const recordedShadowPath = css => {
+    const getRoot = ${OPEN_ROOT_READER};
     const parts = css.split(' > ');
     if (parts[0] !== 'html' || !parts.every(part => /^[a-z][a-z0-9_-]*(?::nth-of-type[(][0-9]+[)])?$/.test(part))) return [];
     let parents = [document.documentElement];
     for (const part of parts.slice(1)) {
       const next = [];
-      for (const parent of parents) for (const scope of [parent, parent.shadowRoot]) {
+      for (const parent of parents) for (const scope of [parent, getRoot(parent)]) {
         if (!scope) continue;
         for (const child of scope.children) if (Element.prototype.matches.call(child, part)) next.push(child);
       }
@@ -28,14 +31,19 @@ export const RECORDED_SHADOW_PATH_SOURCE = `
 `;
 
 // Discover open roots and collect optional observations in the same DOM walk.
-function collectRootsSource(collectElement = ''): string {
+function collectRootsSource(collectElement = '', scoped = false): string {
   return `
-  const roots = [document];
-  for (let i = 0; i < roots.length; i++) {
-    for (const el of roots[i].querySelectorAll('*')) {
-      if (el.shadowRoot) roots.push(el.shadowRoot);
-      ${collectElement}
-    }
+  const roots = [${scoped ? 'boundary' : 'document'}];
+  const openRootOf = ${OPEN_ROOT_READER};
+  const visitElement = (el, root) => {
+    const shadow = openRootOf(el);
+    if (shadow) roots.push(shadow);
+    ${collectElement}
+  };
+  ${scoped ? 'visitElement(boundary, boundary);' : ''}
+  for (const root of roots) {
+    const items = root instanceof Element ? Element.prototype.querySelectorAll.call(root, '*') : root.querySelectorAll('*');
+    for (const el of items) visitElement(el, root);
   }
   `;
 }
@@ -67,6 +75,7 @@ const SHADOW_DESCENDANTS_SOURCE = String.raw`
     return branches.filter(branch => branch.length > 1);
   };
   const addShadowDescendants = (matches, branch) => {
+    const getRoot = ${OPEN_ROOT_READER};
     // Roots are discovered parent first. A prefix ending at a host or one of its ancestors
     // scopes the entire open root, so only the longest such prefix needs to be carried in.
     const inherited = new Map();
@@ -90,7 +99,8 @@ const SHADOW_DESCENDANTS_SOURCE = String.raw`
       for (const node of root.querySelectorAll('*')) {
         const length = Math.max(lengths.get(node) || start, lengths.get(node.parentElement) || start);
         lengths.set(node, length);
-        if (node.shadowRoot) inherited.set(node.shadowRoot, length);
+        const shadow = getRoot(node);
+        if (shadow) inherited.set(shadow, length);
       }
     }
   };
@@ -116,14 +126,20 @@ export function cssCandidatesSource(collectRoots: boolean): string {
 }
 
 // Recording and observation run in separate renderer calls and must agree on a button's own name.
-const NAME_HELPERS = String.raw`
+const nameHelpers = (scoped = false) => String.raw`
+  const contentRoot = ${OPEN_ROOT_READER};
   // A named field can shadow form.getAttribute. Custom elements may also
   // implement accessors that a read-only scan must not invoke.
   const attrOf = (node, key) => Element.prototype.getAttribute.call(node, key);
   const indexLabels = roots => {
     // Resolve each native label once instead of searching all labels for every control.
     const labelsByControl = new Map();
-    for (const root of roots) for (const label of root.querySelectorAll('label')) {
+    const labelsIn = root => {
+      if (!(root instanceof Element)) return root.querySelectorAll('label');
+      const nested = Element.prototype.querySelectorAll.call(root, 'label');
+      return root.localName === 'label' ? [root, ...nested] : nested;
+    };
+    for (const root of roots) for (const label of labelsIn(root)) {
       const control = label.control;
       if (!control) continue;
       if (!labelsByControl.has(control)) labelsByControl.set(control, []);
@@ -166,6 +182,7 @@ const NAME_HELPERS = String.raw`
     const scope = el.getRootNode();
     return labelled.split(/\s+/).map(id => {
       const label = scope.getElementById(id);
+      ${scoped ? 'if (label && !withinBoundary(label)) return "";' : ''}
       return label ? labelText(el, label) : '';
     }).join(' ').trim();
   };
@@ -174,6 +191,7 @@ const NAME_HELPERS = String.raw`
   const contentName = (control, { omitSelects, skip, painted } = {}) => {
     const parts = [];
     const collect = node => {
+      ${scoped ? 'if (!withinBoundary(node)) return;' : ''}
       if (node.nodeType === Node.TEXT_NODE) { parts.push(node.data); return; }
       if (node.nodeType !== Node.ELEMENT_NODE || skip?.(node)) return;
       if (Element.prototype.matches.call(node, painted ? 'script,style' : '[aria-hidden="true"],[inert],script,style')) return;
@@ -189,14 +207,14 @@ const NAME_HELPERS = String.raw`
       else if (!painted && node.localName === 'svg') parts.push(node.querySelector(':scope > title')?.textContent || '');
       else {
         const before = parts.length;
-        let children = node.shadowRoot?.childNodes || node.childNodes;
+        let children = contentRoot(node)?.childNodes || node.childNodes;
         if (node.localName === 'slot' && node.assignedNodes().length) children = node.assignedNodes();
         for (const child of children) collect(child);
         if (!painted && parts.length === before) parts.push(attrOf(node, 'title') || '');
       }
       if (spaced) parts.push(' ');
     };
-    for (const child of control.shadowRoot?.childNodes || control.childNodes) collect(child);
+    for (const child of contentRoot(control)?.childNodes || control.childNodes) collect(child);
     return parts.join('').replace(/\s+/g, ' ').trim();
   };
   const nameOf = (el, labelsByControl, ownContent) => {
@@ -228,6 +246,7 @@ const NAME_HELPERS = String.raw`
   };
 `;
 
+const NAME_HELPERS = nameHelpers();
 export const ELEMENT_NAME_SOURCE = String.raw`
   const textOf = (el) => typeof el.innerText === 'string' ? el.innerText : (el.textContent || '');
   ${NAME_HELPERS}
@@ -281,9 +300,9 @@ const VISIBILITY_SOURCE = String.raw`
   };
 `;
 
-const READ_HELPERS = String.raw`
+const readHelpers = (names: string) => String.raw`
   ${EDIT_CONTEXT_VISUAL_OWNER_SOURCE}
-  ${ELEMENT_NAME_SOURCE}
+  ${names}
   const modal = (${MODAL_SCOPE_SOURCE})(document);
   // Native matching includes inherited fieldset state and the first legend exception.
   const disabledByContainer = new Map();
@@ -303,6 +322,7 @@ const READ_HELPERS = String.raw`
   };
   ${VISIBILITY_SOURCE}
 `;
+const READ_HELPERS = readHelpers(ELEMENT_NAME_SOURCE);
 
 /** CSS bounds the set of subjects when a script supplies their exact visible text. */
 export function hasScopedExactText(locator: Locator): boolean {
@@ -819,7 +839,7 @@ export function textConditionSource(value: string, locator?: Locator): string {
   `);
 }
 
-function renderedRegionSource(locator: Locator | undefined, observe: string): string {
+function renderedRegionSource(locator: Locator | undefined, observe: string, checkHosts = TEXT_FRAME_VISIBILITY): string {
   const read = locator ? elementOperationSource(locator, observe, {
     requireUnique: true, strictIdentity: true, intersectXPath: true, readRenderedText: true, observeText: true,
   }) : `(() => {
@@ -831,19 +851,21 @@ function renderedRegionSource(locator: Locator | undefined, observe: string): st
   // Keep expected lookup errors inside this turn and send just their explanation.
   return `(() => {
     try {
-      // An iframe can still have laid-out text while its containing element is hidden.
-      // Hosts can expose a message proxy as window.parent, including the window itself.
-      for (let frame = window.frameElement; frame; frame = frame.ownerDocument.defaultView?.frameElement) {
-        const check = frame.ownerDocument.defaultView?.Element.prototype.checkVisibility;
-        if (check && !check.call(frame, { checkOpacity: true, checkVisibilityCSS: true })) {
-          throw new Error('读取正文的子页面当前不可见');
-        }
-      }
+      ${checkHosts}
       return ${read};
     }
     catch (error) { return { readError: String(error?.message || error || '正文读取失败') }; }
   })()`;
 }
+
+// A text assertion can still see laid-out text under a hidden frame.
+const TEXT_FRAME_VISIBILITY = `
+  for (let frame = window.frameElement; frame; frame = frame.ownerDocument.defaultView?.frameElement) {
+    const check = frame.ownerDocument.defaultView?.Element.prototype.checkVisibility;
+    if (check && !check.call(frame, { checkOpacity: true, checkVisibilityCSS: true })) {
+      throw new Error('读取正文的子页面当前不可见');
+    }
+  }`;
 
 /** Reads and pictures must respect every clue, even if a path returns just one element.
  * Recorded button positions already check identity while allowing a moved sibling. */
@@ -881,7 +903,8 @@ export const READ_PAGE_TEXT_SOURCE = `(() => {
 })()`;
 
 /** Enumerate the current target's interactive slice using the same identities as element queries. */
-export const SNAPSHOT_COLLECT = `(() => {
+function snapshotCollection(scoped: boolean): string {
+  return `((boundary) => {
   // Keep the preview within its existing UTF-16 budget without splitting the last code point.
   const textPreview = text => {
     const limit = 200;
@@ -895,11 +918,19 @@ export const SNAPSHOT_COLLECT = `(() => {
     // Retain observation anchors even if they are read-only. A delegated
     // control need not have its own handler or a fabricated button role.
     if (Element.prototype.matches.call(el, 'a,[role],[data-testid]') || declaresControl(el) || hasClickHandler(el)) {
-      if (!candidatesByRoot.has(roots[i])) candidatesByRoot.set(roots[i], []);
-      candidatesByRoot.get(roots[i]).push(el);
+      if (!candidatesByRoot.has(root)) candidatesByRoot.set(root, []);
+      candidatesByRoot.get(root).push(el);
     }
-  `)}
-  ${READ_HELPERS}
+  `, scoped)}
+  ${scoped ? `
+    // Links by ID can reach a different part of the same document. Bound
+    // labels and names to this subtree, including only its own open roots.
+    const includedRoots = new Set(roots.slice(1));
+    const withinBoundary = node => Node.prototype.contains.call(boundary, node) || includedRoots.has(Node.prototype.getRootNode.call(node));
+  ` : ''}
+  ${NATIVE_OBSERVATION_TEXT}
+  const textOf = nativeObservationText;
+  ${readHelpers(nameHelpers(scoped))}
   const out = [];
   for (const root of roots) {
     const labelsByControl = indexLabels([root]);
@@ -923,11 +954,24 @@ export const SNAPSHOT_COLLECT = `(() => {
   function snapshotVisible(el, rect) {
     if (rect.width <= 0 || rect.height <= 0) return false;
     if (attrOf(el, 'aria-hidden') === 'true' || attrOf(el, 'inert') !== null) return false;
-    if (typeof el.checkVisibility === 'function') {
-      try { return el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }); }
+    const check = Element.prototype.checkVisibility;
+    if (typeof check === 'function') {
+      try { return check.call(el, { checkOpacity: true, checkVisibilityCSS: true }); }
       catch (_) { return true; }
     }
     const style = getComputedStyle(el);
     return style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0';
   }
-})()`;
+})(${scoped ? 'el' : ''})`;
+}
+
+export const SNAPSHOT_COLLECT = snapshotCollection(false);
+const REGION_COLLECT = snapshotCollection(true);
+
+/** Resolve the boundary and enumerate candidates in one renderer turn. */
+export function regionSnapshotSource(locator: Locator): string {
+  return renderedRegionSource(locator, `
+    if (!el) throw new Error('读取控件时未找到符合定位的可见区域');
+    return ${REGION_COLLECT};
+  `, REQUIRE_VISIBLE_FRAME_HOSTS);
+}
