@@ -27,11 +27,12 @@ function invoice(): Script {
   };
 }
 
-async function openWorkbench() {
+async function openWorkbench(moveDuringFailureCapture = false) {
   const actions: string[] = [];
-  const located: Locator[] = [];
+  const located: Array<{ locator: Locator; at: string[]; frameCount: number; x: number }> = [];
   const frames: Array<{ png: string; at: string[]; highlight?: Locator; target?: string }> = [];
   let current: string | undefined;
+  let rejectionX = rect.x;
   const unexpected = () => { throw new Error('Unexpected adapter call'); };
   // Each image identifies the state of the application when it was taken, independently of reported progress.
   function capture(options?: { target?: string; highlight?: Locator }) {
@@ -40,6 +41,9 @@ async function openWorkbench() {
       png: image.toString('base64'), at: [...actions], target: options?.target ?? current,
       highlight: options?.highlight,
     });
+    // Move only at the failure image boundary, independently of the number of
+    // location requests. Two reads on the same side cannot detect this change.
+    if (moveDuringFailureCapture && actions.at(-1) === rejected) rejectionX = rect.x + 80;
     return Promise.resolve(image);
   }
   const adapter: BridgeAdapter = {
@@ -55,8 +59,9 @@ async function openWorkbench() {
     captureRunScene: capture,
     screenshot: async options => capture(options as Parameters<typeof capture>[0]),
     locateVisual: async locator => {
-      located.push(locator);
-      return locator.css === submit.css ? { ...rect, x: 200 } : rect;
+      const x = locator.css === submit.css ? 200 : locator.css === '#rejected' ? rejectionX : rect.x;
+      located.push({ locator: structuredClone(locator), at: [...actions], frameCount: frames.length, x });
+      return { ...rect, x };
     },
     playback: (script, onStep, fromStepId) => runCli({ adapter, script, onStep, fromStepId }),
     fill: unexpected, select: unexpected, hover: unexpected, wait: unexpected, snapshot: unexpected, eval: unexpected,
@@ -83,6 +88,7 @@ async function openWorkbench() {
 
 const sent = 'invoices click #submit';
 const checked = 'invoices read #receipt';
+const rejected = 'invoices read #rejected';
 
 it('treats kind and includeProgress as screenshot plan keys for an older WsKernel caller', async () => {
   const { kernel, state, actions, frames, progress } = await openWorkbench();
@@ -120,11 +126,12 @@ it('keeps automatic click and condition images at their respective times without
   expect(progress.filter(p => p.status === 'running' && p.shot)).toEqual([]);
 });
 
-it('returns MCP progress only by request and assigns a failed postcondition to its own fresh scene', async () => {
-  const { session, state, actions, frames, located } = await openWorkbench();
+it.each([false, true])('returns requested MCP progress and checks the failed postcondition around its fresh capture (moved=%s)', async moved => {
+  const { session, state, actions, frames, located } = await openWorkbench(moved);
   const script = invoice();
   const first = await dispatchTool('actions.execute_steps', { script }, session);
   expect(first).toEqual({ ok: true, data: { ok: true } });
+  expect(actions).toEqual([sent, checked]);
   const firstRun = state().run!.id;
   const oldFrameCount = frames.length;
   actions.length = 0;
@@ -138,10 +145,15 @@ it('returns MCP progress only by request and assigns a failed postcondition to i
   });
   expect(second).not.toHaveProperty('data.progress.includeProgress');
   expect(run.steps).toEqual({ kind: 'fail' });
-  expect(actions).toEqual([sent, 'invoices read #rejected']);
-  expect(located).toEqual([{ css: '#rejected' }]);
-  expect(run.failure).toMatchObject({ stepId: 'kind', target, rect });
-  expect(frames.slice(oldFrameCount).find(f => f.png === run.failure?.pngBase64)).toMatchObject({
-    at: actions, target,
-  });
+  expect(actions).toEqual([sent, rejected]);
+  expect(run.failure).toMatchObject({ stepId: 'kind', target });
+  const index = frames.findIndex(frame => frame.png === run.failure?.pngBase64);
+  expect(index).toBeGreaterThanOrEqual(oldFrameCount);
+  expect(frames[index]).toMatchObject({ at: [sent, rejected], target });
+  expect(located).toEqual([
+    { locator: { css: '#rejected' }, at: [sent, rejected], frameCount: index, x: rect.x },
+    { locator: { css: '#rejected' }, at: [sent, rejected], frameCount: index + 1, x: moved ? rect.x + 80 : rect.x },
+  ]);
+  if (moved) expect(run.failure?.rect).toBeUndefined();
+  else expect(run.failure?.rect).toMatchObject(rect);
 });

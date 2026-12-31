@@ -2,6 +2,7 @@ import { once, type EventEmitter } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { isDeepStrictEqual } from 'node:util';
 import { build } from 'esbuild';
 import { beforeAll, expect, it, onTestFinished, vi } from 'vitest';
 import WebSocket from 'ws';
@@ -41,6 +42,15 @@ async function fixture(initial: Script = draft) {
   let push: ((event: InteractionEvent) => void) | undefined;
   let history: InteractionEvent[] = [];
   const unexpected = () => { throw new Error('Unexpected target operation'); };
+  const screenshot = vi.fn(async () => readFileSync('test/fixtures/independent-png/red-2x1-stored.png'));
+  type CaptureRunScene = NonNullable<BridgeAdapter['captureRunScene']>;
+  const captureRunScene = vi.fn<Parameters<CaptureRunScene>, ReturnType<CaptureRunScene>>(async (options, framing) => {
+    const { target, highlight } = options ?? {};
+    const known = [...initial.steps, ...history].some(step =>
+      (step.target ?? 'orders') === target && isDeepStrictEqual(step.locator, highlight));
+    if (framing !== 'required' || !highlight || !known) throw new Error('无法确认录制目标高亮');
+    return liveImage;
+  });
   const adapter: BridgeAdapter = {
     connect: async () => {}, disconnect: async () => {},
     getConnectionState: () => ({ connected: true, connectedPort: 9222 }),
@@ -48,7 +58,7 @@ async function fixture(initial: Script = draft) {
     selectTarget(id) { if (id !== 'orders') unexpected(); },
     click: async locator => { actions.push('click:' + locator.testId); },
     fill: async (locator, value) => { actions.push('fill:' + locator.testId + '=' + value); },
-    screenshot: async () => liveImage,
+    screenshot, captureRunScene,
     locateVisual: async () => ({ x: 0, y: 0, width: 1, height: 1, visible: true, inViewport: true }),
     startRecording(onEvent) {
       release = acquireActivity(adapter, 'recording');
@@ -136,7 +146,7 @@ async function fixture(initial: Script = draft) {
     return observer;
   };
   return {
-    owner, actions, doc, button, click, card, preview, rows, edit, visibleText,
+    owner, actions, doc, button, click, card, preview, rows, edit, visibleText, screenshot, captureRunScene,
     disconnectObserver() { connectedSocket().terminate(); },
     refuseNextStart() {
       const refusal = vi.spyOn(adapter, 'startRecording').mockImplementationOnce(() => {
@@ -399,6 +409,8 @@ it('发起方掉线时残稿不可追加，工作台自行再录只增加一次�
   await vi.waitFor(() => expect(ui.button('toggle-record')?.dataset.recording).toBe('false'));
   const own = await ui.exported();
   expect(own.steps).toMatchObject([...draft.steps, plus]);
+  expect(ui.captureRunScene.mock.calls).toEqual([[{ target: plus.target, highlight: plus.locator }, 'required']]);
+  expect(ui.screenshot).not.toHaveBeenCalled();
   expect(own.shots?.[own.steps[2].id]).toBe('data:image/png;base64,' + liveImage.toString('base64'));
   expect(ui.preview()).toBeNull();
   expect(ui.actions).toEqual([]);

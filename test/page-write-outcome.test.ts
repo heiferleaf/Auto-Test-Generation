@@ -7,7 +7,7 @@ import { runCli } from '../src/cli';
 import { KernelSession } from '../src/session/kernel-session';
 import type { Script, Step } from '../src/types/step';
 import { independentDom } from './helpers/independent-dom';
-import { independentFrameRealm, type FrameTransport } from './helpers/independent-frame-realm';
+import { independentFrameRealm, layoutFlatDocument, type FrameTransport } from './helpers/independent-frame-realm';
 
 type Surface = 'page' | 'frame';
 type Entry = 'cli' | 'session';
@@ -18,7 +18,7 @@ const losses = {
   crashed: 'page.evaluate: Target crashed',
   timeout: 'locator.fill: Timeout 5000ms exceeded.',
 };
-type Fault = keyof typeof losses | 'confirmed' | 'missing' | 'syntax' | 'replaced' | 'preparation' | 'lookupTimeout';
+type Fault = keyof typeof losses | 'confirmed' | 'missing' | 'syntax' | 'replaced' | 'preparation' | 'lookupTimeout' | 'covered';
 const uncertain = /结果未确认|结果不确定|(?:result|outcome).{0,16}(?:unconfirmed|unknown|uncertain)/i;
 // The prohibition must govern the repeated write itself, not an earlier "不要等待".
 const repeatWrite = /(?:自动|直接|盲目|立即|手动)*(?:重试|重发|重跑|重放|(?:再|再次|重新|重复)(?:提交|发送|派发|执行|写入|尝试|操作))/;
@@ -138,48 +138,67 @@ async function replay(surface: Surface, entry: Entry, action: Write, fault: Faul
     const doc = documents[name];
     const view = doc.defaultView!;
     const bounds = new view.DOMRect(0, 0, name === 'page' ? 640 : 240, name === 'page' ? 360 : 200);
-    Object.defineProperties(view, { innerWidth: { value: bounds.width }, innerHeight: { value: bounds.height } });
+    const controls = [...doc.querySelectorAll('select,button,#editor')];
+    layoutFlatDocument(doc, bounds, node => {
+      if (node === iframe) return new view.DOMRect(300, 40, 240, 200);
+      const index = controls.findIndex(control => control.id === node.id);
+      return index < 0 ? undefined : new view.DOMRect(10, 10 + 40 * index, 160, 30);
+    });
+    Object.defineProperty(view.HTMLElement.prototype, 'scrollIntoView', { value() {} });
+    class IntersectionEntry {
+      constructor(private readonly visible: boolean) {}
+      get isVisible() { return this.visible; }
+    }
     Object.assign(view, {
-      IntersectionObserverEntry: class { get isVisible() { return true; } },
+      IntersectionObserverEntry: IntersectionEntry,
       IntersectionObserver: class {
         readonly trackVisibility = true;
+        private readonly targets = new Set<Element>();
         constructor(readonly notify: (entries: object[]) => void) {}
         observe(target: Element) {
+          this.targets.add(target);
           const rect = target.getBoundingClientRect();
-          queueMicrotask(() => this.notify([{ target, isIntersecting: true, isVisible: true, intersectionRatio: 1,
-            boundingClientRect: rect, intersectionRect: rect, rootBounds: bounds }]));
+          const x = Math.max(rect.left, bounds.left), y = Math.max(rect.top, bounds.top);
+          const width = Math.max(0, Math.min(rect.right, bounds.right) - x);
+          const height = Math.max(0, Math.min(rect.bottom, bounds.bottom) - y);
+          const isIntersecting = width > 0 && height > 0;
+          const intersectionRect = new view.DOMRect(x, y, width, height);
+          // The opaque foreground panel can cover only one control, far from the frame center.
+          const covered = [...doc.querySelectorAll<HTMLElement>('body *')].some(panel => {
+            if (target.contains(panel) || panel.contains(target)) return false;
+            const other = panel.getBoundingClientRect();
+            const left = Math.max(x, other.left), right = Math.min(x + width, other.right);
+            const top = Math.max(y, other.top), bottom = Math.min(y + height, other.bottom);
+            return left < right && top < bottom && view.getComputedStyle(panel).opacity !== '0' &&
+              doc.elementFromPoint((left + right) / 2, (top + bottom) / 2) === panel;
+          });
+          const entry = Object.assign(new IntersectionEntry(isIntersecting && target.checkVisibility() && !covered), {
+            target, isIntersecting, boundingClientRect: rect, intersectionRect, rootBounds: bounds,
+            intersectionRatio: isIntersecting ? width * height / (rect.width * rect.height) : 0,
+          });
+          queueMicrotask(() => { if (this.targets.has(target)) this.notify([entry]); });
         }
-        disconnect() {}
+        disconnect() { this.targets.clear(); }
       },
     });
-    view.Element.prototype.checkVisibility = function () { return this.isConnected; };
-    const controls = [...doc.querySelectorAll('select,button,#editor')];
-    Object.defineProperties(view.HTMLElement.prototype, {
-      getBoundingClientRect: { value(this: HTMLElement) {
-        if (this === iframe) return new view.DOMRect(300, 40, 240, 200);
-        if (this.style.position === 'fixed' || this.style.position === 'absolute') {
-          return new view.DOMRect(parseFloat(this.style.left), parseFloat(this.style.top),
-            parseFloat(this.style.width), parseFloat(this.style.height));
-        }
-        const index = controls.findIndex(control => control.id === this.id);
-        return index < 0 ? bounds : new view.DOMRect(10, 10 + 40 * index, 160, 30);
-      } },
-      getClientRects: { value(this: HTMLElement) { return [this.getBoundingClientRect()]; } },
-      ...Object.fromEntries(['clientWidth', 'clientHeight', 'offsetWidth', 'offsetHeight'].map(key => [key, {
-        get(this: Element) { return this.getBoundingClientRect()[key.endsWith('Width') ? 'width' : 'height']; },
-      }])),
-      scrollIntoView: { value() {} },
-    });
-    doc.elementFromPoint = (x, y) => [...doc.querySelectorAll<HTMLElement>('select,button,#editor,iframe,[style]')].reverse().find(element => {
-      if (element.style.pointerEvents === 'none') return false;
-      const box = element.getBoundingClientRect();
-      return x >= box.left && x < box.right && y >= box.top && y < box.bottom;
-    }) ?? doc.body;
     for (const type of ['input', 'change', 'click']) doc.addEventListener(type, event => {
       const control = event.target as HTMLElement;
       if (control.tagName === 'SELECT') events.push(name + ':' + type + ':' + (control as HTMLSelectElement).value);
       else events.push(name + ':' + type + ':' + control.id);
     }, true);
+  }
+
+  if (fault === 'covered') {
+    // Only the child select is covered in host coordinates. The rest of the iframe is exposed.
+    const page = documents.page;
+    const panel = page.createElement('aside');
+    panel.style.cssText = 'position:fixed;left:310px;top:50px;width:160px;height:30px;z-index:1;background:white';
+    page.body.append(panel);
+    expect(detail.elementFromPoint(90, 25) === original).toBe(true);
+    expect(page.elementFromPoint(390, 65) === panel).toBe(true);
+    expect(page.elementFromPoint(390, 80) === iframe).toBe(true);
+    expect(page.elementFromPoint(90, 25) === page.querySelector('select')).toBe(true);
+    expect(page.elementFromPoint(640, 100)).toBeNull();
   }
 
   // Model an application that applies textupdate to its own visible draft.
@@ -341,6 +360,7 @@ async function replay(surface: Surface, entry: Entry, action: Write, fault: Faul
     if (fault === 'replaced') expect(result.error).toMatch(/替换|变化|变更|改变|脱离|失效|移除|replaced|detached|changed/i);
     if (fault === 'preparation') expect(result.error).toMatch(reasons.closed);
     if (fault === 'lookupTimeout') expect(result.error).toMatch(reasons.timeout);
+    if (fault === 'covered') expect(result.error).toMatch(/遮挡|阻挡|挡住|覆盖|不可见|无法命中|拦截|obscured|covered|occluded/i);
   }
 }
 
@@ -360,3 +380,4 @@ describe.each(['page', 'frame'] as const)('%s 写操作回执', surface => {
 it('可信脚本触发提交后页面崩溃，回执未确认', () => replay('page', 'session', 'eval', 'crashed'));
 it('普通文本框已收到填写事件后回执超时，禁止重发', () => replay('page', 'cli', 'fill', 'timeout'));
 it('普通文本框定位超时时未派发填写', () => replay('page', 'cli', 'fill', 'lookupTimeout'));
+it('父页只挡住子页下拉框时不写入同名控件或继续后继步骤', () => replay('frame', 'cli', 'select', 'covered'));

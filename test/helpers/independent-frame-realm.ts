@@ -4,6 +4,72 @@ type HandleRead = string | ((value: unknown, arg?: unknown) => unknown);
 type FrameRead = string | ((arg?: unknown) => unknown);
 export type FrameTransport = (request: string, deliver: () => unknown) => unknown;
 
+// Opt-in layout for flat, untransformed jsdom fixtures. The test owns each control's
+// rectangle in its own document. An iframe's content viewport starts at its borderless origin.
+export function layoutFlatDocument(doc: Document, viewport: DOMRect, box: (node: HTMLElement) => DOMRect | undefined) {
+  const view = doc.defaultView!;
+  const style = doc.createElement('style');
+  style.textContent = `
+    * { transform: none; translate: none; rotate: none; scale: none; perspective: none; zoom: 1; opacity: 1; }
+    html, body, iframe { margin: 0; border: 0; padding: 0; }
+  `;
+  doc.head.append(style);
+  if (typeof view.DOMMatrixReadOnly !== 'function') {
+    // Never silently project a scaled, rotated or skewed document onto an identity matrix.
+    class IdentityMatrix {
+      readonly is2D = true;
+      readonly isIdentity = true;
+      readonly a = 1; readonly b = 0; readonly c = 0; readonly d = 1; readonly e = 0; readonly f = 0;
+      constructor(transform?: string) {
+        if (transform && transform !== 'none' && transform.replace(/\s/g, '') !== 'matrix(1,0,0,1,0,0)') {
+          throw new Error('This fixture has no transformed boxes');
+        }
+      }
+    }
+    Object.defineProperty(view, 'DOMMatrixReadOnly', { value: IdentityMatrix });
+  }
+  Object.defineProperties(view, { innerWidth: { value: viewport.width }, innerHeight: { value: viewport.height } });
+  for (const frame of doc.querySelectorAll('iframe')) {
+    const bounds = box(frame);
+    if (bounds) Object.assign(frame.style, { width: bounds.width + 'px', height: bounds.height + 'px' });
+  }
+  function bounds(node: HTMLElement) {
+    if (!node.isConnected || node.closest('[hidden]') || node.style.display === 'none') return new view.DOMRect();
+    if (node === doc.body || node === doc.documentElement) return viewport;
+    const fixed = box(node);
+    if (fixed) return fixed;
+    const css = node.style;
+    if (css.position === 'fixed' || css.position === 'absolute') {
+      const values = [css.left, css.top, css.width, css.height].map(parseFloat);
+      if (values.every(Number.isFinite)) return new view.DOMRect(...values);
+    }
+    return new view.DOMRect();
+  }
+  Object.defineProperties(view.HTMLElement.prototype, {
+    getBoundingClientRect: { value(this: HTMLElement) { return bounds(this); } },
+    getClientRects: { value(this: HTMLElement) {
+      const rect = bounds(this);
+      return rect.width > 0 && rect.height > 0 ? [rect] : [];
+    } },
+    ...Object.fromEntries(['clientWidth', 'clientHeight', 'offsetWidth', 'offsetHeight'].map(key => [key, {
+      get(this: HTMLElement) { return bounds(this)[key.endsWith('Width') ? 'width' : 'height']; },
+    }])),
+  });
+  view.Element.prototype.checkVisibility = function () {
+    return this.getClientRects().length > 0 && view.getComputedStyle(this).visibility !== 'hidden';
+  };
+  doc.elementsFromPoint = (x, y) => {
+    const inside = (rect: DOMRect) => x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom;
+    if (!inside(viewport)) return [];
+    return [...doc.querySelectorAll<HTMLElement>('html, body, body *')].reverse().filter(node => {
+      if (!inside(bounds(node))) return false;
+      const css = view.getComputedStyle(node);
+      return css.display !== 'none' && css.visibility !== 'hidden' && css.pointerEvents !== 'none';
+    }).sort((a, b) => (Number(b.style.zIndex) || 0) - (Number(a.style.zIndex) || 0));
+  };
+  doc.elementFromPoint = (x, y) => doc.elementsFromPoint(x, y)[0] ?? null;
+}
+
 class RendererHandle {
   constructor(
     readonly evaluate: (read: HandleRead, arg?: unknown) => Promise<unknown>,

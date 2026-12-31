@@ -45,6 +45,7 @@ async function workbench(twoWindows = false, device: {
   if (twoWindows) targets.push({ id: 'other', type: 'page', title: '第二份订单' });
   let observed = 'orders';
   const photos: RunSceneOptions[] = [];
+  const highlighted: RunSceneOptions[] = [];
   const clicked: Locator[] = [];
   const regions: Locator[] = [];
   const select = (id: string) => {
@@ -52,20 +53,29 @@ async function workbench(twoWindows = false, device: {
     observed = id;
   };
   const unexpected = () => { throw new Error('Unexpected device operation'); };
+  const capture = async ({ target = observed, highlight }: RunSceneOptions = {}) => {
+    photos.push({ target, highlight });
+    if (device.screenshot) return device.screenshot({ target, highlight });
+    if (target === 'orders') return host;
+    if (target === 'details-pane') return guest;
+    throw new Error('Unavailable renderer ' + target);
+  };
   const adapter: BridgeAdapter = {
     connect: async () => {}, disconnect: async () => {},
     getConnectionState: () => ({ connected: true, connectedPort: 9222 }),
     listTargets: () => targets, selectTarget: select,
     snapshot: async () => [{ ...button, text: observed }],
     snapshotTarget: async id => { select(id); return adapter.snapshot(); },
-    screenshot: async ({ target = observed, highlight }: RunSceneOptions = {}) => {
-      photos.push({ target, highlight });
-      if (device.screenshot) return device.screenshot({ target, highlight });
-      if (target === 'orders') return host;
-      if (target === 'details-pane') return guest;
-      throw new Error('Unavailable renderer ' + target);
+    screenshot: capture,
+    captureRunScene: async (options, framing) => {
+      if (framing === 'required' || framing === 'editor') {
+        const { target, highlight } = options ?? {};
+        if (!highlight || !targets.some(t => t.id === target)) throw new Error('Missing highlight or target');
+        highlighted.push({ target, highlight });
+      }
+      return capture(options);
     },
-    captureClickScene: (highlight, target) => adapter.screenshot({ highlight, target }),
+    captureClickScene: (highlight, target) => capture({ highlight, target }),
     locateVisual: async locator => {
       regions.push(locator);
       return { x: 0, y: 0, width: 1, height: 1, visible: true, inViewport: true };
@@ -135,7 +145,7 @@ async function workbench(twoWindows = false, device: {
     await vi.waitFor(() => expect(downloads).toHaveLength(1));
     return JSON.parse(await downloads[0].text());
   };
-  return { call, open, photos, clicked, regions, doc, control, preview, card, renameSelected, exported, state: bridge.getState };
+  return { call, open, photos, highlighted, clicked, regions, doc, control, preview, card, renameSelected, exported, state: bridge.getState };
 }
 
 it.each([false, true])('Agent 补图和保存编辑使用步骤归属，观察仍留在详情页，双主窗口=%s', async two => {
@@ -165,6 +175,7 @@ it.each([false, true])('Agent 补图和保存编辑使用步骤归属，观察�
     { target: end.target, highlight: button },
     ...(two ? [] : [{ target: 'orders', highlight: { ...button, name: '审核订单' } }]),
   ]);
+  expect(app.highlighted).toEqual(app.photos);
   expect(app.state().run).toBeUndefined();
   expect(app.clicked).toEqual([]);
   expect(await app.call('page.screenshot')).toMatchObject({ ok: true, data: { pngBase64: guest.toString('base64') } });

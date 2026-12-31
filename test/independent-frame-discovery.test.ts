@@ -7,7 +7,7 @@ import { enumerateTargets, findTarget, type TargetEntry } from '../src/cdp/targe
 import { runCli } from '../src/cli';
 import type { Script } from '../src/types/step';
 import { independentDom } from './helpers/independent-dom';
-import { independentFrameRealm, type FrameTransport } from './helpers/independent-frame-realm';
+import { independentFrameRealm, layoutFlatDocument, type FrameTransport } from './helpers/independent-frame-realm';
 
 const raw = [{ id: 'orders-window', type: 'page', title: '订单主页', url: 'https://orders.test/' }];
 
@@ -94,21 +94,7 @@ function layoutOrder(doc: Document) {
     [choice, new view.DOMRect(20, 50, 160, 32)],
   ]);
   if (frame) boxes.set(frame, new view.DOMRect(250, 10, 220, 110));
-  Object.defineProperties(view, { innerWidth: { value: viewport.width }, innerHeight: { value: viewport.height } });
-  Object.defineProperties(view.HTMLElement.prototype, {
-    getBoundingClientRect: { value(this: HTMLElement) { return boxes.get(this) ?? viewport; } },
-    getClientRects: { value(this: HTMLElement) { return [this.getBoundingClientRect()]; } },
-    clientWidth: { get(this: HTMLElement) { return this.getBoundingClientRect().width; } },
-    clientHeight: { get(this: HTMLElement) { return this.getBoundingClientRect().height; } },
-    offsetWidth: { get(this: HTMLElement) { return this.getBoundingClientRect().width; } },
-    offsetHeight: { get(this: HTMLElement) { return this.getBoundingClientRect().height; } },
-  });
-  doc.elementFromPoint = (x, y) => {
-    const inside = (box: DOMRect) => x >= box.left && x < box.right && y >= box.top && y < box.bottom;
-    if (!inside(viewport)) return null;
-    for (const [node, box] of boxes) if (node.isConnected && inside(box)) return node;
-    return doc.body;
-  };
+  layoutFlatDocument(doc, viewport, node => boxes.get(node));
 }
 
 // Measure the transport boundary of the real input event in the successful run.
@@ -128,7 +114,6 @@ async function replaySelection(byBusinessLine: boolean, reloadAt?: string) {
     controls.push(control);
     const view = doc.defaultView!;
     // jsdom has no paint tree. This fixture has one visible marker above one select.
-    view.Element.prototype.checkVisibility = function () { return this.isConnected; };
     Object.defineProperty(view.HTMLElement.prototype, 'innerText', {
       get(this: HTMLElement) {
         return this === doc.body ? Array.from(this.children, row => row.textContent).join('\n') : this.textContent;
