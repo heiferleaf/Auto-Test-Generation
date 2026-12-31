@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>测试步骤中台</title>
+  <title>Electron Flow Studio</title>
   <style>
     :root {
       /* 深墨蓝工作台：清晰细边承载层级，状态用细色轨配合真实状态文字。 */
@@ -59,14 +59,13 @@
       display: flex; align-items: center; flex-wrap: wrap; gap: 12px; min-height: 36px; min-width: 0;
     }
     .ui-shell-wordmark {
-      position: relative; height: 36px; flex: 0 0 auto; min-width: 220px;
+      min-height: 36px; max-width: 100%; flex: 0 0 auto;
       display: flex; align-items: center; gap: 10px;
     }
-    .ui-shell-wordmark canvas { display: none; pointer-events: none; }
     .ui-shell-brand-mark { width: 28px; height: 28px; flex: 0 0 28px; color: var(--accent); }
     .ui-shell-wordmark-label {
       font-size: 22px; font-weight: 650; letter-spacing: .02em; line-height: 36px; color: var(--text);
-      white-space: nowrap;
+      user-select: text; overflow-wrap: anywhere;
     }
     /* 开场粒子进场：全屏画布挂 body（壳根会被 render() 重建），无控件所以不吃点击 */
     .ui-shell-intro-canvas {
@@ -76,7 +75,6 @@
     /* 进场期间让位给大字：用 opacity 而不是 display —— 保留布局，落点坐标才量得到 */
     body[data-intro-active] .ui-shell-wordmark { opacity: 0 }
     .ui-shell-wordmark { transition: opacity 200ms ease; }
-    .ui-shell-wordmark[data-wordmark-live="true"] .ui-shell-wordmark-label { color: var(--text); }
     .ui-shell-conn { color: var(--muted); font-size: 13px; flex: 0 0 auto; white-space: nowrap; margin-left: auto; }
     .ui-shell-conn::before { content: ""; display: inline-block; width: 7px; height: 7px; margin-right: 8px; border-radius: 50%; background: var(--rec-idle); vertical-align: 1px; }
     .ui-shell-conn[data-connected="true"]::before { background: var(--ok); }

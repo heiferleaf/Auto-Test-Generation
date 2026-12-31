@@ -437,7 +437,7 @@ describe('工作台交互抛光（保存 / 顶栏 / 框选 / 双栏主次）', (
     expect(mount.querySelector('[data-edit-area]')).toBeTruthy();
   });
 
-  it('顶栏产品名是测试步骤中台，不把 VS Code 当产品名，单目标不显示下拉', async () => {
+  it('顶栏产品名是 Electron Flow Studio，不把 VS Code 当产品名，单目标不显示下拉', async () => {
     kernel.listTargets = vi.fn((): any[] => [
       { id: 'main', type: 'page', title: 'VS Code (Electron sample)' },
     ]);
@@ -446,16 +446,19 @@ describe('工作台交互抛光（保存 / 顶栏 / 框选 / 双栏主次）', (
       app: { name: 'VS Code (Electron sample)', version: '1.0.0' },
     });
     const header = mount.querySelector('.ui-shell-header')!;
-    expect(header.textContent).toContain('测试步骤中台');
+    expect(header.textContent).toContain('Electron Flow Studio');
+    expect(header.querySelector('[data-conn-status]')?.textContent).toBe('未连接');
+    expect(document.title).toBe('Electron Flow Studio');
     expect(header.textContent).not.toContain('可视化蒙版');
     expect(mount.querySelector('[data-target-select]')).toBeNull();
     await shell.connect();
     const connected = mount.querySelector('.ui-shell-header')!;
-    expect(connected.textContent).toContain('测试步骤中台');
+    expect(connected.textContent).toContain('Electron Flow Studio');
+    expect(connected.querySelector('[data-product-title]')?.textContent).toBe('Electron Flow Studio');
     expect(connected.textContent).toContain('已连接');
     expect(connected.textContent).not.toContain('VS Code (Electron sample)');
     expect(mount.querySelector('[data-conn-status]')?.getAttribute('title')).toContain('VS Code (Electron sample)');
-    expect(document.title).toBe('测试步骤中台');
+    expect(document.title).toBe('Electron Flow Studio');
     expect(mount.querySelector('[data-target-select]')).toBeNull();
   });
 

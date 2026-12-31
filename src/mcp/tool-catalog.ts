@@ -3,6 +3,7 @@
 
 import { OPTION_ROWS, OPTION_POINTS } from '../cdp/option-observation';
 import { TEXT_CLUES, TEXT_LIMIT } from '../cdp/text-observation';
+import { PRODUCT_NAME } from '../product';
 import { STEP_TYPE_LIST } from '../script/io';
 
 export type JsonSchema = {
@@ -93,7 +94,7 @@ export const TOOL_DEFS: ToolDef[] = [
   {
     name: 'workbench.start',
     description:
-      '启动测试步骤中台（等价 npm run ui），返回实际 URL（端口占用时可能不是 5173）。',
+      `启动 ${PRODUCT_NAME} 网页工作台（等价 npm run ui），返回实际 URL（端口占用时可能不是 5173）。`,
     inputSchema: obj({
       port: { type: 'number', description: 'UI_PORT 覆盖' },
     }),

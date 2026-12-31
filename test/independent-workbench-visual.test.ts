@@ -1,6 +1,6 @@
 import { once } from 'node:events';
 import { createServer, type Server } from 'node:http';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
@@ -8,11 +8,12 @@ import { chromium, type Browser, type Page } from 'playwright';
 import WebSocket, { WebSocketServer } from 'ws';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { Script } from '../src/types/step';
+import { temporaryReports } from './helpers/temporary-reports';
 
 // Only the HTTP and WS boundaries are fixtures. app.boot, CSS, CFG, forms, file IO controls,
 // hit-testing and rendering run unmodified in a real browser. No UiShell methods are called.
 const repo = fileURLToPath(new URL('../', import.meta.url));
-const reports = join(repo, 'test/reports/independent-ui-visual');
+const reports = temporaryReports();
 const LONG_TITLE = '功能测试专用工作区 / 非常长的测试脚本与多层目录 / '.repeat(7) + '付款结果页面 - Controlled Electron Window';
 const targets = [
   { id: 'main', type: 'page', title: LONG_TITLE, url: 'app://controlled/main' },
@@ -34,7 +35,6 @@ const cleanups: Array<() => Promise<void>> = [];
 
 beforeAll(async () => {
   if (!browserLive) return;
-  mkdirSync(reports, { recursive: true });
   appJs = (await build({ entryPoints: [join(repo, 'src/ui/app.ts')], bundle: true, platform: 'browser', format: 'esm', target: 'es2020', write: false })).outputFiles[0].text;
   const executablePath = [process.env.ATG_CHROME_PATH, 'C:/Program Files/Google/Chrome/Application/chrome.exe', chromium.executablePath()].find(path => !!path && existsSync(path));
   browser = await chromium.launch({ headless: true, ...(executablePath ? { executablePath } : {}) });
@@ -215,8 +215,14 @@ async function headerEvidence(page: Page, name: string) {
     await page.locator('[data-action="edit"]').click();
     const detail = page.locator('[data-edit-area]');
     await detail.waitFor();
-    // Opening actual disclosure controls is a user path; inspect displayed text/field values.
-    for (const summary of await detail.locator('details:not([open]) > summary').all()) await summary.click();
+    // The list of closed panels shrinks after each click. Keep indices relative to all panels.
+    const panels = await detail.locator('details').all();
+    for (const panel of panels) {
+      if (await panel.evaluate(node => node.hasAttribute('open'))) continue;
+      await panel.locator(':scope > summary').click();
+      expect(await panel.evaluate(node => node.hasAttribute('open'))).toBe(true);
+    }
+    expect(await detail.locator('details[open]').count()).toBe(panels.length);
     const rendered = await detail.evaluate(element => ({ text: (element as HTMLElement).innerText, fields: [...element.querySelectorAll<HTMLInputElement>('input,textarea')].map(field => field.value) }));
     const expectedPath = id === 'wait-visible'
       ? '#checkout > section.payment > button[data-action="continue-payment"]'

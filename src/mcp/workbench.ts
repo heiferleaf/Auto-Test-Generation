@@ -1,4 +1,4 @@
-// 拉起 / 停止测试步骤中台（npm run ui → src/ui/serve.ts）。
+// 拉起 / 停止网页工作台（npm run ui → src/ui/serve.ts）。
 // 子进程 stdout 必须 pipe：MCP 自己的 stdout 专给 JSON-RPC，不能被工作台日志污染。
 
 import { spawn, type ChildProcess } from 'node:child_process';

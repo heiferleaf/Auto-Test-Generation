@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import type { Browser } from 'playwright';
+import type { Browser, Page } from 'playwright';
 import { browserEvidence, browserLive, browserWorkbench, launchContractBrowser } from './helpers/independent-ui-browser';
 import { browserExport, browserImport, fullLocator, identity, scriptOf } from './helpers/independent-ui-contract';
 
@@ -9,17 +9,54 @@ beforeAll(async () => { if (browserLive) browser = await launchContractBrowser()
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 afterAll(async () => { await browser?.close(); });
 
+async function expandEditorSections(page: Page) {
+  const area = page.locator('[data-edit-area]');
+  await area.waitFor();
+  // Opening one panel changes the set of closed panels. Index all panels so the next locator stays put.
+  const panels = await area.locator('details').all();
+  for (const panel of panels) {
+    if (await panel.evaluate(node => node.hasAttribute('open'))) continue;
+    await panel.locator(':scope > summary').click();
+    expect(await panel.evaluate(node => node.hasAttribute('open'))).toBe(true);
+  }
+  expect(await area.locator('details[open]').count()).toBe(panels.length);
+}
+
 (browserLive ? describe : describe.skip)('independent approved design real browser behavior', () => {
-  it.each([[1500, 1000], [1280, 800], [1024, 768]])('renders clear selectable opaque brand text at %i×%i', async (width, height) => {
+  it.each([[1500, 1000], [1280, 800], [1024, 768], [480, 800]])('renders clear selectable opaque brand text at %i×%i', async (width, height) => {
     const app = await browserWorkbench(browser, width, height); cleanups.push(app.close);
     const measured = await app.page.locator('.ui-shell-wordmark-label').evaluate(element => {
       const style = getComputedStyle(element); const box = element.getBoundingClientRect();
       const range = document.createRange(); range.selectNodeContents(element); getSelection()!.removeAllRanges(); getSelection()!.addRange(range);
-      return { text: element.textContent, selectedText: getSelection()!.toString(), color: style.color, opacity: style.opacity, userSelect: style.userSelect, width: box.width, height: box.height };
+      const status = document.querySelector<HTMLElement>('[data-conn-status]')!;
+      // A clipped label can still return its entire text through the selection API.
+      function readable(node: Element) {
+        const contents = document.createRange();
+        contents.selectNodeContents(node);
+        const ink = contents.getBoundingClientRect();
+        if (!ink.width || !ink.height || ink.left < 0 || ink.top < 0 || ink.right > innerWidth || ink.bottom > innerHeight) return false;
+        for (let item: Element | null = node; item; item = item.parentElement) {
+          const css = getComputedStyle(item);
+          const bounds = item.getBoundingClientRect();
+          if (css.visibility !== 'visible' || Number(css.opacity) === 0) return false;
+          if (css.overflowX !== 'visible' && (ink.left < bounds.left - 1 || ink.right > bounds.right + 1)) return false;
+          if (css.overflowY !== 'visible' && (ink.top < bounds.top - 1 || ink.bottom > bounds.bottom + 1)) return false;
+        }
+        return true;
+      }
+      const connection = status.getBoundingClientRect();
+      return { text: element.textContent, selectedText: getSelection()!.toString(), color: style.color, opacity: style.opacity, userSelect: style.userSelect, width: box.width, height: box.height,
+        title: document.title, status: status.innerText, readableTitle: readable(element), readableStatus: readable(status),
+        separate: box.right <= connection.left || box.left >= connection.right || box.bottom <= connection.top || box.top >= connection.bottom };
     });
     const alpha = measured.color.startsWith('rgba') ? Number(measured.color.match(/,\s*([.\d]+)\s*\)$/)?.[1]) : measured.color === 'transparent' ? 0 : 1;
     await browserEvidence(app.page, `brand-${width}x${height}`, measured);
-    expect.soft(measured.text).toBe('测试步骤中台'); expect.soft(measured.selectedText).toBe('测试步骤中台');
+    expect.soft(measured.text).toBe('Electron Flow Studio'); expect.soft(measured.selectedText).toBe('Electron Flow Studio');
+    expect.soft(measured.title).toBe('Electron Flow Studio');
+    expect.soft(measured.status).toBe('已连接');
+    expect.soft(measured.readableTitle).toBe(true);
+    expect.soft(measured.readableStatus).toBe(true);
+    expect.soft(measured.separate).toBe(true);
     expect.soft(alpha).toBeGreaterThan(0); expect.soft(Number(measured.opacity)).toBeGreaterThanOrEqual(0.9);
     expect.soft(measured.userSelect).not.toBe('none'); expect.soft(measured.width).toBeGreaterThan(100); expect.soft(measured.height).toBeGreaterThan(20);
     expect(app.errors).toEqual([]);
@@ -57,7 +94,7 @@ afterAll(async () => { await browser?.close(); });
     const app = await browserWorkbench(browser, width, height); cleanups.push(app.close);
     await browserImport(app.page, scriptOf({ id: 'edit-boundary', type: 'waitUntil', source: 'agent', params: { timeoutMs: 8000, assertion: { kind: 'textContains', locator: fullLocator, value: '发送成功' } } }));
     await app.page.locator('[data-cfg-node="edit-boundary"]').click(); await app.page.locator('[data-action="edit"]').click();
-    for (const summary of await app.page.locator('[data-edit-area] details:not([open]) > summary').all()) await summary.click();
+    await expandEditorSections(app.page);
     const measured = await app.page.evaluate(() => {
       const rect = (element: Element | null) => { if (!element) return undefined; const b = element.getBoundingClientRect(); return { left: b.left, right: b.right, top: b.top, bottom: b.bottom, width: b.width, height: b.height }; };
       const detail = document.querySelector('[data-detail-open="true"]');
@@ -88,7 +125,7 @@ afterAll(async () => { await browser?.close(); });
     const locator = scope === 'element' ? fullLocator : undefined;
     await browserImport(app.page, scriptOf({ id: 'native-condition', type: 'waitUntil', source: 'agent', target: 'nested', params: { timeoutMs: 7001, assertion: { kind: 'textContains', value: ' 原值 ', ...(locator ? { locator } : {}) } } }));
     await app.page.locator('[data-cfg-node="native-condition"]').click(); await app.page.locator('[data-action="edit"]').click();
-    for (const summary of await app.page.locator('[data-edit-area] details:not([open]) > summary').all()) await summary.click();
+    await expandEditorSections(app.page);
     const details = await app.page.locator('[data-edit-area]').evaluate(element => ({ text: (element as HTMLElement).innerText, fields: [...element.querySelectorAll<HTMLInputElement>('input,textarea')].map(field => field.value) }));
     expect(await app.page.locator('[data-edit-field="assertion.value"]').inputValue()).toBe(' 原值 ');
     if (locator) {

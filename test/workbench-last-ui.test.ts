@@ -173,20 +173,23 @@ describe('详情关闭 X，内部可滚', () => {
 });
 
 describe('顶栏安静产品名 + 网页标题', () => {
-  it('可见文案是测试步骤中台 + 已连接，完整窗口 title 只在 tooltip', async () => {
-    const kernel = makeKernel('1.txt - cursor - Visual Studio Code');
+  it('可见文案是 Electron Flow Studio + 已连接，完整窗口 title 只在 tooltip', async () => {
+    const title = '1.txt - cursor - Visual Studio Code · ' + '工作区与未保存的文件列表'.repeat(25);
+    const kernel = makeKernel(title);
     const { mount, shell } = boot(kernel);
-    expect(document.title).toBe('测试步骤中台');
-    expect(mount.querySelector('[data-product-title]')?.textContent).toBe('测试步骤中台');
+    expect(document.title).toBe('Electron Flow Studio');
+    expect(mount.querySelector('[data-product-title]')?.textContent).toBe('Electron Flow Studio');
     expect(mount.querySelector('[data-wordmark]')).toBeTruthy();
     await shell.connect();
     const header = mount.querySelector('.ui-shell-header')!;
-    expect(header.textContent).toContain('测试步骤中台');
+    expect(header.textContent).toContain('Electron Flow Studio');
+    expect(document.title).toBe('Electron Flow Studio');
     expect(header.textContent).toContain('已连接');
     expect(header.textContent).not.toMatch(/1\.txt/);
     expect(header.textContent).not.toContain('cursor - Visual Studio Code');
     const status = mount.querySelector('[data-conn-status]') as HTMLElement;
     expect(status.textContent).toBe('已连接');
-    expect(status.title).toBe('1.txt - cursor - Visual Studio Code');
+    expect(status.title).toBe(title);
+    expect(header.textContent).not.toContain('工作区与未保存的文件列表');
   });
 });

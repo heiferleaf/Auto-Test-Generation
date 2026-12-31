@@ -45,13 +45,13 @@ function showPicture(stage: HTMLElement, step: Step, image?: string): void {
 
 /** Standalone reader. It cannot construct an execution session, even when the online tab has one. */
 export function openScriptPreview(mount: HTMLElement, id: string): void {
-  document.title = WORDMARK_TEXT + ' · 离线查看';
+  document.title = WORDMARK_TEXT;
   mount.classList.add('ui-shell-app');
   mount.dataset.layout = 'shot';
   mount.innerHTML = `
     <header class="ui-shell-header">
       <div class="ui-shell-header-brand">
-        <span class="ui-shell-wordmark-label"></span>
+        <span class="ui-shell-wordmark-label" data-product-title="true"></span>
         <span class="ui-shell-conn">离线查看</span>
       </div>
       <div class="ui-shell-actions">

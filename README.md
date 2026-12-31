@@ -1,4 +1,4 @@
-# Auto-Test-Generation
+# Electron Flow Studio
 
 > 面向 **Electron 桌面客户端** 的测试自动化平台。底层用 CDP 控制真实软件，对外以 **Skill + MCP** 提供能力，支持 **Agent 驱动** 与 **脚本回放** 两种模式。
 

@@ -1,4 +1,4 @@
-﻿# 测试步骤中台 — M3 软件设计
+﻿# Electron Flow Studio — M3 软件设计
 
 > 配套：`docs/requirements/requirements.md`（产品目标与用例）、`docs/architecture/architecture.md`（技术选型与模块边界）、`docs/design/visual-mask-ui-spec.md`（工作台交互基线）。
 > 本文维护执行契约。2026 年 11 月的独立审查发现部分设计没有满足需求，遗留问题见[复核范围](../audit/2026-11-21-open-requirements.md)。目标与失败归属见[专项设计](target-identity-and-failure-subject-20261106.md)。变更遵循[回放设计](electron-coverage-and-replay.md)和最新工作台时序，遇到冲突以确认的需求为准。
@@ -15,7 +15,7 @@ Script 的叶步骤和 if、while 条件可把 `target` 写成 `{"frameText":"�
 
 需求主线以 `docs/requirements/requirements.md` §1.1 的 S1–S4 为准：常用的是 Agent 经 MCP 分析/生成/增量维护功能脚本、稳定功能回归，以及辅助两者的工作台理解与高亮；Agent 准备后由用户亲自录制是低频增强，复用前三类能力。录制不是生成/回归的前置；自动监听版本更新和专用建议/修复 Tool 是后续增强，应用更新后的脚本维护本身属于当前主场景。以下既有接口说明不代表四类场景已完整交付。
 
-产品名是 **测试步骤中台**。当前交付叠在同一套内核上，不是三套互不相通的系统：
+**Electron Flow Studio** 通过以下三个入口使用同一套执行内核。
 
 1. **工作台**是本地网页。普通入口供编辑、运行、录制及查看现场。离线入口可独立查看流程和保存的步骤图，只有本地导入和查看操作。
 2. **stdio MCP** 由客户端在项目根目录通过 `npm --silent run mcp` 启动。Agent 可以发现软件、观察和操作、导入导出、回归、获取结果或生成预览链接。脚本回放不依赖用户打开浏览器。
@@ -55,7 +55,7 @@ Script 的叶步骤和 if、while 条件可把 `target` 写成 `{"frameText":"�
 │  Codex / MCP 宿主 + Skill（electron-cdp-test）             │
 │  stdio MCP：npm run mcp  →  src/mcp/main.ts               │
 ├──────────────────────────────────────────────────────────┤
-│  测试步骤中台网页：src/ui/（app.ts / shell.ts / cfg-view） │
+│  Electron Flow Studio网页：src/ui/（app.ts / shell.ts / cfg-view） │
 │  真机经 WS 桥：ws-kernel ↔ bridge-server                   │
 ├──────────────────────────────────────────────────────────┤
 │  内核（MCP 与 UI 共用）                                    │
@@ -198,7 +198,7 @@ Agent 默认不要替人按录制。人要自己在窗口里点时，告诉他�
 
 ## 7 工作台视图
 
-工作台标题为“测试步骤中台”。当前连接状态只用于普通入口。离线查看使用独立的脚本读取和展示路径。用户看到“离线查看”，可以查看流程、缩放和选择步骤，不提供目标连接、执行、录制或点选。以下涉及运行及编辑的规则仅适用于普通入口。
+工作台标题为“Electron Flow Studio”。当前连接状态只用于普通入口。离线查看使用独立的脚本读取和展示路径。用户看到“离线查看”，可以查看流程、缩放和选择步骤，不提供目标连接、执行、录制或点选。以下涉及运行及编辑的规则仅适用于普通入口。
 
 - **没有整页文档滚动**：`html/body/#app` 都是 `overflow: hidden`。CFG 再高也只在栏内 **平移/缩放**，不要冒出页面滚动条。
 - **点阵在 CFG 画布上**（`[data-cfg-dots]`），不铺顶栏。页面壳只留跟指针的雾块。
@@ -221,7 +221,7 @@ src/
   recorder/              事件 → Step
   script/io.ts           导入导出与 schema 校验
   script/version-store.ts 可选数据层（UI 默认不挂；产品化见需求插件节）
-  ui/                    测试步骤中台（serve + 桥 + shell + cfg-view）
+  ui/                    Electron Flow Studio（serve + 桥 + shell + cfg-view）
   mcp/                   stdio 入口、tool-catalog、dispatch、session
   cli.ts / cli-main.ts   命令行跑脚本（工作台与 MCP 仍复用 runCli）
   index.ts               库导出，避免从内部路径掏 connect/snapshot

@@ -13,15 +13,15 @@
 // 34 处调用点（连接变化、插入步骤、选中步骤）都会触发。挂壳内只能靠实例字段记"播没播过"
 // 来防重播，挂 body 之外则整类 bug 不存在。
 //
-// 落点由实测的 .ui-shell-wordmark 矩形换算，量不到就整个不演——宁可不平移，也不飞到错地方。
+// 落点由实测的顶栏文字矩形换算，避开左侧图标。
 
 import { WORDMARK_TEXT } from './wordmark';
 
-// ---- 顶栏字标几何（与 wordmark.ts 一一对应，落点换算依赖这些值）----
+// ---- 以顶栏文字的 CSS 尺寸为基准，离屏采样 ----
 const WORD_CSS_W = 248;
 const WORD_CSS_H = 36;
 const WORD_DPR = 2;
-/** 超采样倍数：顶栏画布太小（496×72），直接取点不够铺满大字，放大 3 倍再采样。 */
+/** 直接取点不够铺满大字，放大 3 倍再采样。 */
 export const INTRO_SUPERSAMPLE = 3;
 export const INTRO_RASTER_W = WORD_CSS_W * WORD_DPR * INTRO_SUPERSAMPLE; // 1488
 export const INTRO_RASTER_H = WORD_CSS_H * WORD_DPR * INTRO_SUPERSAMPLE; // 216
@@ -29,9 +29,7 @@ export const INTRO_RASTER_H = WORD_CSS_H * WORD_DPR * INTRO_SUPERSAMPLE; // 216
 const LANDING_DIVISOR = WORD_DPR * INTRO_SUPERSAMPLE; // 6
 
 // ---- 采样 ----
-// 步长实测（Chromium，1488×216 超采样，「测试步骤中台」6 字）：step3 → 6157 颗，
-// step4 → 3482 颗，step5 → 2225 颗。取 4：颗粒够多撑得起字形，而大字下间距
-// 5.2 CSS px 明显大于颗粒边长 3.2 px —— 看得见一颗颗，不糊成实心块。
+// 步长给大字的颗粒留缝，同时保留细笔画。
 export const INTRO_SAMPLE_STEP = 4;
 const INTRO_ALPHA_MIN = 90;
 /** 少于这个数就说明文字没画出来（字体缺失、画布异常），按"不演"处理。 */
@@ -69,7 +67,7 @@ const INTRO_DAMPING_END = 0.35;
 const INTRO_IMPULSE = 26;
 const INTRO_TANGENT = 3; // 切向抖动幅度，让炸开不是规整的放射线
 const INTRO_BIG_RADIUS = 1.6; // 大字状态下颗粒的半边长（CSS px），留缝才看得见一颗颗
-const INTRO_LAND_RADIUS = 0.675; // 落到顶栏时的半边长（= wordmark.ts 的 1.35 设备像素 @dpr2）
+const INTRO_LAND_RADIUS = 0.675; // 落到顶栏时的半边长（CSS px）
 export const INTRO_SWEEP_MS = 120; // 飘散按 x 坐标左→右扫掠错峰
 // 淡入错峰。注意语义：不是"起飞错峰"——粒子出生就站在大字上，delay 只决定谁先亮。
 // 取大了会变成"字一颗颗慢慢长出来"，那是另一种形式的慢慢聚拢，正是用户不要的。
@@ -239,23 +237,28 @@ function centroidOf(points: Pt[]): Pt {
   return { x: sx / n, y: sy / n };
 }
 
-/** 默认栅格化器：与 wordmark.ts 的取样同源，只是分辨率放大 INTRO_SUPERSAMPLE 倍。 */
+/** 使用顶栏字号和字距。系统字体较宽时限制绘制宽度，保留完整名称。 */
 function defaultRasterize(text: string, w: number, h: number): Uint8ClampedArray | null {
   const c = document.createElement('canvas');
   c.width = w;
   c.height = h;
-  const ctx = c.getContext('2d');
-  if (!ctx) return null;
-  const s = h / (WORD_CSS_H * WORD_DPR); // 起笔 x=10、基线 +1 都按同一倍数放大，保证形状与顶栏一致
-  ctx.fillStyle = '#fff';
-  ctx.font = `600 ${Math.round(h * 0.62)}px system-ui, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif`;
-  ctx.textBaseline = 'middle';
-  ctx.fillText(text, 10 * s, h / 2 + s);
   try {
+    const ctx = c.getContext('2d');
+    if (!ctx) return null;
+    const size = 22 * (h / WORD_CSS_H);
+    ctx.font = `650 ${size}px system-ui, "Segoe UI", "PingFang SC", sans-serif`;
+    ctx.letterSpacing = `${0.02 * size}px`;
+    ctx.textBaseline = 'middle';
+    ctx.fillText(text, 0, h / 2, w);
     return ctx.getImageData(0, 0, w, h).data;
   } catch {
     return null; // 画布被污染等：返回 null，调用方按"不演"处理
   }
+}
+
+function wordmarkRect(host: HTMLElement): DOMRect {
+  const label = host.querySelector('.ui-shell-wordmark-label')?.getBoundingClientRect();
+  return label?.width && label.height ? label : host.getBoundingClientRect();
 }
 
 function defaultReducedMotion(): boolean {
@@ -279,13 +282,15 @@ export interface IntroOptions {
 export function playIntro(options: IntroOptions = {}): boolean {
   const doc = options.doc ?? (typeof document === 'undefined' ? null : document);
   if (!doc || !doc.body) return false;
+  const body = doc.body;
+  if (body.hasAttribute('data-intro-active') || body.querySelector('[data-intro-overlay]')) return false;
   const random = options.random ?? Math.random;
   const reducedMotion = options.isReducedMotion ?? defaultReducedMotion;
   if (reducedMotion()) return false;
 
   let mark: HTMLElement | null = doc.querySelector<HTMLElement>('.ui-shell-wordmark');
   if (!mark) return false;
-  const measured = mark.getBoundingClientRect();
+  const measured = wordmarkRect(mark);
   // 量不到（jsdom 恒全 0、页面未布局）就不演：硬猜坐标只会让粒子飞到一个不存在的位置
   if (!measured || !measured.width || !measured.height) return false;
 
@@ -320,43 +325,39 @@ export function playIntro(options: IntroOptions = {}): boolean {
   canvas.className = 'ui-shell-intro-canvas';
   canvas.setAttribute('data-intro-overlay', 'true');
   canvas.setAttribute('aria-hidden', 'true'); // 字标文字本身已在 DOM 里，重复播报是噪音
-  doc.body.appendChild(canvas);
-  doc.body.setAttribute('data-intro-active', '1');
+  body.appendChild(canvas);
+  body.setAttribute('data-intro-active', '1');
 
   // 顶栏字标可能被 render() 重建（连接失败会压横幅，位置会变），脱文档时重量一次落点
   const remeasure = () => {
     const el = doc.querySelector<HTMLElement>('.ui-shell-wordmark');
-    if (!el) return;
+    if (!el) return false;
+    const r = wordmarkRect(el);
+    if (!r.width || !r.height) return false;
     mark = el;
-    const r = el.getBoundingClientRect();
-    if (!r || !r.width || !r.height) return;
     landing = computeLanding(points, r);
+    return true;
   };
 
   const onResize = () => {
+    if (!canvas.isConnected || !remeasure()) return finish();
     vw = win.innerWidth || vw;
     vh = win.innerHeight || vh;
     resizeCanvas();
     big = layoutBigWord(points, { width: vw, height: vh });
     centroid = centroidOf(big);
-    remeasure();
   };
-  win.addEventListener('resize', onResize);
 
   let elapsed = 0;
   let handedOff = false;
   let finished = false;
-  let raf = 0;
+  let raf: number;
   let last = -1;
   let acc = 0;
 
   const tick = () => {
     elapsed += FRAME_MS;
     const t = INTRO_TIMELINE;
-    // 顶栏字标可能被 render() 重建（连接失败压横幅、插入步骤都会触发），新元素位置会变。
-    // 每帧查一次 isConnected（纯属性读取，不触发重排），脱文档就重新量一次落点。
-    // 少了这一步，粒子会照着旧坐标收拢 —— 上一版就是这么飞的。
-    if (mark && !mark.isConnected) remeasure();
     for (const p of particles) {
       if (elapsed < p.delay) continue;
       if (!p.impulsed && elapsed >= p.disperseAt) {
@@ -411,13 +412,17 @@ export function playIntro(options: IntroOptions = {}): boolean {
   const finish = () => {
     if (finished) return;
     finished = true;
-    if (raf) win.cancelAnimationFrame(raf);
+    win.cancelAnimationFrame(raf);
     win.removeEventListener('resize', onResize);
+    win.removeEventListener('pagehide', finish);
+    body.removeAttribute('data-intro-active');
     canvas.remove();
     options.onDone?.();
   };
 
   const frame = (now: number) => {
+    // render() 同步替换字标时跟随新位置。没有接替者就终止，连本帧也不再绘制。
+    if (finished || !canvas.isConnected || (!mark?.isConnected && !remeasure())) return finish();
     if (last < 0) last = now;
     acc += Math.min(Math.max(now - last, 0), MAX_CATCHUP_MS);
     last = now;
@@ -428,7 +433,7 @@ export function playIntro(options: IntroOptions = {}): boolean {
       if (!handedOff && elapsed >= INTRO_TIMELINE.convergeEnd) {
         handedOff = true;
         // 交还字标：CSS 里 .ui-shell-wordmark 有 200ms opacity 过渡，与画布淡出同步
-        doc.body.removeAttribute('data-intro-active');
+        body.removeAttribute('data-intro-active');
       }
     }
     draw();
@@ -438,6 +443,8 @@ export function playIntro(options: IntroOptions = {}): boolean {
     }
     raf = win.requestAnimationFrame(frame);
   };
+  win.addEventListener('resize', onResize);
+  win.addEventListener('pagehide', finish);
   raf = win.requestAnimationFrame(frame);
   return true;
 }

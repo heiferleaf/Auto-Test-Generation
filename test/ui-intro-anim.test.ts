@@ -39,7 +39,7 @@ const INTRO_SRC = readFileSync(join(HERE, '../src/ui/intro.ts'), 'utf8');
 const HTML_SRC = readFileSync(join(HERE, '../src/ui/index.html'), 'utf8');
 const APP_SRC = readFileSync(join(HERE, '../src/ui/app.ts'), 'utf8');
 
-const TEXT = '测试步骤中台';
+const TEXT = 'Electron Flow Studio';
 
 /** 合成 bitmap：把 [x0,x1) × [y0,y1) 涂成不透明，形状可控、不依赖真实字体。 */
 function inkRect(x0: number, y0: number, x1: number, y1: number): Rasterizer {
@@ -448,7 +448,7 @@ describe('降级路径（宁可不演，也不演砸）', () => {
 // 注意：jsdom 没有 matchMedia，实现里"判断不了就当减少动效、不演"，
 // 所以这一组必须注入 isReducedMotion: () => false 才能走到播放分支。
 describe('完整播放（含交接）', () => {
-  let frames: FrameRequestCallback[] = [];
+  let frames: { id: number; callback: FrameRequestCallback }[] = [];
   let clock = 0;
   let getCtx: CtxSpy;
 
@@ -456,14 +456,29 @@ describe('完整播放（含交接）', () => {
     document.body.innerHTML = '';
     frames = [];
     clock = 0;
-    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => { frames.push(cb); return frames.length; });
-    vi.stubGlobal('cancelAnimationFrame', () => {});
+    let nextId = 0;
+    vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => {
+      const id = ++nextId;
+      frames.push({ id, callback });
+      return id;
+    });
+    vi.stubGlobal('cancelAnimationFrame', (id: number) => {
+      frames = frames.filter(frame => frame.id !== id);
+    });
     getCtx = vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(fakeCtx());
   });
 
   afterEach(() => {
-    vi.unstubAllGlobals();
-    vi.restoreAllMocks();
+    try {
+      // 部分用例只观察开场或收拢中的一帧，离页时仍需走正常的动画退出流程。
+      window.dispatchEvent(new Event('pagehide'));
+      expect(frames).toHaveLength(0);
+      expect(document.querySelector('[data-intro-overlay]')).toBeNull();
+      expect(document.body.hasAttribute('data-intro-active')).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
+    }
   });
 
   /** 按固定帧长推进：与实现里的固定步长循环一致，不依赖真实时钟。 */
@@ -473,7 +488,7 @@ describe('完整播放（含交接）', () => {
       frames = [];
       if (!batch.length) return;
       clock += 1000 / 60;
-      for (const cb of batch) cb(clock);
+      for (const { callback } of batch) callback(clock);
     }
   }
 
@@ -504,6 +519,98 @@ describe('完整播放（含交接）', () => {
     expect(document.querySelector('[data-intro-overlay]')).toBeNull();
     expect(done).toBe(1);
     expect(host.isConnected).toBe(true); // 字标元素本身不受影响
+  });
+
+  it('字标宿主移除且没有接替者，立即停止绘制并撤掉全屏动画', () => {
+    const host = stubWordmark(16, 83);
+    const rasterize = vi.fn(INK);
+    expect(playIntro({ rasterize, random: () => 0.5, isReducedMotion: () => false })).toBe(true);
+    pump(8);
+    expect.soft(rasterize.mock.calls[0]?.[0]).toBe(TEXT);
+    const { calls } = getCtx.mock.results[0].value as unknown as ReturnType<typeof fakeCtx>;
+    const drawn = calls.fillRect;
+    expect(drawn).toBeGreaterThan(0);
+    host.remove();
+    pump(2);
+    expect.soft(calls.fillRect).toBe(drawn);
+    expect.soft(document.querySelector('[data-intro-overlay]')).toBeNull();
+    expect.soft(document.body.hasAttribute('data-intro-active')).toBe(false);
+    expect(frames).toHaveLength(0);
+  });
+
+  it.each(['pagehide', '移除画布'])('%s 后停止旧动画、交还字标，并允许再次完整播放', reason => {
+    const host = stubWordmark(16, 83);
+    const original = fakeCtx();
+    getCtx.mockReturnValue(original);
+    const options = { rasterize: INK, random: () => 0.5, isReducedMotion: () => false };
+    expect(playIntro(options)).toBe(true);
+    pump(12);
+    const canvas = document.querySelector('[data-intro-overlay]')!;
+    expect(canvas.isConnected).toBe(true);
+    const drawn = original.calls.fillRect;
+    expect(drawn).toBeGreaterThan(0);
+    if (reason === 'pagehide') {
+      window.dispatchEvent(new Event('pagehide'));
+    } else {
+      canvas.remove();
+      pump(1);
+    }
+    expect(frames).toHaveLength(0);
+    expect(document.querySelector('[data-intro-overlay]')).toBeNull();
+    expect(document.body.hasAttribute('data-intro-active')).toBe(false);
+    expect(host.isConnected).toBe(true);
+
+    const next = fakeCtx();
+    getCtx.mockReturnValue(next);
+    const done = vi.fn();
+    expect(playIntro({ ...options, onDone: done })).toBe(true);
+    const replacement = document.querySelector('[data-intro-overlay]');
+    expect(replacement?.isConnected).toBe(true);
+    expect(replacement).not.toBe(canvas);
+    expect(document.body.hasAttribute('data-intro-active')).toBe(true);
+    pump(160);
+    expect(next.calls.fillRect).toBeGreaterThan(INTRO_MIN_POINTS);
+    expect(original.calls.fillRect).toBe(drawn);
+    expect(done).toHaveBeenCalledTimes(1);
+    expect(frames).toHaveLength(0);
+    expect(document.querySelector('[data-intro-overlay]')).toBeNull();
+    expect(document.body.hasAttribute('data-intro-active')).toBe(false);
+  });
+
+  it('播放期间拒绝重复发起，原画布和原动画仍能正常完成', () => {
+    stubWordmark(16, 83);
+    const done = vi.fn();
+    const options = { rasterize: INK, random: () => 0.5, isReducedMotion: () => false };
+    expect(playIntro({ ...options, onDone: done })).toBe(true);
+    pump(12);
+    const first = document.querySelector('[data-intro-overlay]');
+    expect(first).toBeTruthy();
+    expect(playIntro(options)).toBe(false);
+    expect(document.querySelectorAll('[data-intro-overlay]')).toHaveLength(1);
+    expect(document.querySelector('[data-intro-overlay]')).toBe(first);
+    expect(frames).toHaveLength(1);
+    expect(done).not.toHaveBeenCalled();
+    pump(160);
+    expect(done).toHaveBeenCalledTimes(1);
+    expect(document.querySelector('[data-intro-overlay]')).toBeNull();
+    expect(document.body.hasAttribute('data-intro-active')).toBe(false);
+  });
+
+  it('长字标接近占满宽度时，收拢后首尾都落在实测字标盒内', () => {
+    const box = stubWordmark(16, 83).getBoundingClientRect();
+    // 原 INK 仅覆盖约 134 CSS px。此处保留同样高度，按 6 倍采样在左右各留 5 CSS px。
+    const rasterize = vi.fn(inkRect(30, 41, box.width * 6 - 30, 175));
+    const ctx = fakeCtx();
+    getCtx.mockReturnValue(ctx);
+    expect(playIntro({ rasterize, random: () => 0.5, isReducedMotion: () => false })).toBe(true);
+    pump(124);
+    expect(rasterize.mock.calls[0]?.[0]).toBe(TEXT);
+    expect(ctx.calls.minX).toBeGreaterThanOrEqual(box.left);
+    expect(ctx.calls.minX).toBeLessThan(box.left + 9);
+    expect(ctx.calls.maxX).toBeGreaterThan(box.right - 9);
+    expect(ctx.calls.maxX).toBeLessThanOrEqual(box.right);
+    expect(ctx.calls.minY).toBeGreaterThanOrEqual(box.top);
+    expect(ctx.calls.maxY).toBeLessThanOrEqual(box.bottom);
   });
 
   it('开局头几帧大字就已经画在视口中央（不是从全屏各处往里聚）', () => {

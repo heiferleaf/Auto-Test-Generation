@@ -114,7 +114,6 @@ function boot() {
     : new WsKernel(`ws://${location.host}/kernel-ws`);
 
   const shell = new UiShell({ kernel, mount });
-  document.title = '测试步骤中台';
 
   // 刷新顶部录制指示灯（录制态变化后）。
   const refreshHeader = () => {
