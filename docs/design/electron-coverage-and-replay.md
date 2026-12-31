@@ -1074,6 +1074,10 @@ Node 读取目录配置，汇集匹配预设的程序名、别名、排除项和
 
 HTTP 页面、资源与预览和 WebSocket 升级共用一个请求判定。仅接受本机回环连接以及 `localhost`、`127.0.0.1` 或 `[::1]` 与套接字实际服务端端口组成的 Host，HTTP 默认端口按 80 处理。浏览器 Origin 存在时须等于该 HTTP 工作台的规范来源，空值、`null`、其它域名、协议、端口或多值都拒绝，先判定再读预览或创建内核客户端。控制端点之外的升级关闭。保留不发送 Origin 的可信本地 Node 客户端。实际服务仍只绑定 `127.0.0.1`。会话号和应用端口用于防止投错稿件，不能当口令使用。同机进程共享工作台权限，不具备多租户隔离。来源判据参考 [OWASP WebSocket 指南](https://cheatsheetseries.owasp.org/cheatsheets/WebSocket_Security_Cheat_Sheet.html#origin-header-validation)。
 
+### 5.139 工作台发送前的容量检查
+
+网页内核沿用现有传输上限和 RPC 的发送前校验入口，统计真实序列化后的请求，含工作台分配的请求号、起点、截图计划、预期端口和其他外层字段。正好等于上限允许发送。超出时发送次数为零，不创建待回复项，保留连接。复用同一校验处理重连。不得为统计字节再分配与消息等长的数组。已有 MCP 文件执行策略和脚本格式不变。
+
 ## 6 外部依据
 
 - [HTML 标签激活](https://html.spec.whatwg.org/multipage/forms.html#the-label-element)与[表单提交配置](https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#attr-fs-action)用于核对真实接收方、提交覆盖项及最终地址。

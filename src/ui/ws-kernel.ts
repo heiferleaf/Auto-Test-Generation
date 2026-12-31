@@ -12,9 +12,26 @@ import type { InteractionEvent } from '../recorder/recorder';
 import type { RecordingCoverage } from '../recorder/coverage';
 import { RpcClient, type RpcOptions } from '../transport/rpc-client';
 import { readSessionUpdate, type SessionCursor, type SessionSnapshot } from '../session/shared-state';
+import { WORKBENCH_MESSAGE_BYTES } from '../session/transfer-limit';
 import { ApplicationOffline, checkService, ConnectionMismatch, reopenWorkbench, restoreWorkbench, type WorkbenchIdentity } from './workbench-reconnect';
 
 type Listener = (data: unknown) => void;
+
+function exceedsMessageLimit(payload: string): boolean {
+  // 每个 UTF-16 码元对应 1 到 3 个 UTF-8 字节。只在边界区间扫描，避免复制整份带图稿。
+  if (payload.length * 3 <= WORKBENCH_MESSAGE_BYTES) return false;
+  if (payload.length > WORKBENCH_MESSAGE_BYTES) return true;
+  let bytes = payload.length;
+  for (let i = 0; i < payload.length; i++) {
+    const point = payload.codePointAt(i)!;
+    if (point < 0x80) continue;
+    bytes += point < 0x800 ? 1 : 2;
+    if (bytes > WORKBENCH_MESSAGE_BYTES) return true;
+    // 代理对共占 4 字节，初始长度已计入两个码元，只需补两个字节。
+    if (point > 0xffff) i++;
+  }
+  return false;
+}
 
 export class WsKernel implements UiKernel {
   private transport: RpcClient;
@@ -25,7 +42,7 @@ export class WsKernel implements UiKernel {
   private disposed = false;
   private get ws() { return this.transport.socket; }
   constructor(private url: string, private options: RpcOptions = {}) {
-    this.transport = new RpcClient(url, options);
+    this.transport = this.createTransport();
     this.on('transport-close', () => { this.cursor = undefined; this.targetsCache = []; });
     this.on('session-state', data => {
       if (this.candidate) return; // The handshake installs its verified result below.
@@ -34,6 +51,21 @@ export class WsKernel implements UiKernel {
       if (state.connected && this.expectedPort !== undefined && state.connectedPort !== undefined &&
           state.connectedPort !== this.expectedPort) return;
       this.rememberTargets(state);
+    });
+  }
+
+  private createTransport(): RpcClient {
+    const { validateRequest: validateCustom, ...options } = this.options;
+    return new RpcClient(this.url, {
+      ...options,
+      validateRequest(method, payload) {
+        if (exceedsMessageLimit(payload)) {
+          throw new Error(method === 'playback'
+            ? '回放请求超过工作台传输上限，脚本尚未运行。可点击“导出”下载原稿及配图，再运行较小的脚本。'
+            : '请求超过工作台传输上限，未发送。');
+        }
+        validateCustom?.(method, payload);
+      },
     });
   }
 
@@ -72,7 +104,7 @@ export class WsKernel implements UiKernel {
   async reconnect(expected: WorkbenchIdentity): Promise<SessionSnapshot> {
     if (this.disposed || !expected.sessionId) throw new Error(reopenWorkbench);
     if (this.candidate) throw new Error('正在重新连接工作台。');
-    const next = this.transport.isClosed ? new RpcClient(this.url, this.options) : this.transport;
+    const next = this.transport.isClosed ? this.createTransport() : this.transport;
     this.candidate = next;
     try {
       const snapshot = await restoreWorkbench(next, expected);
