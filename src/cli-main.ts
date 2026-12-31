@@ -10,7 +10,7 @@ import { dirname, parse } from 'node:path';
 import { PlaywrightCdpAdapter } from './cdp/adapter';
 import { CdpError, DEFAULT_CDP_PORT } from './cdp/contracts';
 import { runCli } from './cli';
-import { parseScriptJson } from './script/io';
+import { decodeScriptBytes, parseScriptJson } from './script/io';
 import { ScriptError } from './script/validate';
 import { Recorder } from './recorder/recorder';
 import { formatCoverage } from './recorder/coverage';
@@ -76,7 +76,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
       }
       let script: Script;
       try {
-        script = parseScriptJson(readFileSync(args.script, 'utf-8')) as Script;
+        script = parseScriptJson(decodeScriptBytes(readFileSync(args.script))) as Script;
       } catch (err) {
         if (err instanceof ScriptError) throw err;
         console.error(`读取脚本失败: ${(err as Error).message}`);

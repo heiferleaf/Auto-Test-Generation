@@ -1046,6 +1046,10 @@ Node 读取目录配置，汇集匹配预设的程序名、别名、排除项和
 
 桥接服务按会话保存上次广播的脚本引用。只在同一引用、同一连接且本次为试跑时给已同步的工作台发送省略 `script`、标有 `scriptUnchanged` 的状态。客户端仅在同一会话沿用上次共享稿，检查版本、端口、冲突和断线，不把试跑结果套给同 ID 的步骤，也不重算整稿或重建正在编辑的表单。新订阅、显式 `session.state`、恢复握手、载入和整稿起止发送完整快照。只看连接的 MCP 订阅照旧。公开工具和脚本不变。
 
+### 5.134 命令行与工作台共用文件解码
+
+命令行以字节读取原稿，复用脚本模块的严格 UTF-8 解码和原始 JSON 数字检查。保留现有读取失败退出码、脚本校验错误及合法脚本的执行顺序。
+
 ## 6 外部依据
 
 - [HTML 标签激活](https://html.spec.whatwg.org/multipage/forms.html#the-label-element)与[表单提交配置](https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#attr-fs-action)用于核对真实接收方、提交覆盖项及最终地址。
