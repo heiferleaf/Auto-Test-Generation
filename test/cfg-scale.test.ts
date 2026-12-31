@@ -118,13 +118,44 @@ describe('B4 CFG 规模可读性（§2.6.1）', () => {
     expect(deepEl.querySelector('.ui-shell-cfg-label')?.textContent).toContain('deep');
   });
 
-  it('大脚本渲染正确性：200 步全部渲染为节点', () => {
+  it('200 步逐页按原序恰好可达，返回首页后自动跟随末步，翻页与运行态不写入原稿', () => {
     const steps: Step[] = [];
     for (let i = 0; i < 200; i++) steps.push(leaf(`s${i}`));
     const s = script(steps);
-    const view = new CfgView({ mount: m });
+    const original = structuredClone(s);
+    const ids = original.steps.map(step => step.id);
+    const canvas = m.appendChild(document.createElement('div'));
+    const view = new CfgView({ mount: canvas });
     view.update(s);
-    expect(m.querySelectorAll('[data-cfg-node]').length).toBe(200);
+
+    const visible = () => Array.from(m.querySelectorAll<HTMLElement>('[data-cfg-node]'), node => node.dataset.cfgNode!);
+    const turn = (direction: 'next' | 'prev') => {
+      const button = m.querySelector<HTMLButtonElement>(`[data-action="steps-${direction}"]`);
+      expect(button?.disabled).toBe(false);
+      button!.click();
+    };
+    const pages: string[][] = [];
+    for (let start = 0; start < ids.length;) {
+      if (start > 0) turn('next');
+      const current = visible();
+      expect(current.length).toBeGreaterThan(0);
+      expect(current.length).toBeLessThanOrEqual(128);
+      expect(current).toEqual(ids.slice(start, start + current.length));
+      pages.push(current);
+      start += current.length;
+    }
+    expect(pages.flat()).toEqual(ids);
+    for (let i = pages.length - 2; i >= 0; i--) {
+      turn('prev');
+      expect(visible()).toEqual(pages[i]);
+    }
+    expect(s).toEqual(original);
+
+    expect(visible()).not.toContain('s199');
+    view.setStatus('s199', 'running');
+    expect(visible()).toEqual(pages.at(-1));
+    expect(m.querySelector('[data-cfg-node="s199"]')?.getAttribute('data-cfg-status')).toBe('running');
+    expect(s).toEqual(original);
   });
 
   it('折叠态是视图层、不入 schema：update 后脚本本身不含 collapsed 字段', () => {

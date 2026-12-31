@@ -89,7 +89,8 @@ export function openScriptPreview(mount: HTMLElement, id: string): void {
     mount: mount.querySelector<HTMLElement>('.ui-shell-cfg-canvas')!,
     previewOnly: true,
     onRebuild() {
-      for (const key of Object.keys(pictures)) {
+      for (const key of graph.visibleStepIds()) {
+        if (!Object.hasOwn(pictures, key)) continue;
         const step = graph.stepById(key);
         if (step && hasShotTarget(step)) graph.setShot(key, true);
       }

@@ -14,6 +14,7 @@
 
 import type { Script, Step, StepType, ControlKind } from '../types/step';
 import { CONTROL_KINDS, isLeafStep } from '../types/step';
+import { pageControls, StepPages, type StepPage } from './step-pages';
 
 /**
  * 控制流分发的穷尽性守卫（OCP）—— **编译期报错，运行时降级**。
@@ -63,6 +64,8 @@ export type CfgGroupNode = {
   children: CfgNode[];
   /** 循环次数（仅 while，供图上显示「×N」）。 */
   loopCount?: number;
+  /** A page may begin in the second branch, after all of the first. */
+  startsWithElse?: boolean;
 };
 
 export type CfgNode = CfgLeafNode | CfgGroupNode;
@@ -138,7 +141,7 @@ function readBox(el: Element): CfgBox {
 }
 
 /** 递归建节点，并累加边到 `edges`。 */
-function buildNode(step: Step, edges: CfgEdge[]): CfgNode | null {
+function buildNode(step: Step, edges: CfgEdge[], page?: StepPage): CfgNode | null {
   // 坏数据兜底：null/undefined 直接跳过（§4.1）。
   if (step == null) return null;
 
@@ -148,8 +151,9 @@ function buildNode(step: Step, edges: CfgEdge[]): CfgNode | null {
     return { id: step.id, kind: step.type, children: [], isLeaf: true };
   }
 
-  const children = (step.children ?? [])
-    .map((c) => buildNode(c, edges))
+  const visible = page ? page.children.get(step) : step.children;
+  const children = (visible ?? [])
+    .map((c) => buildNode(c, edges, page))
     .filter((c): c is CfgNode => c !== null); // 过滤 null 子
 
   const node: CfgNode = {
@@ -169,13 +173,14 @@ function buildNode(step: Step, edges: CfgEdge[]): CfgNode | null {
 
   switch (ctrl.kind) {
     case 'if': {
-      if (children[0]) edges.push({ from: step.id, to: children[0].id, kind: 'true' });
+      if (page && children[0] && children[0].id === step.children?.[1]?.id) node.startsWithElse = true;
+      if (children[0]) edges.push({ from: step.id, to: children[0].id, kind: node.startsWithElse ? 'false' : 'true' });
       if (children[1]) edges.push({ from: step.id, to: children[1].id, kind: 'false' });
       break;
     }
     case 'while': {
       // 回环：末子回到循环头。不从组头再拉一条边进第一个子节点（会叠在组角上变成大三角）。
-      if (children.length > 0) {
+      if (children.length > 0 && !page?.continues.has(step)) {
         const last = children[children.length - 1];
         edges.push({ from: last.id, to: step.id, kind: 'loop' });
       }
@@ -193,9 +198,13 @@ function buildNode(step: Step, edges: CfgEdge[]): CfgNode | null {
 
 /** 从 Script 构建控制流图模型（纯函数，与 DOM 解耦）。 */
 export function buildCfgGraph(script: Script): CfgGraph {
+  return buildGraph(script.steps ?? []);
+}
+
+function buildGraph(roots: Step[], page?: StepPage): CfgGraph {
   const edges: CfgEdge[] = [];
-  const nodes: CfgNode[] = (script.steps ?? [])
-    .map((s) => buildNode(s, edges))
+  const nodes: CfgNode[] = roots
+    .map((s) => buildNode(s, edges, page))
     .filter((n): n is CfgNode => n !== null);
   // 顶层兄弟间链式 flow 边（与组内兄弟边同构）。
   for (let i = 0; i < nodes.length - 1; i++) {
@@ -299,12 +308,16 @@ export class CfgView {
   private lastScript: Script | undefined;
   private flatTree?: HTMLElement;
   /** stepId → Step 的 O(1) 索引：nodeLabel 取叶子文案不再每节点全树遍历（O(n²)→O(n)）。 */
-  private stepIndex = new Map<string, Step>();
+  private stepIndex = new StepPages();
+  private pageNumber = 0;
+  private navigation?: HTMLElement;
   private readonly previewOnly: boolean;
   private readonly onRebuild?: () => void;
   private get emptyShotHint(): string { return this.previewOnly ? '未保存截图' : SHOT_HINT_NONE; }
 
   stepById(id: string): Step | undefined { return this.stepIndex.get(id); }
+  visibleStepIds(): Iterable<string> { return this.nodeEls.keys(); }
+  isVisible(id: string): boolean { return this.nodeEls.has(id); }
 
   constructor(opts: CfgViewOptions) {
     this.mount = opts.mount;
@@ -566,6 +579,8 @@ export class CfgView {
    * 重新绑定会清空已记录的节点引用，下次 update 重建。
    */
   rebindMount(mount: HTMLElement): void {
+    this.cancelHover();
+    this.navigation?.remove();
     if (this.dotRaf) {
       cancelAnimationFrame(this.dotRaf);
       this.dotRaf = 0;
@@ -604,16 +619,23 @@ export class CfgView {
     const node = buildNode(tail, []);
     if (!node?.isLeaf) return false;
 
-    if (index === before.steps.length && !this.stepIndex.has(tail.id)) {
-      this.stepIndex.set(tail.id, tail);
-      this.appendTopLevel(root, node, index);
+    if (index === before.steps.length && !this.stepIndex.get(tail.id)) {
+      this.stepIndex.recordLeaf(tail);
+      const page = this.stepIndex.page(this.stepIndex.last);
+      if (this.pageNumber !== this.stepIndex.last) {
+        this.lastScript = script;
+        this.turnPage(this.stepIndex.last);
+        return true;
+      }
+      this.appendTopLevel(root, node, index - (page?.start ?? 0));
+      if (page) this.renderNavigation(page);
     } else {
       const old = before.steps[index];
       if (script.steps.length !== before.steps.length || tail.type !== 'fill'
         || old.type !== 'fill' || old.id !== tail.id) return false;
       const label = this.nodeEls.get(tail.id)?.querySelector('[data-locator-text]');
       if (!label) return false;
-      this.stepIndex.set(tail.id, tail);
+      this.stepIndex.recordLeaf(tail);
       label.textContent = ' ' + this.nodeActionText(node);
     }
     this.lastScript = script;
@@ -622,18 +644,55 @@ export class CfgView {
 
   /** Only a document change resets navigation. Ordinary redraws keep the user's position. */
   resetDocument(): void {
+    this.cancelHover();
     this.lastScript = undefined;
     this.selectedId = undefined;
     this.flatTree = undefined;
     this.nodeEls.clear();
-    this.stepIndex.clear();
+    this.stepIndex = new StepPages();
+    this.pageNumber = 0;
+    this.navigation?.remove();
+    this.navigation = undefined;
     this.collapsed.clear();
     this.panX = this.panY = 0;
     this.scale = 1;
     this.mount.querySelectorAll('[data-cfg-empty], .ui-shell-cfg-tree').forEach(el => el.remove());
   }
 
-  /** 渲染整棵图（幂等：先清空已有节点再重建）。 */
+  private cancelHover(): void {
+    clearTimeout(this.hoverTimer);
+    this.hoverTimer = undefined;
+    this.hoverArmedId = undefined;
+  }
+
+  private turnPage(number: number): void {
+    if (!this.lastScript || number === this.pageNumber || number < 0 || number > this.stepIndex.last) return;
+    this.cancelHover();
+    this.panX = this.panY = 0;
+    this.pageNumber = number;
+    this.update(this.lastScript);
+  }
+
+  private renderNavigation(page?: StepPage): void {
+    this.navigation?.remove();
+    this.navigation = page ? pageControls(page, number => this.turnPage(number)) : undefined;
+    if (this.navigation) this.mount.before(this.navigation);
+  }
+
+  /** Only an explicit selection or a moving execution cursor changes the page. */
+  reveal(stepId: string): void {
+    if (this.nodeEls.has(stepId)) return;
+    const number = this.stepIndex.pageOf(stepId);
+    if (number === undefined) return;
+    let expanded = false;
+    for (const id of this.stepIndex.ancestorsOf(stepId)) {
+      if (this.collapsed.delete(id)) expanded = true;
+    }
+    if (number !== this.pageNumber) this.turnPage(number);
+    else if (expanded && this.lastScript) this.update(this.lastScript);
+  }
+
+  /** 重绘当前页，导航和折叠操作复用同一份脚本索引。 */
   update(script: Script): void {
     // 记住选中项：重建 DOM 会丢掉选中态，但"当前选中哪一步"是 UiShell 层的语义，
     // 不应因视图内部重建而被清掉（否则运行期间会出现"列表有选中、图上没有"的分叉）。
@@ -641,17 +700,21 @@ export class CfgView {
     const keep = this.selectedId;
     this.nodeEls.clear();
     this.selectedId = undefined;
-    this.lastScript = script;
+    if (script !== this.lastScript) {
+      this.stepIndex = new StepPages(script.steps);
+      this.pageNumber = Math.min(this.pageNumber, this.stepIndex.last);
+      this.lastScript = script;
+    }
     this.flatTree = undefined;
-    // O(1) 索引：一次展平建表，nodeLabel 取叶子文案不再每节点全树遍历（O(n²)→O(n)）。
-    this.stepIndex = buildStepIndex(script);
+    const page = this.stepIndex.page(this.pageNumber);
+    this.renderNavigation(page);
     this.ensureDotField();
     // 同时清空态提示与旧树容器，否则空→非空时会残留"（无步骤，流程图为空）"。
     this.mount
       .querySelectorAll('[data-cfg-node], [data-cfg-empty], [data-cfg-minimap], [data-cfg-edges], .ui-shell-cfg-tree')
       .forEach((el) => el.remove());
 
-    const graph = buildCfgGraph(script);
+    const graph = page ? buildGraph(page.roots, page) : buildCfgGraph(script);
 
     if (graph.nodes.length === 0) {
       const empty = document.createElement('div');
@@ -676,7 +739,9 @@ export class CfgView {
     root.style.boxSizing = 'border-box';
     root.setAttribute('data-cfg-inset', 'true');
     graph.nodes.forEach((node, index) => this.appendTopLevel(root, node, index));
-    if (graph.nodes.every(node => node.isLeaf) && graph.nodes.length === script.steps.length) this.flatTree = root;
+    if (graph.nodes.every(node => node.isLeaf) && graph.nodes.length === (page ? page.end - page.start : script.steps.length)) {
+      this.flatTree = root;
+    }
     this.mount.appendChild(root);
     this.paintEdges(root, graph);
     // 不画 minimap：和组框叠在一起时看不出作用（spec D11）。
@@ -780,9 +845,10 @@ export class CfgView {
     const kind: ControlKind = node.kind;
     switch (kind) {
       case 'if': {
-        const [thenChild, elseChild] = node.children;
+        const thenChild = node.startsWithElse ? undefined : node.children[0];
+        const elseChild = node.children[node.startsWithElse ? 0 : 1];
         const branch = document.createElement('div');
-        branch.className = 'ui-shell-cfg-if-grid' + (elseChild ? '' : ' is-single');
+        branch.className = 'ui-shell-cfg-if-grid' + (thenChild && elseChild ? '' : ' is-single');
         if (thenChild) branch.appendChild(this.branchWrap('true', thenChild));
         if (elseChild) branch.appendChild(this.branchWrap('false', elseChild));
         el.appendChild(branch);
@@ -858,7 +924,7 @@ export class CfgView {
     base = withPostcondition(base, step?.expect);
     // 折叠时附子节点计数，让用户不展开也能判断组规模。
     if (this.collapsed.has(node.id)) {
-      base += `（${countLeaves(node)} 步）`;
+      base += `（${this.stepIndex.leafCount(node.id)} 步）`;
     }
     return base;
   }
@@ -1156,6 +1222,14 @@ export class CfgView {
    * 让大脚本运行时用户视线自动跟随；pass/fail 不抢焦点（避免每步都跳）。
    */
   setStatus(stepId: string, status: StepRunStatus): void {
+    if (status === 'running') this.reveal(stepId);
+    this.restoreStatus(stepId, status);
+    const el = this.nodeEls.get(stepId);
+    if (el && status === 'running') this.panNodeIntoView(el);
+  }
+
+  /** 重绘只还原状态。若同时跟随运行，跨页时会把同一次移动计算两次。 */
+  restoreStatus(stepId: string, status: StepRunStatus): void {
     const el = this.nodeEls.get(stepId);
     if (!el) return; // 未知节点：防御性跳过（边界安全）
     el.setAttribute('data-cfg-status', status);
@@ -1166,7 +1240,6 @@ export class CfgView {
     // A control group's status says nothing about which child ran.
     const label = el.querySelector<HTMLElement>(':scope > [data-cfg-leaf] > [data-cfg-status-label]');
     if (label) label.textContent = status === 'pass' ? '✓ 通过' : status === 'fail' ? '× 失败' : status === 'running' ? '执行中' : '未执行';
-    if (status === 'running') this.panNodeIntoView(el);
   }
 
   /**
@@ -1222,34 +1295,11 @@ export class CfgView {
 
 // ───────────────────────── 复用 shell 的展示工具（避免重复实现）─────────────────────────
 
-/** 一次展平建 stepId → Step 索引（O(n)），供 nodeLabel O(1) 取叶子文案。 */
-function buildStepIndex(script: Script): Map<string, Step> {
-  const idx = new Map<string, Step>();
-  const walk = (steps: Step[] | undefined): void => {
-    if (!steps) return;
-    for (const s of steps) {
-      if (s == null) continue; // 坏数据兜底（§4.1）
-      idx.set(s.id, s);
-      if (s.children?.length) walk(s.children);
-    }
-  };
-  walk(script.steps);
-  return idx;
-}
-
 /** 枝内 sequence 包装若只是 True/False/顺序组，不要再印一层和列头重复的词。 */
 function isRedundantBranchSeqLabel(label: string): boolean {
   const t = label.trim();
   if (!t || t === '顺序组') return true;
   return /^true$/i.test(t) || /^false$/i.test(t);
-}
-
-/** 折叠组附子节点计数：只数叶子（用户关心的"几步"），不计中间组。 */
-function countLeaves(node: CfgNode): number {
-  if (node.isLeaf) return 1;
-  let n = 0;
-  for (const c of node.children) n += countLeaves(c);
-  return n;
 }
 
 // describeStepBrief 已收敛到 ./step-label（与步骤列表共用同一份文案真相源）。

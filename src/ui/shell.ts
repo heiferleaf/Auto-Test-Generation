@@ -519,6 +519,7 @@ export class UiShell {
   private invalidatedShots = new Map<string, string>();
   private missingRunShots = new Set<string>();
   private previewSteps = new Map<string, Step>();
+  private indexedScript?: Script;
   private renderedScriptKey?: string;
 
   // ---- 嵌入式点选录制（spec §2.3）----
@@ -575,6 +576,7 @@ export class UiShell {
       // 操作栏/菜单/步骤按钮等带 data-action 的点击，统一交给下方动作委托处理。
       const actionEl = el.closest('[data-action]') as HTMLElement | null;
       if (actionEl) {
+        if (actionEl.closest('[data-pack-menu][hidden], [data-detail][hidden]')) return;
         this.handleAction(actionEl.getAttribute('data-action')!, actionEl);
         return;
       }
@@ -1056,7 +1058,7 @@ export class UiShell {
       this.syncActivityControls();
       return;
     }
-    this.restoreRunSteps(run);
+    const currentStep = this.restoreRunSteps(run);
     if ((run.status === 'passed' || run.status === 'failed') && run.result) {
       this.applyRunSummary(run.result, run.fromStepId);
     }
@@ -1064,7 +1066,13 @@ export class UiShell {
       this.applySharedRunNotice(run);
     }
     if (run.status !== 'running' && run.failure) this.applySharedFailure(run.failure);
-    else this.refreshRunDisplay();
+    else if (run.status === 'failed' && run.result?.failedStepId) this.displayFailure(run.result.failedStepId);
+    else {
+      this.refreshRunDisplay();
+      if (!this.detailOpen && run.status === 'running' && currentStep) {
+        this.cfgView?.setStatus(currentStep, 'running');
+      }
+    }
   };
 
   /** Restoring execution evidence must not recreate native fields from last saved values. */
@@ -1080,10 +1088,15 @@ export class UiShell {
   /** Only commit early owner events once the server has confirmed whose capture won. */
   private pendingRecording?: InteractionEvent[];
 
-  private restoreRunSteps(run: SharedRun): void {
+  private restoreRunSteps(run: SharedRun): string | undefined {
     this.actionPreview = undefined;
     this.stepStatus.clear();
-    for (const [id, status] of Object.entries(run.steps)) this.stepStatus.set(id, status);
+    let currentStep: string | undefined;
+    for (const [id, status] of Object.entries(run.steps)) {
+      this.stepStatus.set(id, status);
+      if (status === 'running') currentStep = id;
+    }
+    return currentStep;
   }
 
   /** Keep the stopping position and the server's assessment together across later renders. */
@@ -2283,7 +2296,7 @@ export class UiShell {
   /** 选中某步：同时同步列表项与 CFG 节点的选中态。选不存在的 id 不产生任何选中态。 */
   selectStep(stepId: string): void {
     // 校验 id 是否真实存在于脚本（防脏数据）；不存在则清空选中。
-    const exists = !!findStep(this.script.steps, stepId);
+    const exists = !!this.draftStep(stepId);
     if (!exists) {
       this.clearSelection();
       return;
@@ -2337,8 +2350,8 @@ export class UiShell {
    */
   private syncAllCfgStatuses(): void {
     if (!this.cfgView) return;
-    for (const s of flattenSteps(this.script.steps)) {
-      this.cfgView.setStatus(s.id, this.getStepStatus(s.id));
+    for (const id of this.cfgView.visibleStepIds()) {
+      this.cfgView.restoreStatus(id, this.getStepStatus(id));
     }
   }
 
@@ -2348,9 +2361,9 @@ export class UiShell {
    */
   private syncAllCfgShots(): void {
     if (!this.cfgView) return;
-    for (const s of flattenSteps(this.script.steps)) {
-      const shot = this.previewShot(s.id);
-      this.cfgView.setShot(s.id, !!shot && !shot.unreadable);
+    for (const id of this.cfgView.visibleStepIds()) {
+      const shot = this.previewShot(id);
+      this.cfgView.setShot(id, !!shot && !shot.unreadable);
     }
   }
 
@@ -2361,6 +2374,7 @@ export class UiShell {
       this.markStepItemSelected(el, false),
     );
     this.markStepItemSelected(this.findStepItemEl(stepId), true);
+    this.cfgView?.reveal(stepId);
     this.cfgView?.setSelected(stepId, this.selectedIds);
   }
 
@@ -2446,18 +2460,16 @@ export class UiShell {
         this.runNoticeText = '运行失败，未定位到具体步骤。请查看 CFG 运行态。';
       }
     }
-    this.render();
-    // 失败高亮（spec §2.7）：把失败步滚入视口，让用户一眼定位到崩点。
-    if (!res.ok && res.failedStepId) {
-      this.scrollStepIntoView(res.failedStepId);
+    if (!res.ok && res.failedStepId && this.draftStep(res.failedStepId)) {
       if (sharedRun?.failure?.stepId === res.failedStepId) this.applySharedFailure(sharedRun.failure);
       else await this.captureFailureScene(res.failedStepId);
-    }
+    } else this.render();
     return res;
   }
 
   /** 把某步的 CFG 节点与列表项滚入视口（失败高亮用；运行跟随由 CFG setStatus 处理）。 */
   private scrollStepIntoView(stepId: string): void {
+    this.cfgView?.reveal(stepId);
     const cfgNode = [...this.mount.querySelectorAll<HTMLElement>('[data-cfg-node]')].find(node => node.getAttribute('data-cfg-node') === stepId);
     if (cfgNode && typeof cfgNode.scrollIntoView === 'function') {
       cfgNode.scrollIntoView({ block: 'nearest' });
@@ -2586,12 +2598,8 @@ export class UiShell {
     if (!step) return;
     const scene: FailureScene = { stepId, state: 'capturing' };
     this.failureScene = scene;
-    this.selectedStepId = stepId;
-    this.selectedIds = new Set([stepId]);
-    this.previewStepId = stepId;
-    this.previewFromHover = false;
     this.shotRequests.delete(stepId);
-    this.render();
+    this.displayFailure(stepId);
     if (typeof step.target === 'object') {
       // The client cannot recover a run-local Frame from the current observation cursor.
       scene.state = 'unavailable';
@@ -2621,13 +2629,21 @@ export class UiShell {
   private applySharedFailure(failure: NonNullable<SharedRun['failure']>): void {
     const stepId = failure.stepId;
     this.shotRequests.delete(stepId);
-    if (!this.detailOpen) {
+    const shot: StoredShot | undefined = failure.pngBase64 ? { png: failure.pngBase64, source: 'run' } : undefined;
+    this.failureScene = { stepId, shot, state: shot ? 'ready' : 'unavailable', rect: failure.rect, error: failure.error };
+    this.displayFailure(stepId);
+  }
+
+  /** 即使没有逐步通知或现场图，也能从终态定位失败步骤。编辑中的表单保留在原处。 */
+  private displayFailure(stepId: string): void {
+    const follow = !this.detailOpen && !!this.draftStep(stepId);
+    if (follow) {
+      this.packMenuIds = undefined;
       this.selectedStepId = stepId; this.selectedIds = new Set([stepId]);
       this.previewStepId = stepId; this.previewFromHover = false;
     }
-    const shot: StoredShot | undefined = failure.pngBase64 ? { png: failure.pngBase64, source: 'run' } : undefined;
-    this.failureScene = { stepId, shot, state: shot ? 'ready' : 'unavailable', rect: failure.rect, error: failure.error };
     this.refreshRunDisplay();
+    if (follow) this.scrollStepIntoView(stepId);
   }
 
   private ownsPreviewImage(stage: HTMLElement, stepId: string, image: HTMLImageElement): boolean {
@@ -2706,10 +2722,16 @@ export class UiShell {
   /** 上一次成功定位的坐标：新步骤占位框先沿用它，避免 CDP 往返期间无反馈。 */
   private lastRect?: VisualRect;
 
-  /** 按 id 取步骤：运行期走索引 O(1)，非运行期回退遍历。 */
+  /** 录制追加可以先于下一次完整渲染。此时只从新稿读，不用旧索引。 */
+  private draftStep(stepId: string): Step | undefined {
+    return this.indexedScript === this.script
+      ? this.previewSteps.get(stepId)
+      : findStep(this.script.steps, stepId);
+  }
+
   private findStep(stepId: string): Step | undefined {
     if (this.runIndex) return this.runIndex.get(stepId);
-    return findStep(this.script.steps, stepId);
+    return this.draftStep(stepId);
   }
 
   /** 定位当前步元素并精修高亮框坐标；无 locator 或定位失败则静默跳过。 */
@@ -3050,6 +3072,7 @@ export class UiShell {
   private replaceScript(json: string, source: 'file' | 'unknown', sidecarJson?: string): void {
     if (this.running || this.recording || this.pickMode || this.recordingStopping) throw new Error('SESSION_BUSY: 请结束当前操作后再替换脚本');
     this.script = ScriptEditor.load(json);
+    this.cfgView?.resetDocument();
     this.playbackOrigin = undefined;
     this.activeRunId = undefined;
     this.interrupted = undefined;
@@ -3423,10 +3446,17 @@ export class UiShell {
     const canvas = this.mount.querySelector('.ui-shell-cfg-canvas') as HTMLElement | null;
     if (!canvas) return;
     const menu = canvas.querySelector('[data-pack-menu]') as HTMLElement | null;
-    if (menu) this.placePackMenu(menu, canvas);
+    if (menu) {
+      menu.hidden = !this.packOverlayIds().every(id => this.cfgView?.isVisible(id));
+      if (!menu.hidden) this.placePackMenu(menu, canvas);
+    }
     const pane = canvas.querySelector('[data-detail]') as HTMLElement | null;
-    if (pane && pane.getAttribute('data-detail-open') === 'true') {
-      this.placeDetailOverlay(pane, canvas);
+    if (pane && this.detailOpen && this.selectedStepId) {
+      // Keep the controls mounted with their uncommitted values, but never let
+      // a floating action on one page silently edit a step on another.
+      pane.hidden = !this.cfgView?.isVisible(this.selectedStepId);
+      pane.dataset.detailOpen = String(!pane.hidden);
+      if (!pane.hidden) this.placeDetailOverlay(pane, canvas);
     }
   }
 
@@ -3493,7 +3523,7 @@ export class UiShell {
     const ow = Math.max(el.offsetWidth || 0, kind === 'detail' ? 280 : 168);
     let oh = Math.max(el.offsetHeight || 0, kind === 'detail' ? 180 : 32);
     let pos = floatingChromePosition(nodeBox, { width: canvasW, height: canvasH }, { width: ow, height: oh }, kind);
-    const menu = kind === 'detail' ? canvas.querySelector<HTMLElement>('[data-pack-menu]') : null;
+    const menu = kind === 'detail' ? canvas.querySelector<HTMLElement>('[data-pack-menu]:not([hidden])') : null;
     const menuBox = () => menu ? {
       left: parseFloat(menu.style.left) || 0, top: parseFloat(menu.style.top) || 0,
       right: (parseFloat(menu.style.left) || 0) + (menu.offsetWidth || 168),
@@ -3565,15 +3595,9 @@ export class UiShell {
     rec.classList.toggle('danger', this.isRecording());
   }
 
-  // ---- 渲染（全量重渲染，步骤规模小，简单优先）----
-
-  render(): void {
-    if (this.motionTimer !== undefined) {
-      clearTimeout(this.motionTimer);
-      this.motionTimer = undefined;
-    }
-    const root = this.mount;
-    root.innerHTML = '';
+  /** 编辑会替换脚本对象。翻页、选中或打开菜单时复用同一份索引和运行结果。 */
+  private syncDraftIndex(): void {
+    if (this.indexedScript === this.script && this.renderedScriptKey !== undefined) return;
     const currentScriptKey = scriptEvidenceKey(this.script);
     if (this.renderedScriptKey !== undefined && this.renderedScriptKey !== currentScriptKey) {
       this.retireRunSources();
@@ -3588,6 +3612,17 @@ export class UiShell {
     }
     this.renderedScriptKey = currentScriptKey;
     this.indexPreviewSteps();
+    this.indexedScript = this.script;
+  }
+
+  render(): void {
+    if (this.motionTimer !== undefined) {
+      clearTimeout(this.motionTimer);
+      this.motionTimer = undefined;
+    }
+    const root = this.mount;
+    root.innerHTML = '';
+    this.syncDraftIndex();
 
     // 持久横幅（演示模式/录制警告）：render 每次重建 DOM，故 banner 必须从实例字段重新渲染，
     // 否则 insertStep 等后续 render 会把它冲掉（此前 banner 在 render 外 prepend 即被此问题吞掉）。
@@ -3739,11 +3774,13 @@ export class UiShell {
       this.cfgView = new CfgView({
         mount: cfgTree,
         onRebuild: () => {
+          this.cfgView?.setSelected(this.selectedStepId, this.selectedIds);
           this.syncAllCfgStatuses();
           this.syncAllCfgShots();
         },
         onSelect: (stepId, mods) => {
           if (mods?.additive) {
+            if (this.packOverlayIds().some(id => !this.cfgView?.isVisible(id))) this.selectedIds.clear();
             this.packMenuIds = undefined;
             if (this.selectedIds.has(stepId)) this.selectedIds.delete(stepId);
             else this.selectedIds.add(stepId);
@@ -3786,7 +3823,6 @@ export class UiShell {
     }
     this.cfgMount = cfgTree;
     this.cfgView.update(this.script);
-    if (this.selectedStepId) this.cfgView.setSelected(this.selectedStepId, this.selectedIds);
     if (this.shouldShowPackOverlay()) {
       const menu = document.createElement('div');
       menu.className = 'ui-shell-pack-menu';
