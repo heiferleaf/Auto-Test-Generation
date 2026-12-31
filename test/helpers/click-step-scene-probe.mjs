@@ -94,15 +94,13 @@ describe('click evidence on an isolated browser', () => {
     assert.deepEqual(pixel(click, 501, 80), [237, 224, 192], 'the later same-name button must not receive the outline');
   });
 
-  function checkChoiceScene(scene, recipient, stamp) {
+  function checkChoiceScene(scene, recipient, stamp, reference) {
     assert.deepEqual(pixel(scene, 8, 8), stamp, 'the scene must come from this run before any click');
     if (!recipient) {
       // An outline around both controls can miss every individual button edge.
-      for (let i = 0; i < scene.data.length; i += 4) {
-        if (scene.data[i] === 59 && scene.data[i + 1] === 130 && scene.data[i + 2] === 246) {
-          assert.fail('a conflicting locator must leave the entire screenshot unmarked');
-        }
-      }
+      assert.equal(scene.width, reference.width);
+      assert.equal(scene.height, reference.height);
+      assert.ok(scene.data.equals(reference.data), 'the entire failure scene must be the unmarked page');
     }
     for (const [name, left] of [['first', 40], ['second', 280]]) {
       const expected = name === recipient ? [59, 130, 246] : [255, 255, 255];
@@ -112,18 +110,33 @@ describe('click evidence on an isolated browser', () => {
     }
   }
 
-  for (const { id, locator, recipient, stamp } of [
-    { id: 'css-order', locator: { css: '.choose' }, recipient: 'first', stamp: [193, 204, 215] },
+  const ambiguous = new RegExp([
+    /歧义|不唯一|ambiguous|not unique/,
+    /(?:多|[2两二])\s*(?:个|项|处|条)\s*(?:可见|可操作|不同|同名|匹配的?|符合条件的)*(?:候选|目标|对象|控件|元素|按钮|区域|匹配)/,
+    /(?:multiple|more than one|2) (?:match|target|candidate|element|button)/,
+  ].map(pattern => pattern.source).join('|'), 'i');
+  const conflict = /冲突|矛盾|不一致|不符|不匹配|未匹配|无匹配|找不到|未找到|未定位|conflict|mismatch|not found|no match/i;
+  // Errors can echo the step ID. Keep expected diagnostics out of the IDs themselves.
+  for (const { id, locator, recipient, stamp, failure } of [
+    { id: 'css-first', locator: { css: '.choose[data-testid="first"]' }, recipient: 'first', stamp: [193, 204, 215] },
     { id: 'intersection', locator: { css: '.choose', testId: 'second' }, recipient: 'second', stamp: [215, 204, 193] },
-    { id: 'conflict', locator: { css: '[data-testid="first"]', xpath: '//*[@data-testid="second"]' },
-      recipient: null, stamp: [204, 215, 193] },
+    { id: 'css-pair', locator: { css: '.choose' }, failure: ambiguous, stamp: [180, 202, 216] },
+    { id: 'partial-pair', locator: { css: '.choose', text: 'choice', textExact: false },
+      failure: ambiguous, stamp: [182, 204, 218] },
+    { id: 'default-partial-pair', locator: { css: '.choose', text: 'choice' },
+      failure: ambiguous, stamp: [186, 208, 222] },
+    { id: 'xpath-pair', locator: { xpath: '//button[@class="choose"]' },
+      failure: ambiguous, stamp: [184, 206, 220] },
+    { id: 'split-clues', locator: { css: '[data-testid="first"]', xpath: '//*[@data-testid="second"]' },
+      failure: conflict, stamp: [204, 215, 193] },
   ]) {
     it(`${id}: the click and screenshot agree on ${recipient ?? 'neither button'}`, async () => {
+      const suffix = locator.text ? ' choice' : '';
       await page.setContent(`<style>
         html { background: rgb(${stamp}) }
         button { position:absolute; top:60px; width:120px; height:40px; background:white; border:0 }
-      </style><button class="choose" data-testid="first" style="left:40px">First</button>
-        <button class="choose" data-testid="second" style="left:280px">Second</button><output></output>
+      </style><button class="choose" data-testid="first" style="left:40px">First${suffix}</button>
+        <button class="choose" data-testid="second" style="left:280px">Second${suffix}</button><output></output>
         <script>
           window.choiceEvents = [];
           for (const type of ['pointerdown', 'click']) document.addEventListener(type, event => {
@@ -135,6 +148,8 @@ describe('click evidence on an isolated browser', () => {
           }, true);
         </script>`);
       const choice = { ...sample, steps: [{ id, type: 'click', source: 'agent', target, locator }] };
+      const reference = failure && PNG.sync.read(await page.screenshot());
+      if (failure) choice.steps.push({ id: 'next', type: 'click', source: 'agent', target, locator: { testId: 'second' } });
       const result = await kernel.playback(choice);
       assert.deepEqual(await page.evaluate(() => window.choiceEvents),
         recipient ? [['pointerdown', recipient, true], ['click', recipient, true]] : []);
@@ -145,14 +160,17 @@ describe('click evidence on an isolated browser', () => {
       } else {
         assert.equal(result.ok, false);
         assert.equal(result.failedStepId, id);
-        assert.match(result.error, /冲突|矛盾|不一致|不符|不匹配|未匹配|无匹配|找不到|未找到|未定位|conflict|mismatch|not found|no match/i);
+        assert.match(result.error, failure);
+        if (failure === conflict) assert.doesNotMatch(result.error, ambiguous);
         const { run, script } = bridge.getState();
+        assert.deepEqual(Object.entries(run.steps), [[id, 'fail']]);
+        assert.equal(script.shots?.next, undefined);
         assert.equal(run.failure?.stepId, id);
         assert.equal(run.failure.target, target);
-        assert.equal(run.failure.rect, undefined, 'conflicting clues cannot justify either rectangle');
+        assert.equal(run.failure.rect, undefined, 'no unique target can justify either rectangle');
         assert.ok(run.failure.pngBase64, 'the failure must show the actual unmarked page');
-        checkChoiceScene(PNG.sync.read(Buffer.from(run.failure.pngBase64, 'base64')), null, stamp);
-        if (script.shots?.[id]) checkChoiceScene(savedImage(id), null, stamp);
+        checkChoiceScene(PNG.sync.read(Buffer.from(run.failure.pngBase64, 'base64')), null, stamp, reference);
+        if (script.shots?.[id] !== undefined) checkChoiceScene(savedImage(id), null, stamp, reference);
       }
     });
   }
@@ -182,14 +200,8 @@ describe('click evidence on an isolated browser', () => {
       assert.equal((await kernel.playback({ ...sample, steps: [step] })).ok, true);
       assert.equal(await page.locator('output').textContent(), 'closed');
       assert.equal(await page.locator('dialog[open]').count(), 0);
-      const { run, script } = bridge.getState();
+      const { run } = bridge.getState();
       assert.equal(run.steps[id], 'pass');
-      if (modal && script.shots?.[id] === undefined) {
-        // A top-layer dialog can occlude an otherwise valid overlay. The omission must be explained.
-        assert.ok(run.error?.includes(id), 'the image warning must identify this dialog step');
-        assert.match(run.error, /截图|配图|高亮|screenshot|highlight/i);
-        return;
-      }
       const saved = savedImage(id);
       assert.deepEqual(pixel(saved, left - 55, middleY), background, 'the open dialog must belong to this run');
       for (const [x, y] of [[left + 1, middleY], [left + box.width - 2, middleY],
