@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { dirname, join, normalize } from 'node:path';
 import * as esbuild from 'esbuild';
 import { attachKernelBridge } from './bridge-server';
+import { acceptsWorkbenchRequest } from './workbench-access';
 import { DEFAULT_CDP_PORT } from '../cdp/contracts';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -35,6 +36,11 @@ async function transformApp(): Promise<string> {
 }
 
 const server = createServer(async (req, res) => {
+  if (!acceptsWorkbenchRequest(req)) {
+    res.writeHead(403, { 'Cache-Control': 'no-store' });
+    res.end();
+    return;
+  }
   const url = (req.url ?? '/').split('?')[0];
   try {
     // 开发服务器：页面与打包脚本均禁用缓存，确保每次刷新都拿到最新代码。

@@ -1070,6 +1070,10 @@ Node 读取目录配置，汇集匹配预设的程序名、别名、排除项和
 
 四条 npm 命令各自独立。`check:atoms` 用受控环境检查对象、动作、实际效果、错误归因和重复次数。`check:flows` 检查前后条件、分支、循环、重跑、脚本传递和会话互斥。`check:studio` 经过工作台入口检查可视化、编辑、目标归属、录制和结果同步。`check:electron` 在规定的离屏 Electron 可执行文件上实跑工单、预约、同一文件的三条路径和增量重跑。复用项目已有 Vitest 配置和测试，不改默认测试收集、脚本或 MCP 协议。真实运行前验证 `ATG_RENDERED_TEXT_ELECTRON` 路径存在且为文件，缺失、错误或目录均以非零码退出并明确提示。仅对专用命令启用相关实际用例，串行运行，保留测试进程退出码。
 
+### 5.136 工作台请求的本机边界（A22）
+
+HTTP 页面、资源与预览和 WebSocket 升级共用一个请求判定。仅接受本机回环连接以及 `localhost`、`127.0.0.1` 或 `[::1]` 与套接字实际服务端端口组成的 Host，HTTP 默认端口按 80 处理。浏览器 Origin 存在时须等于该 HTTP 工作台的规范来源，空值、`null`、其它域名、协议、端口或多值都拒绝，先判定再读预览或创建内核客户端。控制端点之外的升级关闭。保留不发送 Origin 的可信本地 Node 客户端。实际服务仍只绑定 `127.0.0.1`。会话号和应用端口用于防止投错稿件，不能当口令使用。同机进程共享工作台权限，不具备多租户隔离。来源判据参考 [OWASP WebSocket 指南](https://cheatsheetseries.owasp.org/cheatsheets/WebSocket_Security_Cheat_Sheet.html#origin-header-validation)。
+
 ## 6 外部依据
 
 - [HTML 标签激活](https://html.spec.whatwg.org/multipage/forms.html#the-label-element)与[表单提交配置](https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#attr-fs-action)用于核对真实接收方、提交覆盖项及最终地址。

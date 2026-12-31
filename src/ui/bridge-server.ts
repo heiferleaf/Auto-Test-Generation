@@ -19,6 +19,7 @@ import { readTargetText } from '../cdp/text-observation';
 import type { UiKernel } from './shell';
 import type { SessionSnapshot, SessionUpdate, SharedRun } from '../session/shared-state';
 import { WORKBENCH_MESSAGE_BYTES } from '../session/transfer-limit';
+import { acceptsWorkbenchRequest } from './workbench-access';
 import type { Script, Locator } from '../types/step';
 import { validateScript, validateRunnableScript } from '../script/validate';
 import { parseLoadScriptArg } from '../script/io';
@@ -177,14 +178,11 @@ export function attachKernelBridge(
   const picking = new PickBridge(session, pushEvent);
 
   server.on('upgrade', (req: IncomingMessage, socket, head) => {
-    if (req.url === '/kernel-ws') {
-      const origin = req.headers.origin;
-      if (origin) {
-        try { if (new URL(origin).host !== req.headers.host) { socket.destroy(); return; } }
-        catch { socket.destroy(); return; }
-      }
-      wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
+    if (req.url !== '/kernel-ws' || !acceptsWorkbenchRequest(req)) {
+      socket.destroy();
+      return;
     }
+    wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
   });
 
   wss.on('connection', (ws: WebSocket, request: IncomingMessage) => {
