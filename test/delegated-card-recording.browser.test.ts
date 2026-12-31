@@ -1,5 +1,5 @@
 import { fileURLToPath } from 'node:url';
-import type { ConsoleMessage } from 'playwright';
+import type { ConsoleMessage, Route } from 'playwright';
 import { beforeEach, describe, expect, it, onTestFinished } from 'vitest';
 import type { Locator, Script, Step } from '../src/types/step';
 import { useOrderSession } from './helpers/independent-order-session';
@@ -44,21 +44,50 @@ describe.runIf(!!executablePath && process.env.GENERIC_OBSERVATION_LIVE === '1')
   const { call } = session;
   const journal: string[] = [];
   const commands: string[] = [];
-  beforeEach(() => {
+  const origin = 'http://delegated-orders.test';
+  const pattern = origin + '/**';
+  const documents = new Map<string, string>();
+  let navigation = 0;
+  let activeDocument = '';
+  beforeEach(async () => {
     const { page } = session;
     page.setDefaultTimeout(5000);
     const log = (message: ConsoleMessage) => {
-      if (message.text().startsWith('order:')) journal.push(message.text().slice(6));
-      if (message.text().startsWith('command:')) commands.push(message.text().slice(8));
+      // 控制台消息可能晚于导航到达，以事件发生时的文档地址归属，不按收到的时间分组。
+      const text = message.text();
+      const prefix = activeDocument + ' ';
+      if (!text.startsWith(prefix)) return;
+      const entry = text.slice(prefix.length);
+      if (entry.startsWith('order:')) journal.push(entry.slice(6));
+      if (entry.startsWith('command:')) commands.push(entry.slice(8));
+    };
+    const serve = (route: Route) => {
+      const body = documents.get(route.request().url());
+      if (body === undefined || !route.request().isNavigationRequest()) return route.abort('blockedbyclient');
+      return route.fulfill({ contentType: 'text/html; charset=utf-8', body });
     };
     page.on('console', log);
-    onTestFinished(() => { page.off('console', log); });
+    onTestFinished(async () => {
+      page.off('console', log);
+      await page.unroute(pattern, serve);
+    });
+    await page.route(pattern, serve);
   });
 
   async function mount(variant: Variant) {
     const { page } = session;
     const start = journal.length;
-    await page.goto('data:text/html;charset=utf-8,' + encodeURIComponent(workspace(variant)));
+    // 同站点导航避免反复切换渲染进程。每次使用独立地址，迟到的请求不能取得下一份工单。
+    const url = origin + '/orders/' + ++navigation + '.html';
+    activeDocument = url;
+    documents.set(url, workspace(variant));
+    try {
+      const response = await page.goto(url);
+      expect(response?.status()).toBe(200);
+      expect(page.url()).toBe(url);
+    } finally {
+      documents.delete(url);
+    }
     if (variant.endsWith('标题')) {
       // Both rows display the same caption. Only the title distinguishes the requested card.
       expect(await page.locator('body').innerText()).not.toContain('打开工单');
@@ -71,18 +100,23 @@ describe.runIf(!!executablePath && process.env.GENERIC_OBSERVATION_LIVE === '1')
       ]);
     }
     await page.evaluate(guardCard => {
+      const log = (event: string) => console.info(location.href + ' order:' + event);
+      // 录制和回放必须各自从全新文档开始，旧页面的事件监听及组件定义不可沿用。
+      const marker = Symbol.for('delegated-orders.document');
+      if (marker in window || customElements.get('order-badge')) throw new Error('上一份工单的窗口状态未清理');
+      Object.defineProperty(window, marker, { value: location.pathname });
       const form = document.querySelector('form');
       if (form && !Object.is(form.getAttribute, form.querySelector('input'))) throw new Error('表单未暴露同名控件');
       if (guardCard) {
         const card = document.querySelector('article[data-order="A17"] [tabindex]')!;
         Object.defineProperty(card, 'getAttribute', {
-          get() { console.info('order:读取卡片访问器'); throw new Error('不可调用组件查询接口'); },
+          get() { log('读取卡片访问器'); throw new Error('不可调用组件查询接口'); },
         });
       }
       if (document.querySelector('order-badge')) {
         class Badge extends HTMLElement {}
         Object.defineProperty(Badge.prototype, 'getAttribute', {
-          get() { console.info('order:读取组件访问器'); throw new Error('禁止读取组件访问器'); },
+          get() { log('读取组件访问器'); throw new Error('禁止读取组件访问器'); },
         });
         customElements.define('order-badge', Badge);
       }
@@ -95,13 +129,13 @@ describe.runIf(!!executablePath && process.env.GENERIC_OBSERVATION_LIVE === '1')
           if (row && event.target.isContentEditable) {
             if (type === 'input') {
               row.dataset.note = event.target.innerText;
-              console.info('order:input ' + id + ' ' + event.isTrusted + ' ' + row.dataset.note);
-            } else console.info('order:' + type + ' edit ' + id + ' ' + event.isTrusted);
+              log('input ' + id + ' ' + event.isTrusted + ' ' + row.dataset.note);
+            } else log(type + ' edit ' + id + ' ' + event.isTrusted);
             return;
           }
           // 同一行首个控件负责打开工单，是否显式声明 tabindex 不影响委托行为。
           const action = event.target.closest('article > :first-child') ? 'open' : event.target.matches('button') ? 'save' : 'other';
-          console.info('order:' + type + ' ' + action + ' ' + id + ' ' + event.isTrusted);
+          log(type + ' ' + action + ' ' + id + ' ' + event.isTrusted);
           if (type !== 'click' || !row) return;
           if (action === 'open') status.value = '工单 ' + id + ' 详情：' + row.dataset.detail;
           if (action === 'save') status.value = '已保存 ' + id + ' 的意见：' + row.dataset.note;
@@ -109,6 +143,7 @@ describe.runIf(!!executablePath && process.env.GENERIC_OBSERVATION_LIVE === '1')
       }
     }, variant === '卡片自身访问器');
     async function check(action?: Action) {
+      expect(page.url()).toBe(url);
       const state = await page.evaluate(() => ({
         receipt: document.querySelector('output')!.innerText,
         drafts: Array.from(document.querySelectorAll('[contenteditable]'), el => el.textContent),
@@ -125,8 +160,11 @@ describe.runIf(!!executablePath && process.env.GENERIC_OBSERVATION_LIVE === '1')
         if (effects[0] === 'pointerdown edit A17 true') expected.push('pointerdown edit A17 true', 'click edit A17 true');
         const field = 'input A17 true ';
         const edits = effects.filter(e => e.startsWith(field));
-        // 仅允许空稿或目标意见的前缀，末尾的正确值不能掩盖中途写错。
-        for (const edit of edits) expect('现场复核'.startsWith(edit.slice(field.length)), edit).toBe(true);
+        // 可以先清空或一次写入多个字，后续前缀须严格增长，不能回退或重复输入。
+        for (const [index, edit] of edits.entries()) {
+          expect('现场复核'.startsWith(edit.slice(field.length)), edit).toBe(true);
+          if (index > 0) expect(edit.length, edit).toBeGreaterThan(edits[index - 1].length);
+        }
         const completed = field + '现场复核';
         expect(edits.at(-1)).toBe(completed);
         expect(edits.filter(edit => edit === completed)).toHaveLength(1);
@@ -252,6 +290,11 @@ describe.runIf(!!executablePath && process.env.GENERIC_OBSERVATION_LIVE === '1')
         const button = document.createElement('button');
         button.textContent = element.getAttribute('title');
         button.style.cssText = 'position:fixed; right:12px; bottom:12px';
+        // 已知歧义时移入任一候选就可能触发业务，现有的零事件核对也要捕获这一步。
+        if (!hover) {
+          element.addEventListener('pointerenter', () => console.info(location.href + ' order:pointerenter card A17'));
+          button.addEventListener('pointerenter', () => console.info(location.href + ' order:pointerenter button A170'));
+        }
         document.querySelector('article[data-order="A170"]')!.append(button);
       };
       if (hover) element.addEventListener('pointerenter', addButton, { once: true });
@@ -411,9 +454,9 @@ describe.runIf(!!executablePath && process.env.GENERIC_OBSERVATION_LIVE === '1')
       element.setAttribute('data-detail', '尚未打开');
       const runCommand = (event?: Event) => {
         const clicked = event?.isTrusted && event.type === 'click' && event.currentTarget === button && event.target === button;
-        console.info('command:' + (archive ? 'archive ' : 'open ') + element.getAttribute('data-order') + (clicked ? ' click' : ' direct'));
+        console.info(location.href + ' command:' + (archive ? 'archive ' : 'open ') + element.getAttribute('data-order') + (clicked ? ' click' : ' direct'));
         element.setAttribute('data-detail', archive ? '更换镜头（已归档）' : '更换镜头');
-        if (archive) console.info('order:归档 A17');
+        if (archive) console.info(location.href + ' order:归档 A17');
       };
       if (key) {
         if (key !== '无标识') button.setAttribute(key, 'open-order');
@@ -469,7 +512,7 @@ describe.runIf(!!executablePath && process.env.GENERIC_OBSERVATION_LIVE === '1')
         if (kind === 'uppercase') card.style.textTransform = 'none';
         else card.textContent = changed;
         card.onclick = () => {
-          console.info('command:archive A17');
+          console.info(location.href + ' command:archive A17');
           card.parentElement!.setAttribute('data-detail', '更换镜头（已归档）');
         };
       }
@@ -486,7 +529,7 @@ describe.runIf(!!executablePath && process.env.GENERIC_OBSERVATION_LIVE === '1')
         remove.style.cssText = 'position:absolute;right:8px;top:46px;width:72px;height:48px';
         remove.onclick = e => {
           e.stopPropagation();
-          console.info('command:delete A17');
+          console.info(location.href + ' command:delete A17');
           document.querySelector('output')!.value = '已删除 A17';
           card.parentElement!.remove();
         };
