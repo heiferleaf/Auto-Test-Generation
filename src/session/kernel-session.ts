@@ -6,7 +6,7 @@ import type { Script, Step, StepTarget } from '../types/step';
 import type { SessionSnapshot, SharedRun } from './shared-state';
 import { acquireActivity, assertIdle, SessionBusyError } from './activity';
 import { isLeafStep, isPureTimer, needsOriginalScene, stepAssertion, stepLocator } from '../types/step';
-import { beginRunProgress, delegateRun, withRootRun, withStepTarget } from './run-context';
+import { beginRunProgress, delegateRun, readRefusalRect, withRootRun, withStepTarget } from './run-context';
 import { validateRunnableScript } from '../script/validate';
 import { assertionFailureLocator, failureSubjectOf, type FailureSubject } from '../executor/failure-context';
 
@@ -229,10 +229,16 @@ export class KernelSession {
       // The run's frozen index resolves to the original entry, even if observation selected another interface.
       await withStepTarget(this.adapter, target, true, async () => {
         if (id) await this.adapter.selectTarget(id);
+        const before = confirmed?.locatorError ? await readRefusalRect(this.adapter) : undefined;
         scene.pngBase64 = (await this.captureRunScene(id ? { target: id } : undefined)).toString('base64');
         if (confirmed?.locatorError) {
-          // The action could not confirm its subject. A generic read could now return a replacement.
-          scene.error = confirmed.locatorError;
+          // Never retry by locator. Even an identical caption may now belong to another command.
+          const after = before && await readRefusalRect(this.adapter);
+          if (before && after && before.x === after.x && before.y === after.y &&
+              before.width === after.width && before.height === after.height &&
+              before.viewportWidth === after.viewportWidth && before.viewportHeight === after.viewportHeight &&
+              before.devicePixelRatio === after.devicePixelRatio) scene.rect = after;
+          else scene.error = confirmed.locatorError;
           return;
         }
         if (unconfirmed) {

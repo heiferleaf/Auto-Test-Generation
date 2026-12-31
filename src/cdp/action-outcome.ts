@@ -1,11 +1,11 @@
 /** The application may already have acted. A transport failure cannot authorize a second dispatch. */
 export class UnconfirmedActionError extends Error {}
 
-/** The click was refused before dispatch. A fresh locator read cannot identify the original subject. */
+/** A pre-dispatch refusal. A fresh locator read cannot identify the original subject. */
 export class ClickTargetError extends Error {
-  constructor(cause: unknown) {
+  constructor(cause: unknown, reason?: 'disabled') {
     const [detail] = (cause instanceof Error ? cause.message : String(cause)).split(/\r?\n/, 1);
-    super(`CLICK: 无法确定点击对象，${detail.slice(0, 500)}`, { cause });
+    super(reason === 'disabled' ? 'CLICK: 控件仍处于禁用状态，未执行点击' : `CLICK: 无法确定点击对象，${detail.slice(0, 500)}`, { cause });
   }
 }
 

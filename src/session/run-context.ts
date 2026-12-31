@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import type { VisualRect } from '../cdp/contracts';
 import type { FrameTarget, Script, StepTarget } from '../types/step';
 import { validateRunnableScript } from '../script/validate';
 import { acquireActivity, assertIdle } from './activity';
@@ -12,8 +13,12 @@ type RunTargets = {
   validate(): void;
   validateTimerTarget(id: string): Promise<void>;
 };
-type RootRun = { owner: object; targets?: RunTargets; active: boolean };
-type StepResources = { release?: () => Promise<void> };
+type RootRun = { owner: object; targets?: RunTargets; active: boolean; refused?: StepResources };
+type StepResources = {
+  target?: object;
+  readRefusalRect?: (signal: AbortSignal) => Promise<VisualRect | undefined>;
+  release?: () => Promise<void>;
+};
 type Operation = {
   root: RootRun;
   target?: object;
@@ -77,7 +82,10 @@ export async function withRootRun<T>(owner: object, run: () => Promise<T>): Prom
     return await operations.run({ root }, run);
   } finally {
     if (root) root.active = false;
-    try { root?.targets?.releaseFrames?.(); } finally { release(); }
+    try { await root?.refused?.release?.(); }
+    finally {
+      try { root?.targets?.releaseFrames?.(); } finally { release(); }
+    }
   }
 }
 
@@ -94,12 +102,42 @@ export async function withStepAttempt<T>(owner: object, run: () => Promise<T>): 
   if (!operation?.root.targets) return run();
   const step: StepResources = {};
   try { return await operations.run({ ...operation, step }, run); }
-  finally { await step.release?.(); }
+  catch (error) {
+    // Keep only the refused command until the owner has captured its failure.
+    if (step.readRefusalRect && !operation.root.refused) operation.root.refused = step;
+    throw error;
+  } finally {
+    if (operation.root.refused !== step) await step.release?.();
+  }
 }
 
 /** Only the owning adapter supplies and reads its local resources. No handles cross the bridge. */
 export function currentStepResources<T extends StepResources>(owner: object): Partial<T> | undefined {
-  return operationOf(owner)?.step as Partial<T> | undefined;
+  const current = operationOf(owner);
+  if (current?.step) current.step.target ??= current.target;
+  return current?.step as Partial<T> | undefined;
+}
+
+/** Do not combine evidence from a previous page with a fresh screenshot. */
+export async function readRefusalRect(owner: object): Promise<VisualRect | undefined> {
+  const current = operationOf(owner);
+  const refused = current?.root.refused;
+  if (!current?.target || refused?.target !== current.target || !refused.readRefusalRect) return;
+  const read = refused.readRefusalRect;
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const sample = async () => {
+    await current.verifyTarget?.();
+    controller.signal.throwIfAborted();
+    return read(controller.signal);
+  };
+  try {
+    const deadline = new Promise<undefined>(resolve => {
+      timer = setTimeout(() => { controller.abort(); resolve(undefined); }, 1500);
+    });
+    return await Promise.race([sample(), deadline]);
+  } catch { return undefined; }
+  finally { clearTimeout(timer); }
 }
 
 /** A fresh scope per leaf/condition prevents explicit targets from leaking into subsequent steps. */

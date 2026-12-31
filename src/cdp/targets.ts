@@ -8,6 +8,8 @@ import { ClickTargetError, pageWriteFailure, UnconfirmedActionError } from './ac
 import type { Browser, CDPSession, Frame, Locator as PwLocator, Mouse, Page } from 'playwright';
 import type { WebSocket as WsType } from 'ws';
 import type { Locator } from '../types/step';
+import type { VisualRect } from './contracts';
+import { readDisabledRect } from './disabled-scene';
 import { isNonActionableName, isNonActionableRole } from '../recorder/inject';
 import { acquireClickSubject, CARD_CLICK_POINT_SOURCE, CLICK_HANDLER_SOURCE, DISCLOSURE_OWNER, ELEMENT_CLICK_POINT_SOURCE, hoverOwnedPoint, UnconfirmedClickError, type ClickPoint } from './click-handler';
 import { COMMAND_GUARD, disambiguation, hasScopedExactText, visibleSubjectSource, elementOperationSource, exactClickOperationSource, hasExactClickSubject, hasRecordedButtonPosition, hoverSubjectReader, namedSubjects } from './dom-query';
@@ -441,13 +443,14 @@ type ScopedClick = { scope: PwLocator; match: string };
 export type ClickAttempt = {
   pin?: Awaited<ReturnType<typeof pinClick>>;
   error?: ClickTargetError;
+  readRefusalRect?: (signal: AbortSignal) => Promise<VisualRect | undefined>;
   release?: () => Promise<void>;
 };
 
 /** Pin the match inside the scan. An index could refer to a different row by the next renderer call. */
 async function pinScopedClick(page: Page | Frame, { scope, match }: ScopedClick) {
   const holder = await page.evaluateHandle(() => ({} as { subject: Element; node: Element }));
-  const inspect = (geometry?: string) => scope.evaluateAll((nodes, args) => {
+  const inspect = <T>(geometry?: string) => scope.evaluateAll((nodes, args) => {
     // Verify the command and its default activation in this same evaluation.
     const node = (0, eval)(args.match)(nodes, args.holder);
     const subject = (0, eval)(args.owner)(node) || node;
@@ -457,19 +460,19 @@ async function pinScopedClick(page: Page | Frame, { scope, match }: ScopedClick)
       throw new Error('CLICK: 定位所指的操作对象已变化');
     }
     // The point, the matched caption and its native recipient belong to one renderer turn.
-    return args.geometry ? (0, eval)(args.geometry)(subject, node) as ClickPoint : null;
+    return args.geometry ? (0, eval)(args.geometry)(subject, node) as T : null;
   }, { match, owner: DISCLOSURE_OWNER, holder, geometry });
   const verify = async () => { await inspect(); };
-  const readPoint = async (geometry: string) => {
-    const point = await inspect(geometry);
-    if (!point) throw new Error('CLICK: 无法确认点击位置');
-    return point;
+  const measure = async <T>(geometry: string): Promise<T> => {
+    const result = await inspect<T>(geometry);
+    if (!result) throw new Error('CLICK: 无法确认点击位置');
+    return result;
   };
   try {
     await verify();
     const subject = await holder.evaluateHandle(value => value.subject);
     const release = async () => { await Promise.allSettled([subject.dispose(), holder.dispose()]); };
-    return { page, subject, verify, readPoint, release, waitForEnabled: true };
+    return { page, subject, verify, measure, release };
   } catch (error) {
     await holder.dispose().catch(() => {});
     throw error;
@@ -491,16 +494,16 @@ async function pinExactClick(page: Page | Frame, loc: Locator, inspecting: boole
       (node, args) => (0, eval)(args.source)(node, args.exactCaption) as () => void,
       { source: COMMAND_GUARD, exactCaption: hasScopedExactText(loc) });
     const verify = async () => { if (guard) await guard.evaluate(check => check()); };
-    const readPoint = async (geometry: string) => {
+    const measure = async <T>(geometry: string) => {
       if (!guard) throw new Error('CLICK: 只读截图不可点击');
       return guard.evaluate((check, args) => {
         check();
         if ((0, eval)(args.source) !== args.subject) throw new Error('CLICK: 精确定位对象已变化');
-        return (0, eval)(args.geometry)(args.subject) as ClickPoint;
+        return (0, eval)(args.geometry)(args.subject) as T;
       }, { subject, source, geometry });
     };
     const release = async () => { await Promise.allSettled([subject.dispose(), guard?.dispose()]); };
-    return { page, subject, verify, readPoint, release, waitForEnabled: false };
+    return { page, subject, verify, measure, release };
   } catch (error) {
     await subject.dispose().catch(() => {});
     throw error;
@@ -538,6 +541,7 @@ export async function withClickOnPage<T>(
     scene.pin = pin;
     scene.release = async () => {
       delete scene.pin;
+      delete scene.readRefusalRect;
       delete scene.release;
       await pin.release();
     };
@@ -549,11 +553,17 @@ export async function withClickOnPage<T>(
       await verify();
     }
     // Wait only for the click. A preview still needs to show the disabled state.
-    if (purpose === 'dispatch' && pin.waitForEnabled) {
-      await pin.subject.waitForElementState('enabled', { timeout: 4000 });
+    if (purpose === 'dispatch') {
+      try { await pin.subject.waitForElementState('enabled', { timeout: 4000 }); }
+      catch (error) {
+        await verify();
+        if (!await pin.subject.isDisabled().catch(() => false)) throw error;
+        if (scene?.pin === pin) scene.readRefusalRect = signal => readDisabledRect(pin, signal);
+        throw new ClickTargetError(error, 'disabled');
+      }
       await verify();
     }
-    return await use(pin.subject, pin.readPoint);
+    return await use(pin.subject, pin.measure<ClickPoint>);
   } catch (error) {
     // Once pressed, a missing acknowledgement must remain an unconfirmed result.
     if ((structural || scene?.pin) && !(error instanceof ClickTargetError || error instanceof UnconfirmedActionError)) {
