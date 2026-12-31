@@ -1,7 +1,7 @@
 import type { WebSocket } from 'ws';
 import { appendRecordingEvent, type InteractionEvent } from '../recorder/recorder';
 import { acquireActivity } from '../session/activity';
-import { checkedRecording, incompleteRecording, isIncompleteRecording } from '../session/recording-status';
+import { checkedRecording, incompleteRecording, interruptedRecording, isIncompleteRecording } from '../session/recording-status';
 import type { KernelSession } from '../session/kernel-session';
 import type { RecordingPreview } from '../session/shared-state';
 
@@ -20,6 +20,8 @@ type Deliver = (event: string, data: unknown, only?: WebSocket, except?: WebSock
  * existing event stream, then the full final drain. No recordings in session.state. */
 export class RecordingBridge {
   private current?: Capture;
+  // One outstanding stop receipt per original connection. Never retain the events here.
+  private readonly interrupted = new WeakSet<WebSocket>();
   private seq = 0;
   get active() { return !!this.current; }
   constructor(private session: KernelSession, private deliver: Deliver) {}
@@ -50,6 +52,7 @@ export class RecordingBridge {
       const issue = this.session.adapter.recordingIssue?.();
       if (issue) throw new Error(issue);
       capture.ready = true;
+      this.interrupted.delete(owner);
       this.session.state.mode = 'recording';
       this.session.publish();
       if (this.current !== capture) throw new Error('录制连接已失效');
@@ -64,6 +67,7 @@ export class RecordingBridge {
   }
 
   stop(owner: WebSocket) {
+    if (this.interrupted.delete(owner)) throw interruptedRecording();
     const capture = this.current;
     if (!capture?.ready || capture.owner !== owner || capture.stopping) {
       throw new Error('只能由当前录制的发起连接停止录制');
@@ -72,6 +76,7 @@ export class RecordingBridge {
   }
 
   left(client: WebSocket) {
+    this.interrupted.delete(client);
     const capture = this.current;
     if (capture?.owner !== client) return;
     if (!capture.stopping) void this.drain(capture, false).catch(() => {});
@@ -81,7 +86,9 @@ export class RecordingBridge {
    * before the idle state and keep late callbacks out of the next capture. */
   disconnected() {
     const capture = this.current;
-    if (capture) this.finish(capture);
+    if (!capture) return;
+    if (capture.ready && !capture.stopping) this.interrupted.add(capture.owner);
+    this.finish(capture);
   }
 
   private async drain(capture: Capture, requested: boolean) {
@@ -89,13 +96,13 @@ export class RecordingBridge {
     let result: InteractionEvent[] | undefined;
     try {
       const events = await this.session.adapter.stopRecording();
-      if (this.current !== capture) throw new Error('录制连接已中断，未取得完整步骤');
+      if (this.current !== capture) throw interruptedRecording();
       const issue = this.session.adapter.recordingIssue?.();
       if (requested && issue) throw new Error(issue);
       if (requested && capture.owner.readyState === capture.owner.OPEN) result = checkedRecording(events);
       return events;
     } catch (error) {
-      if (requested && this.current === capture && !isIncompleteRecording(error)) throw incompleteRecording(error);
+      if (requested && !isIncompleteRecording(error)) throw incompleteRecording(error);
       throw error;
     } finally {
       if (this.current === capture) {

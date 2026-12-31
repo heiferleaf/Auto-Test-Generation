@@ -9,6 +9,10 @@ export function incompleteRecording(cause: unknown): Error {
   return new Error(prefix + (detail.startsWith('录制不完整') ? detail : '录制不完整，' + detail), { cause });
 }
 
+export function interruptedRecording(): Error {
+  return incompleteRecording('被测软件已断开，未收到完整操作。请先核对已执行的操作，不要自动重试。');
+}
+
 export function isIncompleteRecording(error: unknown): boolean {
   return error instanceof Error && error.message.startsWith(prefix);
 }

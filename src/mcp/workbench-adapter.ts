@@ -7,7 +7,7 @@ import type { TextRequest, TextObservation } from '../cdp/text-observation';
 import type { Script, Locator } from '../types/step';
 import { isLeafStep } from '../types/step';
 import { requiredCapabilities } from '../script/capabilities';
-import { isIncompleteRecording } from '../session/recording-status';
+import { interruptedRecording, isIncompleteRecording } from '../session/recording-status';
 import type { RunExport } from '../session/run-export';
 import type { InteractionEvent } from '../recorder/recorder';
 import { RpcTransportError, type RpcClient } from '../transport/rpc-client';
@@ -26,7 +26,7 @@ export class WorkbenchAdapter implements CdpAdapter, VisualCapable {
   private client?: RpcClient;
   // Identity, not just the port, changes on disconnect and reconnect to the same application.
   private connectionIdentity = {};
-  private recording?: { client: RpcClient; connection: object };
+  private recording?: { state: { client: RpcClient; connection: object } | 'stopping' | 'interrupted' | 'unknown' };
   private connection: CdpConnectionState = { connected: false };
   constructor(private rpc: () => Promise<RpcClient>, private defaultPort: () => number | undefined,
     private requestConnection?: () => { connection: object; connectionGeneration?: number } | undefined) {}
@@ -41,7 +41,9 @@ export class WorkbenchAdapter implements CdpAdapter, VisualCapable {
     // connected borrowed workbench. Only an observed loss invalidates that start.
     if (!state.connected || changedPort) {
       this.connectionIdentity = {};
-      this.recording = undefined;
+      // A live server announces target loss after ending capture. A socket close
+      // alone does not prove this and still follows the transport error path.
+      this.loseRecording(state.connected ? 'unknown' : 'interrupted');
     }
     this.connection = state.connected
       ? { connected: true, ...(typeof state.connectedPort === 'number' ? { connectedPort: state.connectedPort } : {}) }
@@ -50,8 +52,14 @@ export class WorkbenchAdapter implements CdpAdapter, VisualCapable {
   };
   private transportClosed = (): void => {
     this.connection = { connected: false }; this.targets = [];
-    this.connectionIdentity = {}; this.recording = undefined;
+    this.connectionIdentity = {};
+    this.loseRecording('unknown');
   };
+  private loseRecording(outcome: 'interrupted' | 'unknown') {
+    // Once stop is sent, only its own reply can establish the outcome.
+    // Later connection events cannot override it or an earlier confirmed loss.
+    if (this.recording && typeof this.recording.state === 'object') this.recording.state = outcome;
+  }
   private async getClient(): Promise<RpcClient> {
     const client = await this.rpc();
     if (client.isClosed) throw new RpcTransportError('WORKBENCH_CONNECTION_CHANGED', 'not-sent');
@@ -177,23 +185,37 @@ export class WorkbenchAdapter implements CdpAdapter, VisualCapable {
     if (client.isClosed || this.client !== client || binding.connection !== this.connectionIdentity) {
       throw new RpcTransportError('RECORDING_CONNECTION_CHANGED', 'unknown', 'startRecording');
     }
-    this.recording = binding;
+    this.recording = { state: binding };
+  }
+  private recordingOwner(owner = this.recording) {
+    if (!owner || owner !== this.recording) {
+      throw new RpcTransportError('RECORDING_CONNECTION_CHANGED', 'not-sent', 'stopRecording');
+    }
+    if (owner.state === 'interrupted') {
+      this.recording = undefined;
+      throw interruptedRecording();
+    }
+    if (owner.state === 'unknown' || owner.state === 'stopping') {
+      throw new Error('本轮录制结果未确认，未重发停录请求。请先核对已执行的操作');
+    }
+    const { client, connection } = owner.state;
+    if (this.client !== client || client.isClosed || connection !== this.connectionIdentity) {
+      throw new RpcTransportError('RECORDING_CONNECTION_CHANGED', 'not-sent', 'stopRecording');
+    }
+    return { owner, client };
   }
   async stopRecording(): Promise<InteractionEvent[]> {
-    const owner = this.recording;
-    if (!owner || owner.client.isClosed || owner.connection !== this.connectionIdentity) {
-      throw new RpcTransportError('RECORDING_CONNECTION_CHANGED', 'not-sent', 'stopRecording');
-    }
-    const client = await this.getClient();
-    if (client !== owner.client || owner.client.isClosed || owner.connection !== this.connectionIdentity) {
-      throw new RpcTransportError('RECORDING_CONNECTION_CHANGED', 'not-sent', 'stopRecording');
-    }
+    const { owner, client } = this.recordingOwner();
+    await this.getClient();
+    this.recordingOwner(owner);
     // Never resolve a fresh connection for an old capture or retry a possibly delivered stop.
+    owner.state = 'stopping';
     try {
-      const events = await owner.client.call<InteractionEvent[]>('stopRecording');
+      const events = await client.call<InteractionEvent[]>('stopRecording');
       if (this.recording === owner) this.recording = undefined;
       return events;
     } catch (error) {
+      owner.state = 'unknown';
       if (this.recording === owner && isIncompleteRecording(error)) this.recording = undefined;
       throw error;
     }

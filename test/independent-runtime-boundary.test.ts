@@ -315,26 +315,72 @@ describe('independent real WS/JSON/CDP runtime boundary', () => {
     evidence.cases.push({ name: 'prefix-progress', phase }); mark('start');
     const owned = await freshOwnedChrome('atg-runtime-prefix-close-');
     mark('owned-ready', owned);
-    const pushed: any[] = []; const listener = (event: unknown) => pushed.push(event); observer.on('recording', listener);
+    const received: unknown[] = [], observed: unknown[] = [];
+    const previews: { id: unknown; phase: string; events: unknown[] }[] = [];
+    const receive = (event: unknown) => { received.push(event); };
+    const observe = (event: unknown) => { observed.push(event); };
+    const preview = (value: unknown) => { previews.push(value as typeof previews[number]); };
+    rpc.on('recording', receive);
+    observer.on('recording', observe);
+    observer.on('recording-preview', preview);
+    const fill = (target: string, value: string) => ({
+      type: 'fill', target, locator: { testId: 'fresh-input' }, params: { value },
+    });
+    let recording = false;
     try {
       await rpc.call('startRecording');
+      recording = true;
       mark('recording-rpc-returned');
       // This readiness check only avoids racing listener installation; the oracle is the real pushed user event.
       await page.waitForFunction(() => (window as any).__recActive === true && (window as any).__recInstalled === true, undefined, { timeout: 5000 });
       mark('listener-ready');
       await page.locator('[data-testid="fresh-input"]').fill('retained-prefix-value');
-      await vi.waitFor(() => expect(pushed.some(event => event.target === owned.target && event.params?.value === 'retained-prefix-value')).toBe(true), { timeout: 3000 });
-      mark('prefix-received', pushed);
-      const acceptedPrefix = JSON.parse(JSON.stringify(pushed));
+      const prefix = fill(owned.target, 'retained-prefix-value');
+      await vi.waitFor(() => {
+        expect(received).toMatchObject([prefix]);
+        expect(observed).toEqual(received);
+      }, { timeout: 3000 });
+      const first = previews[0]?.id;
+      expect(first).toBeDefined();
+      expect(previews).toEqual([{ id: first, phase: 'live', events: [] }]);
+      const acceptedPrefix = structuredClone(received);
+      mark('prefix-received', acceptedPrefix);
       await context!.close(); context = undefined;
       mark('context-closed');
       await vi.waitFor(async () => expect(await observer.call('session.state')).toMatchObject({ connected: false, mode: 'idle', targets: [] }));
-      const history = await rpc.call<any[]>('stopRecording'); expect(history).toEqual(acceptedPrefix);
-      mark('history-returned', history);
+      recording = false;
+      await expect(rpc.call('stopRecording')).rejects.toThrow(/^RECORDING_INCOMPLETE\b/);
+      await observer.call('session.state');
+      expect(received).toEqual(acceptedPrefix);
+      expect(observed).toEqual(acceptedPrefix);
+      const interrupted = [{ id: first, phase: 'live', events: [] }, { id: first, phase: 'interrupted', events: [] }];
+      expect(previews).toEqual(interrupted);
+      mark('interrupted', structuredClone(previews));
       const replacement = await freshOwnedChrome('atg-runtime-prefix-reconnect-', mark);
       mark('reconnected', replacement);
       const state = await observer.call('session.state'); expect(state).toMatchObject({ connected: true, connectedPort: replacement.port, mode: 'idle' });
-      evidence.cases.push({ name: 'retained-prefix-after-cdp-close', acceptedPrefix, history, replacementPort: replacement.port, state });
-    } finally { observer.off('recording', listener); await rpc.call('stopRecording').catch(() => {}); }
+      await rpc.call('startRecording');
+      recording = true;
+      await page.waitForFunction(() => (window as any).__recActive === true && (window as any).__recInstalled === true, undefined, { timeout: 5000 });
+      await page.locator('[data-testid="fresh-input"]').fill('new-round-only');
+      const fresh = fill(replacement.target, 'new-round-only');
+      await vi.waitFor(() => expect(received).toMatchObject([...acceptedPrefix, fresh]), { timeout: 3000 });
+      const history = await rpc.call<unknown[]>('stopRecording');
+      recording = false;
+      expect(history).toMatchObject([fresh]);
+      expect(await observer.call('session.state')).toMatchObject({ connected: true, connectedPort: replacement.port, mode: 'idle' });
+      expect(received).toEqual([...acceptedPrefix, ...history]);
+      expect(observed).toEqual(received);
+      const second = previews[2]?.id;
+      expect(second).toBeDefined();
+      expect(second).not.toEqual(first);
+      expect(previews).toEqual([...interrupted, { id: second, phase: 'live', events: [] }, { id: second, phase: 'complete', events: history }]);
+      evidence.cases.push({ name: 'retained-prefix-after-cdp-close', acceptedPrefix, history, previews, replacementPort: replacement.port, state });
+    } finally {
+      rpc.off('recording', receive);
+      observer.off('recording', observe);
+      observer.off('recording-preview', preview);
+      if (recording) await rpc.call('stopRecording').catch(() => {});
+    }
   }, 90_000);
 });

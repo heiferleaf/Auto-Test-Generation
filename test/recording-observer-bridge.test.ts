@@ -327,3 +327,79 @@ it.each(['正常停录', '控制连接丢失', '发起方退出', '排空失败'
   expect(watcher.events).toEqual([partial, click]);
   expect(watcher.previews).toHaveLength(2);
 });
+
+it('软件退出后只有上轮发起方能取得一次中断说明，迟到停录不能影响他人新开的录制', async () => {
+  const { owner, watcher, callbacks, stop, lose } = await setup();
+  await owner.rpc.call('startRecording');
+  const partial = fill('发起端已收到的前缀');
+  callbacks[0](partial);
+  await owner.check('recording');
+  expect(owner.events).toEqual([partial]);
+  lose();
+  await watcher.check('idle', false);
+  const first = watcher.liveId();
+  expect(watcher.previews).toEqual([
+    { id: first, phase: 'live', events: [] }, { id: first, phase: 'interrupted', events: [] },
+  ]);
+  async function rejectNonOwner(client: RpcClient) {
+    const refusal = await client.call('stopRecording').then(() => '', error => String(error));
+    expect(refusal).toMatch(/SESSION|发起|所有者|owner/i);
+    expect(refusal).not.toContain('RECORDING_INCOMPLETE');
+  }
+  await rejectNonOwner(watcher.rpc);
+  await watcher.rpc.call('connect', [{ port: 9244 }]);
+  await watcher.rpc.call('startRecording');
+  callbacks[1](click);
+  await owner.check('recording');
+  const before = stop.mock.calls.length;
+  await expect(owner.rpc.call('stopRecording')).rejects.toThrow(/^RECORDING_INCOMPLETE\b/);
+  await rejectNonOwner(owner.rpc);
+  await watcher.check('recording');
+  expect(stop).toHaveBeenCalledTimes(before);
+  callbacks[0](fill('上轮迟到'));
+  const final = [click, fill('下轮继续输入')];
+  callbacks[1](final[1]);
+  stop.mockResolvedValue(final);
+  expect(await watcher.rpc.call('stopRecording')).toEqual(final);
+  expect(stop).toHaveBeenCalledTimes(before + 1);
+  await owner.check('idle');
+  expect(owner.events).toEqual([partial, ...final]);
+  expect(watcher.events).toEqual([partial, ...final]);
+  const second = owner.liveId();
+  expect(second).not.toEqual(first);
+  expect(owner.previews).toEqual([
+    { id: second, phase: 'live', events: [] }, { id: second, phase: 'complete', events: final },
+  ]);
+});
+
+it('同一发起方在软件重连后直接开新轮，成功停录只交付新操作且不遗留旧中断说明', async () => {
+  const { owner, watcher, callbacks, stop, lose } = await setup();
+  await owner.rpc.call('startRecording');
+  const partial = fill('旧输入');
+  callbacks[0](partial);
+  await owner.check('recording');
+  expect(owner.events).toEqual([partial]);
+  lose();
+  await owner.check('idle', false);
+  await owner.rpc.call('connect', [{ port: 9244 }]);
+  await owner.rpc.call('startRecording');
+  callbacks[0](fill('旧回调'));
+  callbacks[1](click);
+  const before = stop.mock.calls.length;
+  stop.mockResolvedValue([click]);
+  expect(await owner.rpc.call('stopRecording')).toEqual([click]);
+  const refusal = await owner.rpc.call('stopRecording').then(() => '', error => String(error));
+  expect(refusal).toMatch(/SESSION|发起|所有者|owner/i);
+  expect(refusal).not.toContain('RECORDING_INCOMPLETE');
+  expect(stop).toHaveBeenCalledTimes(before + 1);
+  await watcher.check('idle');
+  expect(owner.events).toEqual([partial, click]);
+  expect(watcher.events).toEqual([partial, click]);
+  const first = watcher.liveId(), second = watcher.previews[2]?.id;
+  expect(second).toBeDefined();
+  expect(second).not.toEqual(first);
+  expect(watcher.previews).toEqual([
+    { id: first, phase: 'live', events: [] }, { id: first, phase: 'interrupted', events: [] },
+    { id: second, phase: 'live', events: [] }, { id: second, phase: 'complete', events: [click] },
+  ]);
+});

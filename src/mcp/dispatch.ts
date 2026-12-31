@@ -17,7 +17,7 @@ import { runAssertion } from '../executor/assert';
 import { validateRunnableAssertion } from '../script/validate';
 import { exportDraft, importDraft, inlineDraft, previewDraft, readExecutionDraft, type ScriptDelivery } from './script-delivery';
 import { Recorder, type InteractionEvent } from '../recorder/recorder';
-import { checkedRecording, isIncompleteRecording } from '../session/recording-status';
+import { checkedRecording, incompleteRecording, isIncompleteRecording } from '../session/recording-status';
 import { resolveHostJudge } from '../vision/host';
 import { asArgs, asOptionalString, omitted } from './json-args';
 import { TOOL_NAMES } from './tool-catalog';
@@ -50,8 +50,8 @@ export type McpDeps = ScriptDelivery & {
   recorded?: InteractionEvent[];
   /** IDs for the completed batch only; keep identity without retaining another copy of recorded values. */
   recordedStepIds?: string[];
-  /** Only a successful start in this MCP session authorizes collecting a shared backend result. */
-  recordingStarted?: boolean;
+  /** A late stop can only publish the round it started with, even across a reconnect. */
+  recordingRound?: symbol;
   executeWithTrace?: (script: Script, fromStepId?: string) => Promise<RunResultWithTrace>;
   executeScript?: (script: Script, fromStepId?: string, kind?: 'script' | 'probe', includeProgress?: boolean) => Promise<RunResult | RunResultWithProgress>;
 };
@@ -336,7 +336,7 @@ async function dispatchRequest(name: string, rawArgs: unknown, deps: McpDeps): P
           return fail('当前适配器不支持录制');
         }
         await deps.adapter.startRecording();
-        deps.recordingStarted = true;
+        deps.recordingRound = Symbol();
         return ok({ recording: true });
       }
       case 'record.stop': {
@@ -344,10 +344,15 @@ async function dispatchRequest(name: string, rawArgs: unknown, deps: McpDeps): P
           return fail('当前适配器不支持录制');
         }
         // An idle stop reads this session's archive, never another client's last backend recording.
-        if (!deps.recordingStarted) return ok({ events: deps.recorded?.slice() ?? [] });
+        const round = deps.recordingRound;
+        if (!round) return ok({ events: deps.recorded?.slice() ?? [] });
         let events: InteractionEvent[];
         try {
-          const batch = checkedRecording(await deps.adapter.stopRecording());
+          const received = await deps.adapter.stopRecording();
+          if (deps.recordingRound !== round) {
+            throw incompleteRecording('已开始新一轮录制，未保存迟到的旧回执');
+          }
+          const batch = checkedRecording(received);
           // The workbench needs edit boundaries only until the final rows have been reconciled.
           events = batch.map(event => {
             if (event.__atgFillSlot === undefined) return event;
@@ -355,7 +360,7 @@ async function dispatchRequest(name: string, rawArgs: unknown, deps: McpDeps): P
             return publicEvent;
           });
         } catch (error) {
-          if (isIncompleteRecording(error)) deps.recordingStarted = false;
+          if (deps.recordingRound === round && isIncompleteRecording(error)) deps.recordingRound = undefined;
           throw error;
         }
         if (deps.recorded) {
@@ -366,7 +371,7 @@ async function dispatchRequest(name: string, rawArgs: unknown, deps: McpDeps): P
           }
           deps.recordedStepIds = [];
         }
-        deps.recordingStarted = false;
+        deps.recordingRound = undefined;
         return ok({ events });
       }
       case 'record.get_steps': {

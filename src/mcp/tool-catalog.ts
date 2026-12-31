@@ -293,7 +293,7 @@ export const TOOL_DEFS: ToolDef[] = [
   },
   {
     name: 'record.stop',
-    description: '停止本会话的录制，返回 { events: InteractionEvent[] }。',
+    description: '停止本会话的录制，返回 { events: InteractionEvent[] }。空闲时读取上一份完整归档。报告中断或结果未确认后不要重发停录，不要把旧稿交成本轮结果。',
     inputSchema: obj(),
   },
   {
