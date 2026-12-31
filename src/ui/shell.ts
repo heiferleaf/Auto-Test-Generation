@@ -1517,7 +1517,18 @@ export class UiShell {
   }
 
   moveStep(stepId: string, toIndex: number): void {
-    this.script = ScriptEditor.move(this.script, stepId, toIndex);
+    this.reorderSteps(script => ScriptEditor.move(script, stepId, toIndex));
+  }
+
+  private reorderSteps(reorder: (script: Script) => Script): void {
+    if (this.editingLocked) return;
+    if (this.hasUnsavedInspector()) {
+      this.syncBanner('请先保存或取消当前步骤的修改，再调整步骤顺序。');
+      return;
+    }
+    this.script = reorder(this.script);
+    // Rebuild the inspector from the current group, including its new order.
+    this.editorDraft = undefined;
     this.render();
   }
 
@@ -1833,6 +1844,8 @@ export class UiShell {
     }
     const base = this.editorDraft?.id === stepId ? this.editorDraft : original;
     const saved = { ...base, ...this.readEditPatch(base) };
+    // Details edit fields only. The script owns the child list after a structural edit.
+    if (saved.children !== original.children) saved.children = original.children;
     const countField = this.mount.querySelector<HTMLInputElement>('[data-edit-field="control.loopCount"]');
     if (countField && saved.control?.kind === 'while') {
       const digits = countField.value.trim() || '1';
@@ -3819,11 +3832,8 @@ export class UiShell {
           this.selectForView(stepId);
         },
         canReorder: () => !this.editingLocked,
-        onReorder: (dragId, dropId, placement) => {
-          if (this.editingLocked) return;
-          this.script = ScriptEditor.relocate(this.script, dragId, dropId, placement);
-          this.render();
-        },
+        onReorder: (dragId, dropId, placement) =>
+          this.reorderSteps(script => ScriptEditor.relocate(script, dragId, dropId, placement)),
         onMarquee: (ids) => {
           this.selectedIds = new Set(ids);
           this.selectedStepId = ids[0];
