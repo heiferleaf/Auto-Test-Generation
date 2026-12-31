@@ -10,7 +10,7 @@ import type { WebSocket as WsType } from 'ws';
 import type { Locator } from '../types/step';
 import { isNonActionableName, isNonActionableRole } from '../recorder/inject';
 import { acquireClickSubject, CARD_CLICK_POINT_SOURCE, CLICK_HANDLER_SOURCE, DISCLOSURE_OWNER, ELEMENT_CLICK_POINT_SOURCE, hoverOwnedPoint, UnconfirmedClickError, type ClickPoint } from './click-handler';
-import { COMMAND_GUARD, disambiguation, hasScopedExactText, visibleSubjectSource, componentClickSource, elementOperationSource, exactClickOperationSource, hasExactClickSubject, hasRecordedButtonPosition, hoverSubjectReader, namedSubjects } from './dom-query';
+import { COMMAND_GUARD, disambiguation, hasScopedExactText, visibleSubjectSource, elementOperationSource, exactClickOperationSource, hasExactClickSubject, hasRecordedButtonPosition, hoverSubjectReader, namedSubjects } from './dom-query';
 import { discoverEmbeddedFrames } from './embedded-frames';
 import { draftLookup, editContextSelectionSource, fillPinnedDraft, fillPinnedField, type EditContextSelection } from './draft-fill';
 import { topLevelHitPoint } from './frame-hit-point';
@@ -429,7 +429,7 @@ export async function clickOnPage(
 
 type ClickRecipient = Pick<PwLocator, 'evaluate' | 'evaluateHandle' | 'click' | 'hover' | 'scrollIntoViewIfNeeded' | 'screenshot'>;
 
-type ScopedClick = { scope: PwLocator; match: string; kind: 'named' | 'component' };
+type ScopedClick = { scope: PwLocator; match: string };
 
 /** Owned by a single execution attempt, including the pre-click screenshot. */
 export type ClickAttempt = {
@@ -439,10 +439,10 @@ export type ClickAttempt = {
 };
 
 /** Pin the match inside the scan. An index could refer to a different row by the next renderer call. */
-async function pinScopedClick(page: Page | Frame, { scope, match, kind }: ScopedClick) {
+async function pinScopedClick(page: Page | Frame, { scope, match }: ScopedClick) {
   const holder = await page.evaluateHandle(() => ({} as { subject: Element; node: Element }));
   const inspect = (geometry?: string) => scope.evaluateAll((nodes, args) => {
-    // Both matchers check the command and its default activation in this same evaluation.
+    // Verify the command and its default activation in this same evaluation.
     const node = (0, eval)(args.match)(nodes, args.holder);
     const subject = (0, eval)(args.owner)(node) || node;
     const pin = args.holder;
@@ -463,7 +463,7 @@ async function pinScopedClick(page: Page | Frame, { scope, match, kind }: Scoped
     await verify();
     const subject = await holder.evaluateHandle(value => value.subject);
     const release = async () => { await Promise.allSettled([subject.dispose(), holder.dispose()]); };
-    return { page, subject, verify, readPoint, release, waitForEnabled: kind === 'named' };
+    return { page, subject, verify, readPoint, release, waitForEnabled: true };
   } catch (error) {
     await holder.dispose().catch(() => {});
     throw error;
@@ -591,90 +591,37 @@ async function resolveClickOnPage(page: Page | Frame, loc: Locator): Promise<Sco
   // A missing or renamed row must never fall through to a different row or a page-wide label.
   const text = isNonActionableName(l.text ?? l.name) ? undefined : (l.text ?? l.name);
   const roleOk = !!l.role && !isNonActionableRole(l.role) && (l.role || '').toLowerCase() !== 'generic';
-  // A bare CSS selector or CSS with only a non-exact caption keeps its legacy ordering.
-  // CSS + testId without further clues can still recover a missing path by its stable key.
-  if (l.xpath || (!l.css && l.testId) || (l.css && (roleOk || l.name || (l.testId && l.text)))) {
+  // Only a completely missing CSS path can recover via a stable test ID.
+  // Keep the complete query for every recheck, including bare CSS and partial captions.
+  if (l.xpath || l.css || l.testId) {
+    const scope = actionScope(page, l);
     const clues = { ...l, role: l.role || undefined, name: l.name || undefined };
-    return { scope: actionScope(page, l), kind: 'named', match: visibleSubjectSource(clues) };
+    return { scope, match: visibleSubjectSource(clues) };
   }
   if (l.name && l.textExact && !l.text && !isNonActionableRole(l.role)) {
-    return { scope: page.locator(namedSubjects), kind: 'named', match: visibleSubjectSource(l) };
+    return { scope: page.locator(namedSubjects), match: visibleSubjectSource(l) };
   }
-  if (roleOk && !l.css) {
+  if (roleOk) {
     // The visible caption need not be the accessible name. Never replace a requested button
     // with a same-caption link, nor discard its text when an accessible name matches.
     const scope = resolveLocator(page, { role: l.role, name: l.name || undefined, textExact: l.textExact });
-    return { scope, kind: 'named', match: visibleSubjectSource({ ...l, name: l.name || undefined }) };
+    return { scope, match: visibleSubjectSource({ ...l, name: l.name || undefined }) };
   }
   // A focusable card can expose a title while its child only says "Open".
   // The snapshot's explicit generic role is not a Playwright action role.
-  if (!l.css && l.name && l.role?.toLowerCase() === 'generic') {
-    return { scope: page.locator('[role="generic" i]'), kind: 'named', match: visibleSubjectSource(l) };
+  if (l.name && l.role?.toLowerCase() === 'generic') {
+    return { scope: page.locator('[role="generic" i]'), match: visibleSubjectSource(l) };
   }
-  if (l.name && l.text && !l.css) {
-    return { scope: page.getByText(l.text, { exact: l.textExact ?? false }), kind: 'named', match: visibleSubjectSource(l) };
+  if (l.name && l.text) {
+    return { scope: page.getByText(l.text, { exact: l.textExact ?? false }), match: visibleSubjectSource(l) };
   }
-  const candidates: PwLocator[] = [];
-  // css/xpath/testId 先于「无可用 name 的 role」：role=textbox 会命中页面上第一个 overlay
-  //（主编辑器），把侧栏输入框的回放点飞。有可操作 name 时仍走 role+name。
-  // presentation/none 绝不能 getByRole——Playwright 无该交互角色，步骤会直接失败。
-  if (l.css) candidates.push(page.locator(l.css));
-  if (l.testId) candidates.push(page.getByTestId(l.testId));
-  if (text && !l.css) {
-    candidates.push(page.getByText(text, { exact: l.textExact ?? false }));
-    if (!l.text) candidates.push(page.getByLabel(text, { exact: l.textExact ?? false }));
-  }
-  if (candidates.length === 0) {
-    if (l.css || l.testId || l.xpath || (roleOk && l.role) || text) {
-      candidates.push(resolveLocator(page, { ...l, role: roleOk ? l.role : undefined }));
-    } else {
-      throw new Error('CLICK: 未找到元素');
-    }
-  }
-
-  let lastErr: unknown;
-  for (const cand of candidates) {
-    let n: number;
-    try { n = await cand.count(); }
-    catch (err) { if (l.testId) throw err; lastErr = err; continue; }
-    if (n === 0) continue;
-    // A repeated key still requires a unique visible match within the original CSS scope.
-    if (l.testId || n === 1 && l.css) {
-      return { scope: cand, kind: 'named', match: visibleSubjectSource(l) };
-    }
-    // A partial name or role alone can still match a different action after pointer movement.
-    // Retain the matched query and the original command on both sides of hover.
-    if ((l.name || l.text) && !l.css && !l.xpath && !l.testId) {
-      // Playwright already matched the label or text. Retain the clue only for guidance.
-      return { scope: cand, kind: 'named', match: visibleSubjectSource(undefined, 'CLICK', l) };
-    }
-    // A selector can be unique inside each component and still match unrelated actions.
-    // Never fall through to a page-wide label when the supplied scope is ambiguous.
-    if (n > 1) {
-      const scoped = await cand.evaluateAll((nodes, { css, scope }) =>
-        (0, eval)(scope)(document).active || (css && nodes.some(node => node.getRootNode() !== nodes[0].getRootNode())),
-        { css: !!l.css && !l.xpath && cand === candidates[0], scope: MODAL_SCOPE_SOURCE });
-      if (scoped) return { scope: cand, kind: 'component', match: componentClickSource(l) };
-    }
-    let blockedByModal = false;
-    try {
-      for (let i = 0; i < n; i++) {
-        // Only a legacy multi-match CSS selector uses document order.
-        const el = cand.nth(i);
-        const subject = await el.evaluate((node, scope) => {
-          if (!(0, eval)(scope)(node.ownerDocument).allows(node)) return 'modal';
-          return node.getAttribute('aria-hidden') === 'true' || node.hasAttribute('inert') ? 'blocked' : 'element';
-        }, MODAL_SCOPE_SOURCE);
-        if (subject === 'modal') { blockedByModal = true; continue; }
-        if (subject === 'blocked' || !await el.isVisible().catch(() => false)) continue;
-        return { scope: el, kind: 'named', match: visibleSubjectSource({ css: l.css }) };
-      }
-    } catch (err) {
-      lastErr = err;
-    }
-    if (blockedByModal) throw new Error('CLICK: ' + MODAL_BLOCKED);
-  }
-  throw lastErr instanceof Error ? lastErr : new Error('CLICK: 未找到元素');
+  // Some historical scripts used a caption as a label. Only try the second
+  // representation when the first matched nothing, never after an ambiguity.
+  if (!text) throw new Error('CLICK: 未找到元素');
+  const exact = l.textExact ?? false;
+  let scope = page.getByText(text, { exact });
+  if (!l.text && !await scope.count()) scope = page.getByLabel(text, { exact });
+  return { scope, match: visibleSubjectSource(undefined, 'CLICK', l) };
 }
 
 /** The element handle is for scrolling only. Re-resolve the pinned object and its hit point in one renderer turn. */

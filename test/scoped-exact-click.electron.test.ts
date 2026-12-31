@@ -417,8 +417,134 @@ describe.runIf(!!executablePath)('scoped exact clicks through public MCP in Elec
     });
   }
 
+  let sceneNumber = 0;
+  function checkBroadCss(surface: Surface) {
+    const css = 'section button';
+    const partial = { css, text: 'Coba', textExact: false };
+    const peers = (['page', 'webview'] as const).filter(other => other !== surface);
+    const ambiguous = /歧义|不唯一|多个|多项|多处|ambiguous|multiple|not unique/i;
+    const missing = /找不到|未找到|无匹配|没有匹配|未匹配|不匹配|冲突|不一致|not[ _]found|no match|mismatch|conflict/i;
+    const inaccessible = /隐藏|不可见|不可操作|不可访问|找不到|未找到|无匹配|未匹配|hidden|not visible|not[ _]found|no match/i;
+    const cases: { mode: string; locator: Locator; failure?: RegExp }[] = [
+      { mode: 'normal', locator: partial },
+      { mode: 'reversed', locator: { css, text: 'Coba' } },
+      { mode: 'normal', locator: { css }, failure: ambiguous },
+      { mode: 'similar', locator: partial, failure: ambiguous },
+      { mode: 'similar', locator: { css, text: 'Cobalt' }, failure: ambiguous },
+      { mode: 'outside-match', locator: partial, failure: missing },
+    ];
+
+    async function arrange(mode: string) {
+      // Start each pointer off the rows. A stationary pointer over a remounted button can cause a layout-only enter.
+      await page.mouse.move(825, 680);
+      await page.locator('webview').evaluate(el =>
+        (el as HTMLElement & { sendInputEvent(event: object): Promise<void> })
+          .sendInputEvent({ type: 'mouseMove', x: 700, y: 240 }));
+      // A second dispatch on a different ledger would otherwise be invisible to the intended recipient.
+      const observe = `(() => {
+        window.rowEvents = [];
+        window.rowVisits = [];
+        for (const button of document.querySelectorAll('main button')) {
+          for (const type of ['pointerenter', 'pointermove']) {
+            button.addEventListener(type, event => window.rowVisits.push(event.target.id));
+          }
+          for (const type of ['pointerdown', 'click']) {
+            button.addEventListener(type, event => window.rowEvents.push([event.target.id, type, event.isTrusted]));
+          }
+        }
+      })()`;
+      await Promise.all(peers.map(other => inspect(other, "reset('normal');" + observe)));
+      // Keep a matching button outside the CSS scope, ahead of both scoped buttons.
+      await inspect(surface, `(() => {
+        reset(${JSON.stringify(mode)});
+        const main = document.querySelector('main');
+        main.prepend(main.querySelector('aside'));
+        if ('${mode}' === 'reversed') main.querySelector('section').prepend(main.querySelector('#second'));
+        if ('${mode}' === 'outside-match') main.querySelector('#second').textContent = 'Jasper';
+        ${observe};
+      })()`);
+    }
+
+    async function verifyInput(accepted: boolean) {
+      const expected = accepted ? { ...none, second: 1 } : none;
+      const read = '[[...new Set(window.rowVisits)], window.rowEvents, window.presses, window.counts]';
+      expect.soft(await inspect(surface, read), surface).toEqual([
+        accepted ? ['second'] : [], accepted ? [['second', 'pointerdown', true], ['second', 'click', true]] : [], expected, expected,
+      ]);
+      for (const other of peers) {
+        expect.soft(await inspect(other, read), other).toEqual([[], [], none, none]);
+      }
+    }
+
+    async function probe(locator: Locator, failure?: RegExp) {
+      const reply = await client.callTool({ name: 'page.click', arguments: { targetId: targets[surface], locator } });
+      await verifyInput(!failure);
+      const text = (reply.content as { type: string; text?: string }[]).find(part => part.type === 'text')?.text ?? '';
+      expect.soft(!!reply.isError, text).toBe(!!failure);
+      if (failure) expect.soft(text).toMatch(failure);
+      else if (!reply.isError) expect(JSON.parse(text)).toMatchObject({ ok: true });
+    }
+
+    it.each(['aria-hidden=true', 'aria-hidden=TRUE', 'content-visibility:hidden'])(
+      'broad CSS excludes a copy under %s and rejects that copy alone', async hidden => {
+        await arrange('duplicates');
+        const setup = await inspect(surface, `(() => {
+          const copy = document.querySelector('#first');
+          const wrapper = document.createElement('span');
+          wrapper.style.cssText = 'display:inline-block;width:162px;height:38px;vertical-align:top';
+          copy.before(wrapper);
+          wrapper.append(copy);
+          const hidden = ${JSON.stringify(hidden)};
+          if (hidden.startsWith('aria-')) wrapper.setAttribute('aria-hidden', hidden.split('=')[1]);
+          else wrapper.style.contentVisibility = 'hidden';
+          return [wrapper.getAttribute('aria-hidden'), getComputedStyle(wrapper).contentVisibility,
+            [...document.querySelectorAll('section button')].map(b => [b.id, b.textContent])];
+        })()`);
+        expect(setup).toEqual([hidden.split('=')[1] ?? null, hidden.startsWith('aria-') ? 'visible' : 'hidden',
+          [['first', 'Cobalt'], ['second', 'Cobalt']]]);
+        await probe({ css: '#first' }, inaccessible);
+        await probe({ css });
+      }, 30_000);
+
+    it.each(cases.concat([
+      { mode: 'hidden-duplicate', locator: partial },
+      { mode: 'hidden-duplicate', locator: { css } },
+    ]))('broad CSS page.click in $mode with $locator', async ({ mode, locator, failure }) => {
+      await arrange(mode);
+      await probe(locator, failure);
+    }, 30_000);
+
+    it.each(cases)('broad CSS script and step image in $mode with $locator', async ({ mode, locator, failure }) => {
+      await arrange(mode);
+      // A previous scene can have identical geometry. Mark each fresh fixture independently of the overlay.
+      const stamp = [30 + ++sceneNumber, 116, 87, 255];
+      await inspect(surface, `document.getElementById('outside').style.background = 'rgb(${stamp.slice(0, 3).join(',')})'`);
+      const reference = await call<{ pngBase64: string }>('page.screenshot', { targetId: targets[surface] });
+      const boxes = await inspect<RowBox[]>(surface, `['first', 'second', 'outside'].map(id => {
+        const { x, y, width, height } = document.getElementById(id).getBoundingClientRect();
+        return { x, y, width, height };
+      })`);
+      const result = await replay(surface, { id: 'scene', type: 'click', source: 'agent', locator });
+      await verifyInput(!failure);
+      expect.soft(result, result.error).toMatchObject(failure
+        ? { ok: false, failedStepId: 'scene', error: expect.stringMatching(failure) } : { ok: true });
+      const { script, run } = await rpc.call<import('../src/session/shared-state').SessionSnapshot>('session.state');
+      const shot = script?.shots?.scene;
+      if (!failure) expect(shot).toMatch(/^data:image\/png;base64,/);
+      if (shot) expect.soft(framedRows(shot.split(',')[1], reference.pngBase64, boxes, stamp))
+        .toEqual([false, !failure, false]);
+      if (failure) {
+        expect.soft(run?.failure).toMatchObject({ stepId: 'scene', target: targets[surface] });
+        expect.soft(run?.failure?.rect).toBeUndefined();
+        expect(run?.failure?.pngBase64).toBeTruthy();
+        expect(framedRows(run!.failure!.pngBase64!, reference.pngBase64, boxes, stamp)).toEqual([false, false, false]);
+      }
+    }, 30_000);
+  }
+
   for (const surface of ['page', 'webview'] as const) {
     describe(surface, () => {
+      checkBroadCss(surface);
       checkLongCaptions(surface);
       checkHoverAndName(surface);
       it.each([
@@ -463,8 +589,6 @@ describe.runIf(!!executablePath)('scoped exact clicks through public MCP in Elec
         { name: 'role differs', mode: 'normal', loc: { ...exact, role: 'link' } },
         { name: 'accessible name differs', mode: 'normal', loc: { ...exact, name: 'Open Archived' } },
         { name: 'test ID differs', mode: 'normal', loc: { ...exact, testId: 'archived' } },
-        { name: 'legacy CSS only', mode: 'normal', loc: { css: 'section button' }, recipient: 'first' },
-        { name: 'legacy nonexact text', mode: 'normal', loc: { css: 'section button', text: 'Coba', textExact: false }, recipient: 'first' },
       ])('$name', async ({ mode, loc, recipient }) => {
         await inspect(surface, 'reset(' + JSON.stringify(mode) + ')');
         const result = await replay(surface, { id: 'open-row', type: 'click', locator: loc, source: 'agent' });
@@ -501,23 +625,32 @@ describe.runIf(!!executablePath)('scoped exact clicks through public MCP in Elec
     expect(result.ok, result.error).toBe(true);
     const { script } = await rpc.call<{ script: { shots: Record<string, string> } }>('session.state');
     expect(script.shots.scene).toMatch(/^data:image\/png;base64,/);
-    const scene = PNG.sync.read(Buffer.from(script.shots.scene.split(',')[1], 'base64'));
-    const reference = PNG.sync.read(Buffer.from(before.pngBase64, 'base64'));
+    expect(framedRows(script.shots.scene.split(',')[1], before.pngBase64, boxes), 'first, second, outside')
+      .toEqual([false, true, false]);
+  });
+
+  type RowBox = { x: number; y: number; width: number; height: number };
+  function framedRows(image: string, before: string, boxes: RowBox[], stamp?: number[]) {
+    const scene = PNG.sync.read(Buffer.from(image, 'base64'));
+    const reference = PNG.sync.read(Buffer.from(before, 'base64'));
     expect([scene.width, scene.height]).toEqual([reference.width, reference.height]);
+    if (stamp) {
+      const offset = 4 * ((boxes[2].y + 8) * scene.width + boxes[2].x + 8);
+      for (const png of [reference, scene]) expect([...png.data.subarray(offset, offset + 4)]).toEqual(stamp);
+    }
     // Inspect the perimeter of each row, so an outline without a fill also identifies the pictured object.
-    const framed = boxes.map(box => {
+    return boxes.map(box => {
       let changed = 0;
       for (let y = Math.ceil(box.y) - 2; y < box.y + box.height + 2; y++) {
         for (let x = Math.ceil(box.x) - 2; x < box.x + box.width + 2; x++) {
           if (x > box.x + 2 && x < box.x + box.width - 2 && y > box.y + 2 && y < box.y + box.height - 2) continue;
           const i = 4 * (y * scene.width + x);
-          if (Math.abs(reference.data[i] - scene.data[i]) > 12) changed++;
+          if ([0, 1, 2].some(c => Math.abs(reference.data[i + c] - scene.data[i + c]) > 12)) changed++;
         }
       }
       return changed > box.width;
     });
-    expect(framed, 'first, second, outside').toEqual([false, true, false]);
-  });
+  }
 
 
   describe('equal button IDs across roots in a native guest', () => {
@@ -1714,6 +1847,7 @@ describe.runIf(!!executablePath)('scoped exact clicks through public MCP in Elec
       covered => checkDelegatedCard('frame', covered));
     it.each([false, true])('opens a row by test id without pressing Archive (fully covered=%s)',
       covered => checkDelegatedCard('frame', covered, { testId: 'cobalt-row' }));
+    checkBroadCss('frame');
     checkLongCaptions('frame');
     checkHoverAndName('frame');
   });

@@ -801,17 +801,81 @@ describe.runIf(!!executablePath)('compound action locators and guest host bounda
       }, 30_000);
     }
 
-    it(surface + ' stops a legacy broad CSS click when the first operation changes despite a stable substring', async () => {
+    it.each([false, true])(surface + ' rechecks recovered CSS after entry (another button takes the old ID = %s)', async conflictOnEntry => {
+      const candidates = await inspect(surface, `(() => {
+        const button = document.getElementById('approveB');
+        button.id = 'new';
+        button.dataset.testid = 'save';
+        button.addEventListener('pointerenter', event => {
+          if (event.isTrusted && ${conflictOnEntry}) document.getElementById('approveC').id = 'old';
+        }, { once: true });
+        return [document.querySelectorAll('#old').length,
+          [...document.querySelectorAll('[data-testid=save]')].map(el => el.id)];
+      })()`);
+      expect(candidates).toEqual([0, ['new']]);
+      await resetVisits();
+      const step = actionAt('click', { css: '#old', testId: 'save' });
+      if (conflictOnEntry) {
+        await refuse(step, /冲突|不一致|矛盾|不同对象|不匹配|已变|改变|变化|变更|changed|conflict|mismatch/i);
+        await verify();
+      } else {
+        const result = await replay(step);
+        await verifyPress(surface, 'new');
+        expect.soft(result, result.error).toMatchObject({ ok: true, progress: { click: 'pass' } });
+      }
+      await verifyVisits(surface, 'new');
+      expect(await inspect(surface, "document.querySelector('#old')?.innerText ?? null"))
+        .toBe(conflictOnEntry ? 'Parcel C' : null);
+    }, 30_000);
+
+    it(surface + ' stops a broad CSS click when the unique operation changes despite a stable substring', async () => {
       await inspect(surface, `(() => {
         const first = document.querySelector('.active > button');
         first.addEventListener('pointerenter', event => {
           if (event.isTrusted) first.ariaLabel = first.textContent = 'Delete Parcel A';
         }, { once: true });
       })()`);
-      await refuse(actionAt('click', { css: '.active > button', text: 'Parcel', textExact: false }), changed);
+      await refuse(actionAt('click', { css: '.active > button', text: 'arcel A', textExact: false }), changed);
       expect.soft(await inspect(surface, "document.querySelector('#approveA').innerText")).toBe('Delete Parcel A');
       await verifyVisits(surface, 'approveA');
       await verify();
+    }, 30_000);
+
+    it.each([
+      { partial: false, copy: 'visible' },
+      { partial: true, copy: 'visible' },
+      { partial: false, copy: 'hidden' },
+      { partial: true, copy: 'outside' },
+    ])(surface + ' rechecks a broad CSS click when entry adds a $copy copy (partial text = $partial)', async ({ partial, copy }) => {
+      const locator = partial ? { css: '.active > button', text: 'rcel B', textExact: false } : { css: '.active > button.ready' };
+      await inspect(surface, `(() => {
+        const button = document.getElementById('approveB');
+        button.className = 'ready';
+        button.addEventListener('pointerenter', event => {
+          if (!event.isTrusted) return;
+          const copy = button.cloneNode(true);
+          copy.id = 'approveD';
+          copy.textContent = 'Parcel B archived';
+          copy.hidden = ${copy === 'hidden'};
+          const parent = ${copy === 'outside'} ? document.getElementById('routes') : button.parentNode;
+          parent.append(copy);
+        }, { once: true });
+      })()`);
+      await resetVisits();
+      const step = actionAt('click', locator);
+      if (copy === 'visible') {
+        await refuse(step, /歧义|不唯一|多个|多项|多处|ambiguous|multiple|not unique/i);
+        await verify();
+      } else {
+        const result = await replay(step);
+        await verifyPress(surface, 'approveB');
+        expect.soft(result, result.error).toMatchObject({ ok: true, progress: { click: 'pass' } });
+      }
+      expect.soft(await inspect(surface, `(() => {
+        const added = document.getElementById('approveD');
+        return added && [added.textContent, added.matches('.active > button'), added.getClientRects().length > 0];
+      })()`)).toEqual(['Parcel B archived', copy !== 'outside', copy !== 'hidden']);
+      await verifyVisits(surface);
     }, 30_000);
 
     describe(surface + ' with a single CSS match', () => {
@@ -830,7 +894,7 @@ describe.runIf(!!executablePath)('compound action locators and guest host bounda
         await verify();
       }, 30_000);
 
-      // Non-exact text is still a constraint on a single match. Broad, legacy CSS ordering is separate.
+      // Non-exact text is still a constraint on a single match.
       it.each(['substring', 'conflict', 'lost on hover'])('checks the visible button text (%s)', async mode => {
         const step = actionAt('click', { css: '#approveB', text: mode === 'conflict' ? 'Parcel A' : 'arcel B', textExact: false });
         if (mode === 'lost on hover') await inspect(surface, `(() => {

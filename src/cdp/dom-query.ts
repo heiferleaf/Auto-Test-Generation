@@ -259,14 +259,13 @@ const VISIBILITY_SOURCE = String.raw`
       visited?.push(node);
       const hidden = requireRenderedContent ? attrOf(node, 'hidden') !== null : node.hidden;
       const ariaHidden = attrOf(node, 'aria-hidden');
-      if (hidden || attrOf(node, 'inert') !== null || (requireRenderedContent ? ariaHidden?.toLowerCase() : ariaHidden) === 'true') {
+      if (hidden || attrOf(node, 'inert') !== null || ariaHidden?.toLowerCase() === 'true') {
         visible = false;
         break;
       }
       const style = getComputedStyle(node);
-      if (style.display === 'none' || style.opacity === '0' || (requireRenderedContent
-          ? style.contentVisibility === 'hidden'
-          : style.visibility === 'hidden' || style.visibility === 'collapse')) {
+      if (style.display === 'none' || style.opacity === '0' || style.contentVisibility === 'hidden' ||
+          (!requireRenderedContent && (style.visibility === 'hidden' || style.visibility === 'collapse'))) {
         visible = false;
         break;
       }
@@ -548,6 +547,11 @@ export function disambiguation(locator?: Locator): string {
     : '；请核对所属区域，用唯一的 testId 或区域内的 CSS 选择器区分';
 }
 
+/** A missing recorded path may only fall back to its stable key without other clues. */
+export function canRecoverTestId(loc: Locator): boolean {
+  return !!loc.css && !!loc.testId && !loc.xpath && !loc.name && !loc.text && !loc.role;
+}
+
 /** Playwright supplies a structural candidate set. Recheck all business clues even after it shrinks to one. */
 export function visibleSubjectSource(identity?: Locator, action: 'CLICK' | 'FILL' = 'CLICK', hint = identity): string {
   const checkCommand = action === 'CLICK';
@@ -577,6 +581,13 @@ export function visibleSubjectSource(identity?: Locator, action: 'CLICK' | 'FILL
     const visible = visibilityForPass();
     const modal = (${MODAL_SCOPE_SOURCE})(document);
     const rechecking = ${action === 'CLICK' ? 'context?.node' : 'context'};
+    ${checkCommand && identity && canRecoverTestId(identity) ? `
+      // Check the original CSS on every pass. A restored path can contradict the key.
+      if (!nodes.length) {
+        ${collectRootsSource()}
+        nodes = roots.flatMap(root => Array.from(root.querySelectorAll('[data-testid]')));
+      }
+    ` : ''}
     let subject = null, background = null;
     for (const node of nodes) {
       ${recordedName ? 'if (!matchesIdentity(node) && !matchesRecordedName(node)) continue;'
@@ -599,28 +610,6 @@ export function visibleSubjectSource(identity?: Locator, action: 'CLICK' | 'FILL
         }
       }` : ''}
     return subject;
-  }`;
-}
-
-/** Keep Playwright's actual matches, including selectors that cross a shadow host. */
-export function componentClickSource(locator: Locator): string {
-  return `(nodes, context) => {
-    const loc = ${JSON.stringify(locator)};
-    ${CLICK_SUBJECT_SOURCE}
-    ${ELEMENT_NAME_SOURCE}
-    ${VISIBILITY_SOURCE}
-    ${identityMatcherSource(false)}
-    const modal = (${MODAL_SCOPE_SOURCE})(document);
-    const candidates = nodes.filter(matchesIdentity);
-    const matches = candidates.filter(modal.allows);
-    if (!matches.length) modal.require(candidates[0]);
-    if (matches.length > 1) throw new Error('LOCATOR_AMBIGUOUS: CSS 匹配多个元素' +
-      (context?.node ? '' : ${JSON.stringify(disambiguation(locator))}));
-    const el = matches[0];
-    if (!el || attrOf(el, 'aria-hidden') === 'true' || attrOf(el, 'inert') !== null) throw new Error('CLICK: 未找到可操作的元素');
-    const subject = el;
-    ${CHECK_PATH_COMMAND}
-    return el;
   }`;
 }
 
@@ -669,7 +658,7 @@ export function elementOperationSource(locator: Locator, operation: string, opti
   requireUnique?: boolean; scopedExactText?: boolean; readRenderedText?: boolean; visibleButton?: boolean; visibleSemanticOnly?: boolean;
   /** Read a visible semantic match first. A hidden-only result still proves existence. */
   preferVisibleSemantic?: boolean;
-  includeEditContextOwner?: boolean; nativeCssClick?: boolean;
+  includeEditContextOwner?: boolean;
   /** Only a missing CSS path with no other clues may fall back to a stable key. */
   recoverTestId?: boolean;
   /** Conflicting structural assertions are invalid, not a false condition. */
@@ -701,12 +690,6 @@ export function elementOperationSource(locator: Locator, operation: string, opti
           const visible = visibilityForPass();
           return cssCandidates('[data-testid]').filter(node => visible(node) && matchesIdentity(node));
         }
-      ` : ''}
-      ${options?.nativeCssClick ? `
-        // Keep the original cross-component requirement through hover, even if a neighbour disappears.
-        if ((loc.text && candidates.length === 1) || candidates.some(node => node.getRootNode() !== candidates[0].getRootNode())) requireIdentity = true;
-        if (requireIdentity || (modal.active && candidates.length > 1)) return candidates.filter(matchesIdentity);
-        return candidates[0]?.getRootNode() === document ? candidates.slice(0, 1) : candidates;
       ` : ''}
       // Older CSS paths can stand alone; a scoped exact label must still identify even a single candidate.
       return ${exact ? 'candidates.filter(node => visibleOf(node) && matchesIdentity(node))'
