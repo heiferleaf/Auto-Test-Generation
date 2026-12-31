@@ -11,7 +11,7 @@ import type { ConnectOptions, VisualRect, TargetInfo, SerializedNode, SelectOpti
 import type { InteractionEvent } from '../recorder/recorder';
 import type { RecordingCoverage } from '../recorder/coverage';
 import { RpcClient, type RpcOptions } from '../transport/rpc-client';
-import type { SessionSnapshot } from '../session/shared-state';
+import { readSessionUpdate, type SessionCursor, type SessionSnapshot } from '../session/shared-state';
 import { ApplicationOffline, checkService, ConnectionMismatch, reopenWorkbench, restoreWorkbench, type WorkbenchIdentity } from './workbench-reconnect';
 
 type Listener = (data: unknown) => void;
@@ -21,16 +21,26 @@ export class WsKernel implements UiKernel {
   private readonly subscriptions = new Map<string, Set<Listener>>();
   private candidate?: RpcClient;
   private expectedPort?: number;
+  private cursor?: SessionCursor;
   private disposed = false;
   private get ws() { return this.transport.socket; }
   constructor(private url: string, private options: RpcOptions = {}) {
     this.transport = new RpcClient(url, options);
-    this.on('transport-close', () => { this.targetsCache = []; });
+    this.on('transport-close', () => { this.cursor = undefined; this.targetsCache = []; });
     this.on('session-state', data => {
-      const state = data as SessionSnapshot | null;
-      if (state?.connected) this.expectedPort ??= state.connectedPort;
-      if (Array.isArray(state?.targets)) this.targetsCache = state.targets;
+      if (this.candidate) return; // The handshake installs its verified result below.
+      const state = readSessionUpdate(data, this.cursor);
+      if (!state || (this.cursor && this.cursor.sessionId !== state.sessionId)) return;
+      if (state.connected && this.expectedPort !== undefined && state.connectedPort !== undefined &&
+          state.connectedPort !== this.expectedPort) return;
+      this.rememberTargets(state);
     });
+  }
+
+  private rememberTargets({ sessionId, revision, connected, connectedPort, targets }: SessionSnapshot): void {
+    this.cursor = { sessionId, revision, connected };
+    if (connected) this.expectedPort ??= connectedPort;
+    this.targetsCache = connected ? targets : [];
   }
 
   /** 订阅服务端主动推送的事件（如 'recording' 增量步骤、'step-progress' 运行进度）。 */
@@ -74,7 +84,7 @@ export class WsKernel implements UiKernel {
         this.transport = next;
       }
       this.expectedPort = snapshot.connectedPort;
-      this.targetsCache = snapshot.targets;
+      this.rememberTargets(snapshot);
       return snapshot;
     } catch (err) {
       // A live socket can also become untrustworthy while the application is down.

@@ -40,7 +40,8 @@ import {
 } from '../script/version-store';
 import { VersionPanel } from './version-panel';
 import { WORDMARK_TEXT } from './wordmark';
-import type { SessionSnapshot, SharedRun, RecordingPreview } from '../session/shared-state';
+import { readSessionUpdate, type SessionSnapshot, type SharedRun, type RecordingPreview } from '../session/shared-state';
+import { syncActivityFields, syncProbeNotice } from './session-activity';
 import { RecordingPreviewView } from './recording-preview';
 import type { RunResult } from '../types/run';
 import type { RunSceneOptions } from '../session/kernel-adapter';
@@ -925,9 +926,9 @@ export class UiShell {
   private onSessionState = (raw: unknown, restoring = false): void => {
     // The recovery handshake returns a verified snapshot including any connect event.
     if (this.reconnecting) return;
-    const snapshot = raw as SessionSnapshot | null;
-    if (!snapshot?.sessionId || typeof snapshot.revision !== 'number' || !Array.isArray(snapshot.targets)) return;
-    if (this.sharedSnapshot?.sessionId === snapshot.sessionId && snapshot.revision < this.sharedSnapshot.revision) return;
+    const update = readSessionUpdate(raw, this.sharedSnapshot);
+    if (!update || (update.scriptUnchanged && (restoring || !this.connected))) return;
+    const snapshot = update.scriptUnchanged ? { ...update, script: this.sharedSnapshot?.script } : update;
     // The first server greeting can describe a different application before connect resolves.
     // Never adopt its script or replace a port the user explicitly selected.
     // Older peers omit the endpoint on ordinary progress/target updates. Only a still-live,
@@ -956,6 +957,12 @@ export class UiShell {
     if (this.connected && !snapshot.connected) this.cancelPendingShots();
     this.connected = snapshot.connected;
     if (snapshot.connected && snapshot.connectedPort) this.lastPort = snapshot.connectedPort;
+    if (update.scriptUnchanged) {
+      // The server's draft remains distinct from any local changes or unresolved recovery.
+      this.externalMode = snapshot.mode;
+      this.syncActivityControls();
+      return;
+    }
     if (!snapshot.connected && this.endDisconnectedCapture()) {
       this.externalMode = snapshot.mode;
       this.syncActivityControls(); return;
@@ -1031,7 +1038,7 @@ export class UiShell {
       this.runNoticeText = undefined;
     }
     if (snapshot.script) this.sharedScriptKey = scriptKey;
-    if (run) this.activeRunId = run.id;
+    if (run?.kind === 'script') this.activeRunId = run.id;
     const runMatchesScript = this.syncSharedShots(snapshot);
     this.sharedRunMatchesScript = runMatchesScript;
     // Idle revisions, probe activity and an already displayed terminal result only update
@@ -1103,9 +1110,9 @@ export class UiShell {
       else if (action === 'discard-recording') button.disabled = editingLocked || this.recording;
       else if (action && edits.has(action)) button.disabled = editingLocked;
     }
-    for (const field of this.mount.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>('[data-edit-field], [data-import-file], [data-target-select]')) {
-      field.disabled = editingLocked || (field.hasAttribute('data-target-select') && this.recording);
-    }
+    const probe = this.sharedSnapshot?.run?.kind === 'probe' ? this.sharedSnapshot.run : undefined;
+    syncActivityFields(this.mount, editingLocked, this.recording, probe?.status === 'running');
+    syncProbeNotice(this.mount, this.running || this.recoveryConflict || this.interrupted ? undefined : probe);
   }
 
   /** Playback and export must agree on the edited draft, including unexecuted steps.
@@ -3195,7 +3202,7 @@ export class UiShell {
       }
       return this.runNoticeText;
     })();
-    const old = this.mount.querySelector<HTMLElement>('[data-run-notice]');
+    const old = this.mount.querySelector<HTMLElement>('[data-run-notice="true"]');
     if (noticeText) {
       const notice = old ?? document.createElement('div');
       // Avoid folding a diagnostic the user has opened when an unchanged status is rendered again.

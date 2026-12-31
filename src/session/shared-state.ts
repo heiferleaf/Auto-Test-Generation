@@ -29,3 +29,26 @@ export type SessionSnapshot = {
   script?: Script;
   run?: SharedRun;
 };
+
+/** Only a live probe event may omit an unchanged draft. Reads and greetings are snapshots. */
+export type SessionUpdate = (SessionSnapshot & { scriptUnchanged?: never }) |
+  (Omit<SessionSnapshot, 'script'> & { scriptUnchanged: true; script?: never; run: SharedRun });
+
+export type SessionCursor = Pick<SessionSnapshot, 'sessionId' | 'revision' | 'connected'>;
+
+/** Apply the same ordering checks before either the target cache or the page consumes an event. */
+export function readSessionUpdate(raw: unknown, previous?: SessionCursor): SessionUpdate | undefined {
+  const state = raw as SessionUpdate | null;
+  if (!state?.sessionId || !Number.isSafeInteger(state.revision) || !Array.isArray(state.targets)) return;
+  const sameSession = previous !== undefined && previous.sessionId === state.sessionId;
+  if (sameSession && state.revision < previous.revision) return;
+  if (state.scriptUnchanged === undefined) return state;
+  if (state.scriptUnchanged !== true || 'script' in state || state.run?.kind !== 'probe') return;
+  // A full greeting can repeat a revision. A delta must describe a new, identified probe.
+  if (!sameSession || state.revision === previous.revision || !previous.connected || state.connected !== true) return;
+  const { id, status } = state.run;
+  if (typeof id !== 'string' || !id.trim()) return;
+  if (status === 'running') return state.mode === 'running' ? state : undefined;
+  if (state.mode !== 'idle' || (status !== 'passed' && status !== 'failed' && status !== 'unknown')) return;
+  return state;
+}

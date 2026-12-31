@@ -17,7 +17,7 @@ import { restoreTargetWindow } from '../cdp/window-restore';
 import { readTargetOptions } from '../cdp/option-observation';
 import { readTargetText } from '../cdp/text-observation';
 import type { UiKernel } from './shell';
-import type { SessionSnapshot, SharedRun } from '../session/shared-state';
+import type { SessionSnapshot, SessionUpdate, SharedRun } from '../session/shared-state';
 import { WORKBENCH_MESSAGE_BYTES } from '../session/transfer-limit';
 import type { Script, Locator } from '../types/step';
 import { validateScript, validateRunnableScript } from '../script/validate';
@@ -118,6 +118,8 @@ export function attachKernelBridge(
   const connectionOnly = new WeakSet<WebSocket>();
   // Count actual destination changes, not script revisions or ordinary refreshes.
   let previous: number | undefined | false = false;
+  let publishedScript: Script | undefined;
+  let activeProbeId: string | undefined;
   let previousPort: number | undefined;
   let connecting = false;
   let connectionGeneration = 0;
@@ -132,9 +134,20 @@ export function attachKernelBridge(
 
   /** 向所有已连接客户端广播服务端事件（录制增量 / 运行进度）。 */
   const pushEvent = (event: string, data: unknown, only?: WebSocket, except?: WebSocket) => {
+    let pageData = data;
     if (event === 'session-state') {
       const state = data as SessionSnapshot;
       const destination = state.connected ? state.connectedPort : false;
+      // Every page gets a full greeting before these ordered broadcasts. A completed
+      // probe stays in state.run, so only its own terminal event may use the shortcut.
+      const probe = state.run?.kind === 'probe' ? state.run : undefined;
+      if (probe && (probe.status === 'running' || probe.id === activeProbeId) &&
+          state.connected && destination === previous && state.script === publishedScript) {
+        const { script: _script, ...progress } = state;
+        pageData = { ...progress, run: probe, scriptUnchanged: true } satisfies SessionUpdate;
+      }
+      activeProbeId = probe?.status === 'running' ? probe.id : undefined;
+      publishedScript = state.script;
       if (state.connected) previousPort = state.connectedPort;
       if (destination !== previous) connectionGeneration++;
       previous = destination;
@@ -153,7 +166,7 @@ export function attachKernelBridge(
       if (connectionOnly.has(c)) {
         if (event === 'session-state') c.send(compact ??= message(connectionView(data as SessionSnapshot)));
       } else {
-        c.send(full ??= message(data));
+        c.send(full ??= message(pageData));
       }
     }
   };
