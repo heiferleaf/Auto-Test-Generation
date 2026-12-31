@@ -192,9 +192,46 @@ describe('真实 app.boot 录制与编辑契约（通过按钮和 WS 消息）',
     (document.querySelector('[data-insert-type="assert"]') as HTMLButtonElement).click();
     const kind = document.querySelector('[data-edit-field="assertion.kind"]') as HTMLSelectElement;
     kind.value = 'textContains'; kind.dispatchEvent(new Event('change', { bubbles: true }));
+    const value = document.querySelector<HTMLTextAreaElement>('[data-edit-field="assertion.value"]')!;
+    value.value = '订单 731 已审核';
+    value.dispatchEvent(new Event('input', { bubbles: true }));
+    app.click('save-edit');
     const saved = await app.runPayload();
+    expect(saved.steps).toHaveLength(1);
+    expect(saved.steps[0]).toMatchObject({ type: 'assert', params: {
+      assertion: { kind: 'textContains', value: '订单 731 已审核' },
+    } });
+    expect(saved.steps[0].expect).toBeUndefined();
+    expect(saved.steps[0].locator).toBeUndefined();
     expect(saved.steps.at(-1)?.params?.assertion?.locator).toBeUndefined();
     expect(document.querySelector('[data-detail]')?.textContent).toContain('整页文本，无需点选');
+  });
+
+  it.each(['assert', 'waitUntil'] as const)('%s 没有输入期望文字时拒绝运行，提示补填后可原地修正', async type => {
+    const app = await bootAppFixture();
+    app.click('insert');
+    document.querySelector<HTMLButtonElement>(`[data-insert-type="${type}"]`)!.click();
+    const kind = document.querySelector<HTMLSelectElement>('[data-edit-field="assertion.kind"]')!;
+    kind.value = 'textContains';
+    kind.dispatchEvent(new Event('change', { bubbles: true }));
+    const value = () => document.querySelector<HTMLTextAreaElement>('[data-edit-field="assertion.value"]')!;
+    expect(value().value).toBe('');
+    // 先保存条件类型，排除运行的仍然是插入时默认的元素条件。
+    app.click('save-edit');
+    app.click('run-all');
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-run-notice]')?.textContent).toMatch(/期望|预期|待匹配文字|待匹配文本|\bvalue\b/i);
+      expect(document.querySelector<HTMLButtonElement>('[data-action="run-all"]')?.disabled).toBe(false);
+    });
+    expect(app.requests.filter(request => request.method === 'playback')).toHaveLength(0);
+    value().value = '已收到回执 812';
+    value().dispatchEvent(new Event('input', { bubbles: true }));
+    app.click('save-edit');
+    const saved = await app.runPayload();
+    expect(saved.steps).toMatchObject([{ type, params: { assertion: { kind: 'textContains', value: '已收到回执 812' } } }]);
+    expect(saved.steps[0].locator).toBeUndefined();
+    expect(saved.steps[0].params?.assertion?.locator).toBeUndefined();
+    expect(app.requests.filter(request => request.method === 'playback')).toHaveLength(1);
   });
 });
 import type { Script, Step, Locator } from '../src/types/step';
