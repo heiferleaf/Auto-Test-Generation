@@ -138,6 +138,24 @@ export function moveStep(script: Script, stepId: string, toIndex: number): Scrip
 
 type AvailableId = (base: string, childSuffix?: string) => string;
 
+/** Reserve the new node and any derived branch together, even within a single edit. */
+function reserveIds(used: Set<string>): AvailableId {
+  return (base, childSuffix) => {
+    let id = base;
+    let suffix = 1;
+    while (used.has(id) || (childSuffix && used.has(id + childSuffix))) id = `${base}-${suffix++}`;
+    used.add(id);
+    if (childSuffix) used.add(id + childSuffix);
+    return id;
+  };
+}
+
+export function stepIdAllocator(script: Script): AvailableId {
+  const used = new Set(Object.keys(script.shots ?? {}));
+  for (const step of flattenSteps(script.steps)) used.add(step.id);
+  return reserveIds(used);
+}
+
 /** 先核对整份选区，再由入口生成组名和标识。只复制包含选中子树的祖先。 */
 export function groupSelection(
   script: Script, ids: string[], makeGroup: (picked: Step[], availableId: AvailableId) => Step | undefined,
@@ -173,14 +191,7 @@ export function groupSelection(
   if (conflict) return conflict;
   if (!picked.length) return 'missing';
 
-  // 同一毫秒可能连续生成同类组。组标识与由它派生的分支标识必须同时可用。
-  const availableId: AvailableId = (base, childSuffix) => {
-    let id = base;
-    let suffix = 1;
-    while (used.has(id) || (childSuffix && used.has(id + childSuffix))) id = `${base}-${suffix++}`;
-    return id;
-  };
-  const group = makeGroup(picked, availableId);
+  const group = makeGroup(picked, reserveIds(used));
   if (!group) return 'id';
   const replace = (steps: Step[]): Step[] => {
     const out: Step[] = [];
@@ -270,12 +281,13 @@ export function addElse(script: Script, groupId: string): Script {
   if (!found) throw new Error(`step not found: ${groupId}`);
   if (found.control?.kind !== 'if') throw new Error(`addElse: 非 if 组: ${groupId}`);
   if ((found.children ?? []).length >= 2) return script; // 已有 else，原样返回。
+  const availableId = stepIdAllocator(script);
   const trueBranch = (found.children ?? [])[0] ?? {
-    id: genId('then'), type: 'wait' as const, source: 'manual' as const,
+    id: availableId(`${groupId}-seq`), type: 'wait' as const, source: 'manual' as const,
     control: { kind: 'sequence' as const }, children: [],
   };
   const elseBranch: Step = {
-    id: genId('else'), type: 'wait', source: 'manual',
+    id: availableId(`${groupId}-else`), type: 'wait', source: 'manual',
     control: { kind: 'sequence' }, children: [],
   };
   return updateStep(script, groupId, { children: [trueBranch, elseBranch] });

@@ -104,6 +104,15 @@ export type DryRunReport = {
 /** 手动可插入的步骤类型（spec §2.4 仅 3 类；click/fill 等仅由录制产生，循环走组操作）。 */
 type ManualStepType = 'wait' | 'waitUntil' | 'assert';
 
+type EditorField = HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement;
+
+/** 在转换数字或规范化换行前比较原始输入。未设置和主动清空是两种选择。 */
+function fieldChanged(field: EditorField): boolean {
+  return field.dataset.edited === 'true' || ('options' in field
+    ? !field.selectedOptions[0]?.defaultSelected
+    : field.value !== field.defaultValue);
+}
+
 /** 详情/打包簇出现与消失的时长，与 index.html 的 180ms 动画对齐。 */
 const UI_MOTION_MS = 180;
 
@@ -668,20 +677,16 @@ export class UiShell {
         }
         break;
       }
-      case 'add-else': {
+      case 'add-else':
+      case 'remove-else': {
         const id = el.getAttribute('data-step-id') ?? this.selectedStepId ?? '';
-        if (id) { this.script = ScriptEditor.addElseBranch(this.script, id); this.render(); }
+        if (id) this.changeElseBranch(id, action === 'add-else');
         break;
       }
       case 'add-loop-condition':
       case 'remove-loop-condition':
         this.toggleLoopCondition(el.getAttribute('data-step-id') ?? '');
         break;
-      case 'remove-else': {
-        const id = el.getAttribute('data-step-id') ?? this.selectedStepId ?? '';
-        if (id) { this.script = ScriptEditor.removeElseBranch(this.script, id); this.render(); }
-        break;
-      }
       case 'pack-choice': {
         const kind = (el.getAttribute('data-pack-choice') ?? el.getAttribute('data-pack-kind')) as 'sequence' | 'if' | 'while' | null;
         if (kind && this.packMenuIds?.length) this.wrapSelection(kind, this.packMenuIds);
@@ -1242,19 +1247,21 @@ export class UiShell {
     if (pane) this.observed.mount(pane);
   };
 
+  /** 详情只编辑当前步骤的字段，检查未提交的输入无需遍历整棵子树。 */
+  private hasUnsavedInspector(): boolean {
+    const selected = this.detailOpen && this.selectedStepId ? this.findStep(this.selectedStepId) : undefined;
+    if (!selected) return false;
+    const fields = this.mount.querySelectorAll<EditorField>('[data-edit-area] [data-edit-field]');
+    if (Array.from(fields).some(field => fieldChanged(field) || !field.validity.valid)) return true;
+    const base = this.editorDraft?.id === selected.id ? this.editorDraft : selected;
+    return base !== selected && JSON.stringify({ ...selected, children: undefined }) !== JSON.stringify({ ...base, children: undefined });
+  }
+
   private appendObservedRecording() {
     if (!this.observed.ready || this.editingLocked || this.recording) return;
-    // The inspector may contain values that have never been written into the draft.
-    const selected = this.detailOpen && this.selectedStepId ? this.findStep(this.selectedStepId) : undefined;
-    if (selected) {
-      const base = this.editorDraft?.id === selected.id ? this.editorDraft : selected;
-      const edited = { ...base, ...this.readEditPatch(base) };
-      const count = this.mount.querySelector<HTMLInputElement>('[data-edit-field="control.loopCount"]');
-      if (count?.value !== count?.defaultValue || JSON.stringify(selected) !== JSON.stringify(edited)
-          || this.mount.querySelector('[data-edit-field]:invalid')) {
-        this.setBanner('请先保存或取消当前步骤的修改，再追加录制。');
-        return;
-      }
+    if (this.hasUnsavedInspector()) {
+      this.setBanner('请先保存或取消当前步骤的修改，再追加录制。');
+      return;
     }
     const steps = this.observed.steps(new Set(flattenSteps(this.script.steps).map(step => step.id)));
     this.observed.reset();
@@ -1754,12 +1761,11 @@ export class UiShell {
     if (!area) return {};
     const patch: Partial<Step> = {};
     let editedAssertion: Assertion | undefined;
-    area.querySelectorAll<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>('[data-edit-field]').forEach((inp) => {
+    area.querySelectorAll<EditorField>('[data-edit-field]').forEach((inp) => {
       const path = inp.getAttribute('data-edit-field')!;
       const v = inp.value;
       // A textarea presents all line endings as LF. Leave the Script field alone until its displayed value changes.
-      const unchanged = 'options' in inp ? inp.selectedOptions[0]?.defaultSelected : v === inp.defaultValue;
-      if (unchanged && inp.dataset.edited !== 'true') return;
+      if (!fieldChanged(inp)) return;
       // 多个 locator/params/control 字段须累加到同一 patch 对象，不能各自覆盖（否则后者丢失前者）。
       if (path === 'locator.name' || path === 'locator.role' || path === 'locator.css' || path === 'locator.xpath') {
         const key = path.slice('locator.'.length) as 'name' | 'role' | 'css' | 'xpath';
@@ -2072,6 +2078,17 @@ export class UiShell {
     this.insertStep(step, undefined, this.insertAtEnd ? undefined : this.selectedStepId);
   }
 
+  private changeElseBranch(id: string, add: boolean): void {
+    if (this.hasUnsavedInspector()) {
+      this.syncBanner('请先保存或取消当前步骤的修改，再调整分支。');
+      return;
+    }
+    this.script = add ? ScriptEditor.addElseBranch(this.script, id) : ScriptEditor.removeElseBranch(this.script, id);
+    // 详情里保存的 children 必须与新结构一致，不能把已删除的分支写回脚本。
+    if (this.detailOpen && this.selectedStepId === id) this.openInspector(id);
+    else this.render();
+  }
+
   /** spec §2.5：对已有组设 kind；多选则先打包再设。 */
   private applyGroupKind(kind: 'if' | 'while'): void {
     const ids = this.selectedIdsForGroup();
@@ -2079,17 +2096,24 @@ export class UiShell {
     if (ids.length === 1) {
       const s = this.findStep(ids[0]);
       if (!s) return;
+      if (s.control?.kind === kind && this.detailOpen) return;
+      if (this.hasUnsavedInspector()) {
+        this.syncBanner('请先保存或取消当前步骤的修改，再更改组类型。');
+        return;
+      }
       if (!s.control) {
         this.script = ScriptEditor.updateNested(this.script, ids[0], {
           control: { kind: 'sequence', name: atomicGroupName(s) },
         });
       }
-      this.script = ScriptEditor.setGroupKind(this.script, ids[0], kind);
-      this.selectedIds.clear();
+      const converted = ScriptEditor.setGroupKind(this.script, ids[0], kind);
+      if (converted === this.script && s.control?.kind !== kind) {
+        this.syncBanner('选择组有两条分支，转换会丢失分支。请先整理分支，再更改组类型。');
+        return;
+      }
+      this.script = converted;
       this.packMenuIds = undefined;
-      this.detailOpen = true;
-      this.cfgPrimary = true;
-      this.render();
+      this.openInspector(ids[0]);
       return;
     }
     this.wrapSelection(kind, ids);

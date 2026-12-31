@@ -5,7 +5,7 @@
 
 import type { ControlKind, Script, Step } from '../types/step';
 import { isLeafStep } from '../types/step';
-import { findStep, flattenSteps, groupSelection, removeFromTree, removeSubtree, tryUnwrap } from '../script/edit';
+import { addElse, findStep, flattenSteps, groupSelection, removeFromTree, removeSubtree, stepIdAllocator, tryUnwrap } from '../script/edit';
 import { importScript, exportScript } from '../script/io';
 
 /** 原子顺序组：一步一组、没有可提升的 children。这种节点不能拆包。 */
@@ -14,29 +14,17 @@ export function isAtomicGroup(step: Step): boolean {
   return isLeafStep(step);
 }
 
-/**
- * 取一个组的「体」子步骤（供 setGroupKind 转换时保留语义）：
- * - if 组：体 = True 分支（children[0]）的 children（False 丢弃，因目标 kind 无分支语义）。
- * - 其余：体 = children。
- */
-function groupBody(group: Step): Step[] {
-  if (group.control?.kind === 'if') {
-    const trueBranch = (group.children ?? [])[0];
-    return trueBranch?.children ?? [];
+/** A branch may be a single action, another control or a plain sequence wrapper. */
+function groupBody(group: Step, availableId: (base: string) => string): Step[] {
+  if (isLeafStep(group)) {
+    const { control: _label, ...action } = group;
+    return [{ ...action, id: availableId(`${group.id}-atom`) }];
   }
-  if (group.children === undefined) {
-    // 原子顺序组：无 children，自身动作就是体。转 if/while 时必须把动作抽成子步，
-    // 否则 True/循环体为空，用户看见「设为选择组」实际丢了那一步。
-    return [{
-      id: `${group.id}-atom`,
-      type: group.type,
-      source: group.source,
-      ...(group.locator ? { locator: group.locator } : {}),
-      ...(group.params ? { params: group.params } : {}),
-      ...(group.target ? { target: group.target } : {}),
-    }];
-  }
-  return group.children ?? [];
+  const children = group.children ?? [];
+  const branch = children[0];
+  if (group.control?.kind === 'if' && branch?.control?.kind === 'sequence'
+    && branch.children && !branch.expect && !branch.target) return branch.children;
+  return children;
 }
 
 /** 工作台在同一次编辑中指定组名、取得选中标识或拒绝原因。 */
@@ -165,12 +153,14 @@ export class ScriptEditor {
     if (!found) return script;
     // 再次选择原类型不重建已有结构，否则会丢弃循环条件或选择组的 Else 分支。
     if (found.control?.kind === kind) return script;
-    const body = groupBody(found);
+    if (found.control?.kind === 'if' && (found.children?.length ?? 0) > 1) return script;
+    const availableId = stepIdAllocator(script);
+    const body = groupBody(found, availableId);
     const name = found.control?.name;
     let control: Step['control'];
     let children: Step[];
     if (kind === 'if') {
-      const seqId = `${groupId}-seq-${Date.now().toString(36)}`;
+      const seqId = availableId(`${groupId}-seq`);
       control = { kind: 'if', ...(name ? { name } : {}) };
       children = [
         { id: seqId, type: 'wait', source: 'manual', control: { kind: 'sequence' }, children: body },
@@ -183,6 +173,13 @@ export class ScriptEditor {
       children = body;
     }
     const patch: Partial<Step> = { control, children };
+    if (isLeafStep(found)) {
+      // 未走的分支不做动作校验，循环体中的动作则每轮都要校验。
+      patch.type = 'repeat';
+      patch.expect = undefined;
+      patch.params = undefined;
+      patch.locator = undefined;
+    }
     return ScriptEditor.updateNested(script, groupId, patch);
   }
 
@@ -200,17 +197,7 @@ export class ScriptEditor {
   static addElseBranch(script: Script, groupId: string): Script {
     const found = findStep(script.steps, groupId);
     if (!found || found.control?.kind !== 'if') return script;
-    if ((found.children ?? [])[1]) return script;
-    const trueBranch = (found.children ?? [])[0] ?? {
-      id: `${groupId}-seq`, type: 'wait' as const, source: 'manual' as const,
-      control: { kind: 'sequence' as const }, children: [],
-    };
-    const elseBranch: Step = {
-      id: `${groupId}-else-${Date.now().toString(36)}`,
-      type: 'wait', source: 'manual',
-      control: { kind: 'sequence' }, children: [],
-    };
-    return ScriptEditor.updateNested(script, groupId, { children: [trueBranch, elseBranch] });
+    return addElse(script, groupId);
   }
 
   /** 去掉选择组的 Else。没有 Else 或不是 if 时原样返回。 */
