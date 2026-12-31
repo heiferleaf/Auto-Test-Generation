@@ -107,8 +107,8 @@ describe.runIf(!!electron || process.env.GENERIC_OBSERVATION_LIVE === '1')('UC-0
     await shown('last', red);
     await unchanged(replacement);
     await shown('last', red);
-    expect(methods).not.toContain('playback');
-    expect(methods).not.toContain('screenshot');
+    const live = ['playback', 'screenshot', 'captureStepShot', 'locateVisual', 'locateHighlight'];
+    expect(methods.filter(method => live.includes(method))).toEqual([]);
     expect(await session.page.locator('output').innerText()).toBe('待处理');
     expect(errors).toEqual([]);
   }, 30_000);

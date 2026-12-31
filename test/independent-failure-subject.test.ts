@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it, vi } from 'vitest';
 import type { CdpAdapter, VisualRect } from '../src/cdp/adapter';
 import type { KernelAdapter } from '../src/session/kernel-adapter';
@@ -9,6 +10,8 @@ import { sourceModule } from './helpers/independent-rd0305-source';
 const { runCli } = await import(/* @vite-ignore */ sourceModule('src/cli.ts')) as { runCli: typeof RunCli };
 const { KernelSession } = await import(/* @vite-ignore */ sourceModule('src/session/kernel-session.ts')) as { KernelSession: typeof Session };
 const button = { css: '#save' }; const result = { css: '#result' }; const condition = { css: '#ready' };
+const beforeClick = readFileSync(new URL('./fixtures/independent-png/red-2x1-stored.png', import.meta.url));
+const afterClick = readFileSync(new URL('./fixtures/independent-png/blue-2x1-stored.png', import.meta.url));
 const boxes: Record<string, VisualRect> = {
   '#save': { x: 20, y: 30, width: 100, height: 40, visible: true, inViewport: true },
   '#result': { x: 350, y: 240, width: 220, height: 70, visible: true, inViewport: true },
@@ -29,13 +32,22 @@ function fixture(options: { clickError?: Error; queryError?: Error; present?: st
       return options.present?.includes(loc.css ?? '') ? { text: 'present', visible: true } : null;
     }),
     eval: vi.fn(async () => 'actual title'), snapshot: vi.fn(async () => []),
-    screenshot: vi.fn(async () => Buffer.from('actual fixture image')),
-    locateVisual: vi.fn(async (loc: Locator) => boxes[loc.css ?? ''] ?? { x: 0, y: 0, width: 0, height: 0, visible: false, inViewport: false }),
+    screenshot: vi.fn(async () => Buffer.from(count ? afterClick : beforeClick)),
+    locateVisual: vi.fn(async (loc: Locator, _purpose?: 'highlight') =>
+      boxes[loc.css ?? ''] ?? { x: 0, y: 0, width: 0, height: 0, visible: false, inViewport: false }),
     playback: async (value: Script, onStep?: Parameters<KernelAdapter['playback']>[1], fromStepId?: string) =>
       runCli({ adapter: adapter as unknown as CdpAdapter, script: value, onStep, fromStepId }),
   };
   const session = new KernelSession(adapter as unknown as KernelAdapter, () => undefined);
   return { adapter, session, count: () => count };
+}
+
+function expectFailureRegion(f: ReturnType<typeof fixture>, subject: { css: string }) {
+  const { locateVisual, screenshot } = f.adapter;
+  expect(locateVisual.mock.calls).toEqual([[subject, 'highlight'], [subject, 'highlight']]);
+  const [before, after] = locateVisual.mock.invocationCallOrder;
+  expect(screenshot.mock.invocationCallOrder.filter(order => before < order && order < after)).toHaveLength(1);
+  expect(f.session.state.run?.failure?.rect).toEqual(boxes[subject.css]);
 }
 
 describe('RD03 independent failure subject from actual execution', () => {
@@ -45,8 +57,7 @@ describe('RD03 independent failure subject from actual execution', () => {
     expect(output.ok).toBe(false);
     expect(f.count()).toBe(1);
     expect(f.adapter.query).toHaveBeenCalledWith(result);
-    expect(f.session.state.run?.failure?.rect).toEqual(boxes['#result']);
-    expect(f.adapter.locateVisual).toHaveBeenCalledWith(result);
+    expectFailureRegion(f, result);
   });
   it('RD03-C02 action failure highlights the button and never reads its expect', async () => {
     const f = fixture({ clickError: new Error('dispatch failed') });
@@ -54,13 +65,18 @@ describe('RD03 independent failure subject from actual execution', () => {
     expect(f.count()).toBe(0);
     expect(f.adapter.click).toHaveBeenCalledOnce();
     expect(f.adapter.query).not.toHaveBeenCalled();
-    expect(f.session.state.run?.failure?.rect).toEqual(boxes['#save']);
+    expectFailureRegion(f, button);
   });
   it('RD03-C03 page-wide postcondition failure has a real PNG and no element region', async () => {
     const f = fixture();
-    await f.session.playback(script([clickStep({ expect: { kind: 'titleIs', value: 'expected title' } })]));
+    const input = script([clickStep({ expect: { kind: 'titleIs', value: 'expected title' } })]);
+    input.shots = { save: 'data:image/png;base64,' + beforeClick.toString('base64') };
+    const output = await f.session.playback(input);
+    expect(output).toMatchObject({ ok: false, failedStepId: 'save' });
     expect(f.count()).toBe(1);
-    expect(f.session.state.run?.failure?.pngBase64).toBe(Buffer.from('actual fixture image').toString('base64'));
+    expect(f.session.state.run?.failure).toMatchObject({
+      stepId: 'save', target: 'A', pngBase64: afterClick.toString('base64'),
+    });
     expect(f.session.state.run?.failure?.rect).toBeUndefined();
     expect(f.adapter.locateVisual).not.toHaveBeenCalled();
   });
@@ -68,19 +84,19 @@ describe('RD03 independent failure subject from actual execution', () => {
     const f = fixture();
     await f.session.playback(script([clickStep({ type: 'assert', params: { assertion: { kind: 'exists', locator: condition } }, expect: { kind: 'exists', locator: result } })]));
     expect(f.adapter.query.mock.calls.map(c => c[0])).toEqual([result]);
-    expect(f.session.state.run?.failure?.rect).toEqual(boxes['#result']);
+    expectFailureRegion(f, result);
   });
   it('RD03-C05 waitUntil primary failure belongs to its waiting condition', async () => {
     const f = fixture();
     await f.session.playback(script([clickStep({ type: 'waitUntil', params: { timeoutMs: 0, assertion: { kind: 'exists', locator: condition } }, expect: { kind: 'exists', locator: result } })]));
     expect(f.adapter.query.mock.calls.map(c => c[0])).toEqual([condition]);
-    expect(f.session.state.run?.failure?.rect).toEqual(boxes['#ready']);
+    expectFailureRegion(f, condition);
   });
   it('RD03-C06 successful wait followed by failed expect belongs to the result', async () => {
     const f = fixture({ present: ['#ready'] });
     await f.session.playback(script([clickStep({ type: 'waitUntil', params: { timeoutMs: 0, assertion: { kind: 'exists', locator: condition } }, expect: { kind: 'exists', locator: result } })]));
     expect(f.adapter.query.mock.calls.map(c => c[0])).toEqual([condition, result]);
-    expect(f.session.state.run?.failure?.rect).toEqual(boxes['#result']);
+    expectFailureRegion(f, result);
   });
   it('RD03-C07 if group does not replace the inner failed step or its postcondition subject', async () => {
     const f = fixture({ present: ['#ready'] });
@@ -89,14 +105,14 @@ describe('RD03 independent failure subject from actual execution', () => {
     expect(output.failedStepId).toBe('inner');
     expect(f.count()).toBe(1);
     expect(f.session.state.run?.failure?.stepId).toBe('inner');
-    expect(f.session.state.run?.failure?.rect).toEqual(boxes['#result']);
+    expectFailureRegion(f, result);
   });
   it('RD03-C08 if condition read exception belongs to the condition', async () => {
     const f = fixture({ queryError: new Error('condition read failed') });
     const output = await f.session.playback(script([clickStep({ id: 'group', control: { kind: 'if', condition: { kind: 'exists', locator: condition } }, children: [clickStep()] })]));
     expect(output.failedStepId).toBe('group');
     expect(f.count()).toBe(0);
-    expect(f.session.state.run?.failure?.rect).toEqual(boxes['#ready']);
+    expectFailureRegion(f, condition);
   });
   it('RD03-C09 old adapter without execution evidence keeps PNG but does not guess between action and expect', async () => {
     const f = fixture();
@@ -125,8 +141,8 @@ describe('RD03 independent failure subject from actual execution', () => {
     const resultB = await runCli({ adapter: b.adapter as unknown as CdpAdapter, script: input });
     a.adapter.playback = async () => resultA; b.adapter.playback = async () => resultB;
     await b.session.playback(input); await a.session.playback(input);
-    expect(b.session.state.run?.failure?.rect).toEqual(boxes['#save']);
-    expect(a.session.state.run?.failure?.rect).toEqual(boxes['#result']);
+    expectFailureRegion(b, button);
+    expectFailureRegion(a, result);
     expect([a.count(), b.count()]).toEqual([1, 0]);
   });
 });

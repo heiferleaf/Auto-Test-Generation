@@ -38,14 +38,20 @@ export async function bootAppFixture(surfaces?: FixtureSurfaces) {
       requests.push(request);
       let result: unknown;
       let error: string | undefined;
-      if (request.method === 'listTargets') result = surfaces?.targets ?? [{ id: 'main', type: 'page', title: 'Controlled' }];
+      const photo = request.method === 'screenshot' || request.method === 'captureStepShot';
+      const highlight = request.method === 'captureStepShot' ? request.args?.[0]?.highlight : request.args?.[0];
+      if (['captureStepShot', 'locateHighlight'].includes(request.method) &&
+          (request.args?.length !== 1 || !highlight || typeof highlight !== 'object' || Array.isArray(highlight) || !Object.keys(highlight).length)) {
+        error = `Missing highlight locator for ${request.method}`;
+      }
+      else if (request.method === 'listTargets') result = surfaces?.targets ?? [{ id: 'main', type: 'page', title: 'Controlled' }];
       else if (request.method === 'selectTarget') state.observedTarget = request.args[0];
       else if (request.method === 'stopRecording') result = state.stopEvents;
-      else if (request.method === 'screenshot') result = {
+      else if (photo) result = {
         __base64: surfaces?.screenshot(request.args[0]?.target ?? state.observedTarget) ?? state.screenshotBase64,
       };
       else if (request.method === 'playback') result = state.playbackResult;
-      else if (request.method === 'locateVisual') result = surfaces?.locate(state.observedTarget, request.args[0]) ??
+      else if (request.method === 'locateVisual' || request.method === 'locateHighlight') result = surfaces?.locate(state.observedTarget, request.args[0]) ??
         { x: 10, y: 20, width: 80, height: 30, visible: true, inViewport: true, viewportWidth: 800, viewportHeight: 600 };
       else if (!['connect', 'startRecording', 'startPick', 'cancelPick'].includes(request.method)) {
         error = `FixtureSocket does not implement ${request.method}`;
@@ -53,7 +59,7 @@ export async function bootAppFixture(surfaces?: FixtureSurfaces) {
       const response = error ? { id: request.id, ok: false, error } : { id: request.id, ok: true, result };
       const respond = () => this.onmessage?.({ data: JSON.stringify(response) });
       if (request.method === 'startRecording' && recordingGate) void recordingGate.then(respond);
-      else if (request.method === 'screenshot' && state.screenshotGate) void state.screenshotGate.then(respond);
+      else if (photo && state.screenshotGate) void state.screenshotGate.then(respond);
       else if (request.method === 'playback' && state.playbackGate) void state.playbackGate.then(respond);
       else if (request.method === 'startPick' && state.pickGate) void state.pickGate.then(error => {
         if (error) this.onmessage?.({ data: JSON.stringify({ id: request.id, ok: false, error }) });

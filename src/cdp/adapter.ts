@@ -1264,10 +1264,11 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
         beforeRead();
       }
       try {
+        let painted = false;
         if (o.highlight) {
           const loc = o.highlight;
           const clickSubject = isClick || (!attempt && (hasLongExactCaption(loc) || hasRecordedButtonPosition(loc)));
-          const painted = await this.paintHighlight(attempt ? bound : paint, loc, clickSubject ? async () => {
+          painted = await this.paintHighlight(attempt ? bound : paint, loc, clickSubject ? async () => {
             if (page) {
               return withClickOnPage(entry.frame ?? page, loc, el => el.evaluate(
                 (element, { source, owner }) => {
@@ -1332,9 +1333,9 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
         if (verifyTarget) await verifyTarget();
         beforeRead();
         await pinned?.verify();
-        if ((strict || isClick) && document && o.highlight && !await paint<boolean>(HIGHLIGHT_ALIGNED)) {
+        if (painted && document && !await paint<boolean>(HIGHLIGHT_ALIGNED)) {
           this.noteHighlight({ ok: false, reason: 'not-visible' });
-          throw new CdpError('CDP_SCREENSHOT_HIGHLIGHT_MISSING', '截图期间高亮框与目标位置不再一致，未保存本步配图');
+          throw new CdpError('CDP_SCREENSHOT_HIGHLIGHT_MISSING', '截图期间目标被遮挡或位置发生变化，无法确认高亮，未保存配图');
         }
         if (o.savePath) {
           mkdirSync(dirname(o.savePath), { recursive: true });
@@ -1416,7 +1417,7 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
   }
 
   /** 视觉定位：从当前 renderer 读取实际 rect/可见性与视口，和条件查询共用定位语义。 */
-  async locateVisual(loc: Locator): Promise<VisualRect> {
+  async locateVisual(loc: Locator, purpose?: 'highlight'): Promise<VisualRect> {
     // Older recordings used the test id as a display name. Keep both structural clues for the
     // preview without treating that duplicate as an accessible name or relaxing action matching.
     const visual = loc.css && loc.testId && loc.testId === loc.name && !loc.textExact && !loc.text && !loc.xpath
@@ -1424,7 +1425,7 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
     const entry = this.operationEntry();
     const state = await entry.target.evaluate<{
       node: SerializedNode | null; w: number; h: number; dpr: number;
-    }>(await bindGuestOperation(entry, `(() => { ${REQUIRE_VISIBLE_FRAME_HOSTS} return { node: (${readElementSource(visual)}), w: window.innerWidth, h: window.innerHeight, dpr: window.devicePixelRatio || 1 }; })()`));
+    }>(await bindGuestOperation(entry, `(() => { ${REQUIRE_VISIBLE_FRAME_HOSTS} return { node: (${readElementSource(visual, purpose)}), w: window.innerWidth, h: window.innerHeight, dpr: window.devicePixelRatio || 1 }; })()`));
     const box = state.node?.rect;
     if (!box) {
       return { x: 0, y: 0, width: 0, height: 0, visible: false, inViewport: false };

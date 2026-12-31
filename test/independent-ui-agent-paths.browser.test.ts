@@ -1,4 +1,5 @@
 import { build } from 'esbuild';
+import { PNG } from 'pngjs';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { Browser, Page } from 'playwright';
 import type { HighlightPaintResult } from '../src/recorder/inject';
@@ -60,8 +61,19 @@ function openSharedDraft(app: Awaited<ReturnType<typeof browserWorkbench>>, step
   });
 }
 
-async function pixel(page: Page, source: string, x: number, y: number) {
-  return page.evaluate(async ({ source, x, y }) => { const image = new Image(); image.src = source; await image.decode(); const canvas = document.createElement('canvas'); canvas.width = image.naturalWidth; canvas.height = image.naturalHeight; const context = canvas.getContext('2d')!; context.drawImage(image, 0, 0); return { width: canvas.width, height: canvas.height, rgba: [...context.getImageData(x, y, 1, 1).data] }; }, { source, x, y });
+// The fixture places each 80 × 40 button at a known position. Allow room for the stroke,
+// but reject a second marking on another button, including the one in the shadow root.
+function checkRegion(before: PNG, marked: PNG, point: { x: number; y: number }) {
+  expect([marked.width, marked.height]).toEqual([320, 200]);
+  const topEdge = (point.y * marked.width + point.x) * 4;
+  expect(marked.data.readUInt32BE(topEdge)).not.toBe(before.data.readUInt32BE(topEdge));
+  let outside = 0;
+  for (let y = 0; y < marked.height; y++) for (let x = 0; x < marked.width; x++) {
+    if (x >= point.x - 44 && x < point.x + 44 && y >= point.y - 4 && y < point.y + 44) continue;
+    const offset = (y * marked.width + x) * 4;
+    if (marked.data.readUInt32BE(offset) !== before.data.readUInt32BE(offset)) outside++;
+  }
+  expect(outside, 'changed pixels outside the chosen button and its border').toBe(0);
 }
 
 (browserLive ? describe : describe.skip)('independent Agent sequence native editing and real screenshot-region evidence', () => {
@@ -115,7 +127,7 @@ async function pixel(page: Page, source: string, x: number, y: number) {
     const target = await targetFixture();
     const locator = variant === 'xpath' ? { xpath: '//*[@id="second"]' } : { css: variant === 'shadow' ? '#shadow-button' : variant === 'expect-wins' ? '#second' : '#first' };
     const point = variant === 'shadow' ? { x: 70, y: 120 } : { x: variant === 'css' ? 70 : 210, y: 30 };
-    const before = `data:image/png;base64,${(await target.page.screenshot()).toString('base64')}`;
+    const before = PNG.sync.read(await target.page.screenshot());
     const app = await browserWorkbench(browser, 1280, 800, 2, target.capture, target.locate); cleanups.push(app.close);
     const step: Step = variant === 'expect-wins'
       ? { id: 'pixel-step', type: 'assert', source: 'agent', target: 'nested', locator: { css: '#first' }, expect: { kind: 'visible', locator } }
@@ -124,15 +136,21 @@ async function pixel(page: Page, source: string, x: number, y: number) {
     openSharedDraft(app, step);
     await app.page.locator('[data-cfg-node="pixel-step"]').click();
     const image = app.page.locator('[data-stage] img'); await image.waitFor();
-    const src = (await image.getAttribute('src'))!; const base = await pixel(app.page, before, point.x, point.y); const marked = await pixel(app.page, src, point.x, point.y);
+    await image.evaluate(element => (element as HTMLImageElement).decode());
+    const src = (await image.getAttribute('src'))!;
+    expect(src).toMatch(/^data:image\/png;base64,/);
+    const marked = PNG.sync.read(Buffer.from(src.split(',')[1], 'base64'));
     expect.soft(target.captures[0]?.options).toEqual({ target: 'nested', highlight: locator });
     expect.soft(target.captures[0]?.painted).toMatchObject({ ok: true, via: variant === 'xpath' ? 'xpath' : 'css' });
-    expect(marked.width).toBe(320); expect(marked.height).toBe(200); expect.soft(marked.rgba, 'border pixels must change at the intended source object, not a placeholder').not.toEqual(base.rgba);
+    checkRegion(before, marked, point);
     const calls = target.captures.length;
     await target.page.evaluate(() => { document.getElementById('first')!.style.left = '220px'; document.getElementById('second')!.style.top = '140px'; });
     await app.page.locator('[data-cfg-node="pixel-step"]').click();
     expect(await image.getAttribute('src')).toBe(src); expect(target.captures).toHaveLength(calls);
-    await browserEvidence(app.page, `highlight-${variant}`, { locator, point, base, marked, captures: target.captures });
+    const offset = (point.y * marked.width + point.x) * 4;
+    await browserEvidence(app.page, `highlight-${variant}`, {
+      locator, point, base: before.data.readUInt32BE(offset), marked: marked.data.readUInt32BE(offset), captures: target.captures,
+    });
   }, 20_000);
 
   it('renders the actual failed condition element at the correct scaled screenshot coordinates', async () => {
@@ -142,9 +160,11 @@ async function pixel(page: Page, source: string, x: number, y: number) {
     openSharedDraft(app, { id: 'condition-failed', type: 'waitUntil', source: 'agent', target: 'nested', params: { timeoutMs: 1, assertion: { kind: 'visible', locator: { css: '#first' } } } });
     await vi.waitFor(() => expect(target.captures).toHaveLength(1));
     expect(target.captures[0].painted).toMatchObject({ ok: true, via: 'css' });
+    expect(app.requests.filter(r => r.method === 'captureStepShot').map(r => r.args))
+      .toEqual([[{ target: 'nested', highlight: { css: '#first' } }]]);
+    const start = app.requests.length;
     await app.page.locator('[data-action="run-all"]').click();
     await app.page.locator('[data-cfg-node="condition-failed"][data-cfg-status="fail"]').waitFor();
-    await vi.waitFor(() => expect(app.requests.filter(request => request.method === 'screenshot').length).toBeGreaterThanOrEqual(2));
     await app.page.locator('[data-stage][data-failure-capture="ready"]').waitFor();
     await app.page.locator('[data-stage] img').waitFor();
     await app.page.locator('[data-stage] img').evaluate(async image => (image as HTMLImageElement).decode());
@@ -154,7 +174,15 @@ async function pixel(page: Page, source: string, x: number, y: number) {
       return { expected: { left: box.left + (box.width - 320 * scale) / 2 + 30 * scale, top: box.top + (box.height - 200 * scale) / 2 + 30 * scale, width: 80 * scale, height: 40 * scale }, actual: overlay ? { left: overlay.left, top: overlay.top, width: overlay.width, height: overlay.height } : undefined };
     });
     await browserEvidence(app.page, 'failed-condition-pixels', { measured, requests: app.requests });
-    expect(app.requests.filter(request => request.method === 'locateVisual').map(request => request.args[0])).toContainEqual({ css: '#first' });
+    const failure = app.requests.slice(start);
+    const scene = failure.filter(r => r.method === 'screenshot');
+    expect(scene).toHaveLength(1);
+    expect(scene[0].args[0]?.highlight).toBeUndefined();
+    expect(failure.filter(r => r.method === 'locateVisual')).toEqual([]);
+    const regions = failure.filter(r => r.method === 'locateHighlight');
+    expect(regions.length).toBeGreaterThan(0);
+    for (const region of regions) expect(region.args).toEqual([{ css: '#first' }]);
+    expect(await app.page.locator('[data-stage] [data-highlight]').count()).toBe(1);
     expect(measured.actual).toBeTruthy();
     if (measured.actual) for (const key of ['left', 'top', 'width', 'height'] as const) expect(Math.abs(measured.actual[key] - measured.expected[key])).toBeLessThanOrEqual(2);
   }, 20_000);

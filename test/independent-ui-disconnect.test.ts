@@ -41,8 +41,10 @@ async function bootOverRealWs() {
       if (request.method === 'stopRecording') { publish({ mode: 'idle' }); result = []; }
       if (request.method === 'startPick') publish({ mode: 'picking' });
       if (request.method === 'cancelPick') publish({ mode: 'idle' });
-      if (request.method === 'screenshot') result = { __base64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jV1sAAAAASUVORK5CYII=' };
-      if (request.method === 'locateVisual') result = { x: 1, y: 1, width: 20, height: 20, visible: true, inViewport: true };
+      if (request.method === 'screenshot' || request.method === 'captureStepShot')
+        result = { __base64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jV1sAAAAASUVORK5CYII=' };
+      if (request.method === 'locateVisual' || request.method === 'locateHighlight')
+        result = { x: 1, y: 1, width: 20, height: 20, visible: true, inViewport: true };
       reply(socket, request, result);
     });
   });
@@ -73,11 +75,15 @@ describe('independent real app.boot and WS CDP-disconnect UI lifecycle', () => {
   it('exports a received real-time draft through the native control before any disconnect', async () => {
     const app = await bootOverRealWs(); app.click('toggle-record');
     await vi.waitFor(() => expect(app.button('toggle-record').getAttribute('data-recording')).toBe('true'));
+    const start = app.requests.length;
     app.recording('received-draft', 'draft before disconnect');
     await vi.waitFor(() => expect(document.querySelector('[data-cfg-node]')).toBeTruthy());
     const script = await app.exported();
     expect(script.steps).toHaveLength(1);
     expect(script.steps[0]).toMatchObject({ locator: { testId: 'received-draft' }, params: { value: 'draft before disconnect' } });
+    expect(app.requests.slice(start).filter(r => ['screenshot', 'captureStepShot'].includes(r.method))).toMatchObject([
+      { method: 'captureStepShot', args: [{ target: 'main', highlight: { testId: 'received-draft' } }] },
+    ]);
   });
 
   it('exits recording on CDP disconnect, preserves received draft and reports the incomplete tail', async () => {

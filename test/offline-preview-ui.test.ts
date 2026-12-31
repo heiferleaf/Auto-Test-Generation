@@ -349,7 +349,8 @@ it('preserves the online session result and picture after reopening the group', 
   expect.soft(state()).toEqual(['pass', 'has']);
   expect.soft(card('a')?.textContent).toContain('通过');
   select('a'); shown(left);
-  expect(app.requests.filter(request => ['playback', 'screenshot'].includes(request.method))).toEqual([]);
+  const live = ['playback', 'screenshot', 'captureStepShot', 'locateVisual', 'locateHighlight'];
+  expect(app.requests.filter(request => live.includes(request.method))).toEqual([]);
 });
 
 it('keeps the normal connected workbench editable and runnable', async () => {

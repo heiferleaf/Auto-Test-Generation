@@ -218,7 +218,7 @@ describe('R3 运行跟随与失败现场', () => {
       }
     });
     expect(app.requests.filter(request => request.method === 'playback')).toHaveLength(1);
-    expect(app.requests.filter(request => request.method === 'locateVisual')).toHaveLength(0);
+    expect(app.requests.filter(request => ['locateVisual', 'locateHighlight'].includes(request.method))).toHaveLength(0);
     expect(document.querySelector('[data-run-notice]')).toBeNull();
   });
 

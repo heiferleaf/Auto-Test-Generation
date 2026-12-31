@@ -150,6 +150,9 @@ it('甲稿改成乙稿再改回甲稿，旧运行终态重发也不能恢复本�
     app.click('close-inspector');
     expect((await app.exported()).steps).toEqual(draft(name).steps);
   }
+  expect(app.requests.filter(r => r.method === 'captureStepShot').map(r => r.args[0].highlight))
+    .toEqual([local.steps[0].locator, other.steps[0].locator]);
+  expect(app.requests.filter(r => r.method === 'screenshot' && r.args[0]?.highlight)).toEqual([]);
   const restored = { ...other, shots: { open: picture('red') } };
   async function checkDraft() {
     card()!.click();

@@ -172,7 +172,7 @@ describe('工作台中的详情页目标', () => {
     const exported = await app.exported();
     expect(exported.steps).toEqual([{ ...approval, locator: { ...approval.locator, name: '提交复核' } }]);
     expect(exported.shots?.approve).toBeUndefined();
-    expect(app.requests.filter(request => request.method === 'screenshot')).toEqual([]);
+    expect(app.requests.filter(request => ['screenshot', 'captureStepShot'].includes(request.method))).toEqual([]);
     expectCaptureOnRun(app.document);
   });
 
@@ -213,7 +213,7 @@ describe('工作台中的详情页目标', () => {
     expect.soft(messages.some(message => replayCue.test(message) && (
       message.includes(marker) || /业务行|业务标识|标识行|业务文本|标识文字|原有标识|原标识/.test(message)
     )), messages.join('\n')).toBe(true);
-    expect.soft(app.requests.filter(request => ['screenshot', 'playback'].includes(request.method))).toEqual([]);
+    expect.soft(app.requests.filter(request => ['screenshot', 'captureStepShot', 'playback'].includes(request.method))).toEqual([]);
     if (!grouped) {
       expect.soft(exported.shots?.review).toBeUndefined();
       expectCaptureOnRun(app.document);
@@ -250,7 +250,7 @@ describe('工作台中的详情页目标', () => {
     await vi.waitFor(() => expect(app.card('approve')?.dataset.cfgStatus).toBe('fail'));
     expect(app.requests.filter(request => request.method === 'playback').map(request => request.args[0].steps)).toEqual([[edited]]);
     expect(f.dispatch).not.toHaveBeenCalled();
-    expect(app.requests.filter(request => request.method === 'screenshot')).toEqual([]);
+    expect(app.requests.filter(request => ['screenshot', 'captureStepShot'].includes(request.method))).toEqual([]);
     expect(app.document.querySelector('[data-stage] img')).toBeNull();
   });
 
@@ -269,7 +269,8 @@ describe('工作台中的详情页目标', () => {
     expect(exported.shots?.home).toMatch(/^data:image\/png;base64,/);
     expect(exported.shots?.approve).toBeUndefined();
     expect(app.document.querySelector('[data-stage] img')).toBeNull();
-    expect(app.requests.filter(request => request.method === 'screenshot').map(request => request.args[0]))
-      .toEqual([{ target: host.id, highlight: main.locator }]);
+    expect(app.requests.filter(request => request.method === 'screenshot')).toEqual([]);
+    expect(app.requests.filter(request => request.method === 'captureStepShot').map(request => request.args))
+      .toEqual([[{ target: host.id, highlight: main.locator }]]);
   });
 });

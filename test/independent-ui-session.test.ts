@@ -34,8 +34,9 @@ async function uiHarness(initialRun?: SessionSnapshot['run']) {
         listingTitles.set(ws, title);
         reply(state.targets.map(target => ({ ...target, title })));
       } else if (req.method === 'session.state') reply(state);
-      else if (req.method === 'screenshot') reply({ __base64: png });
-      else if (req.method === 'locateVisual') reply({ x: 1, y: 2, width: 20, height: 20, visible: true, inViewport: true });
+      else if (req.method === 'screenshot' || req.method === 'captureStepShot') reply({ __base64: png });
+      else if (req.method === 'locateVisual' || req.method === 'locateHighlight')
+        reply({ x: 1, y: 2, width: 20, height: 20, visible: true, inViewport: true });
       else if (req.method === 'playback') {
         effects++; held = { ws, id: req.id };
         state.mode = 'running'; state.run = { id: 'run-once', kind: 'script', status: 'running', steps: { 'save-order': 'running' } };

@@ -100,7 +100,7 @@ it.each([
   }
   expect.soft(selected()).toEqual([...ids].sort());
   expect.soft(app.requests.slice(start).map(({ method }) => method)
-    .filter(method => !['listTargets', 'locateVisual', 'screenshot', 'session.state'].includes(method))).toEqual([]);
+    .filter(method => !['listTargets', 'locateVisual', 'locateHighlight', 'screenshot', 'captureStepShot', 'session.state'].includes(method))).toEqual([]);
   expect.soft(store.mock.calls.filter(([key, value]) =>
     /draft|script|稿件|脚本/i.test(key) || /electron-auto-test\/step|"steps"|"path-7"/.test(value))).toEqual([]);
   expect.soft(download).not.toHaveBeenCalled();

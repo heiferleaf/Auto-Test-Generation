@@ -240,37 +240,31 @@ export class KernelSession {
       // The run's frozen index resolves to the original entry, even if observation selected another interface.
       await withStepTarget(this.adapter, target, true, async () => {
         if (id) await this.adapter.selectTarget(id);
-        const before = confirmed?.locatorError ? await readRefusalRect(this.adapter) : undefined;
-        scene.pngBase64 = (await this.captureRunScene(id ? { target: id } : undefined)).toString('base64');
-        if (confirmed?.locatorError) {
-          // Never retry by locator. Even an identical caption may now belong to another command.
-          const after = before && await readRefusalRect(this.adapter);
-          if (before && after && before.x === after.x && before.y === after.y &&
-              before.width === after.width && before.height === after.height &&
-              before.viewportWidth === after.viewportWidth && before.viewportHeight === after.viewportHeight &&
-              before.devicePixelRatio === after.devicePixelRatio) scene.rect = after;
-          else scene.error = confirmed.locatorError;
-          return;
-        }
-        if (unconfirmed) {
-          scene.error = '失败阶段未确认，无法确定高亮对象；已保留失败截图';
-          return;
-        }
         let locator = confirmed?.locator;
-        if (!confirmed && step) {
+        if (!unconfirmed && !confirmed && step) {
           // Legacy adapters still use the actual observer's scope, never a redundant locator on a page-wide condition.
           if (!isLeafStep(step)) locator = assertionFailureLocator(step.expect ?? step.control?.condition);
           else if (step.type === 'assert' || step.type === 'waitUntil') locator = assertionFailureLocator(stepAssertion(step));
           else locator = step.locator;
         }
-        if (locator) {
-          const rect = await this.adapter.locateVisual(locator);
-          if (rect.visible) scene.rect = rect;
-          else scene.error = '定位目标未找到或不可见；已保留失败截图，高亮区域不可用';
-        } else {
-          // Whole-page conditions have real screenshots but no element region to outline.
-          scene.error = '此步骤未提供元素定位（例如整页条件）；已保留失败截图，高亮区域不适用';
-        }
+        // An overlay may appear or disappear while capturing the pixels.
+        // A refused click can only use its retained subject, never a new match.
+        const measure = async () => {
+          if (unconfirmed) return;
+          if (confirmed?.locatorError) return readRefusalRect(this.adapter);
+          if (locator) return this.adapter.locateVisual(locator, 'highlight');
+        };
+        const before = await measure().catch(() => undefined);
+        scene.pngBase64 = (await this.captureRunScene(id ? { target: id } : undefined)).toString('base64');
+        const after = before?.visible && await measure().catch(() => undefined);
+        if (before && after && after.visible && before.x === after.x && before.y === after.y &&
+            before.width === after.width && before.height === after.height &&
+            before.viewportWidth === after.viewportWidth && before.viewportHeight === after.viewportHeight &&
+            before.devicePixelRatio === after.devicePixelRatio) scene.rect = after;
+        else if (confirmed?.locatorError) scene.error = confirmed.locatorError;
+        else if (unconfirmed) scene.error = '失败阶段未确认，无法确定高亮对象；已保留失败截图';
+        else if (locator) scene.error = '定位目标未找到、不可见或位置发生变化；已保留失败截图，高亮区域不可用';
+        else scene.error = '此步骤未提供元素定位（例如整页条件）；已保留失败截图，高亮区域不适用';
       });
     } catch (error) { scene.error = error instanceof Error ? error.message : String(error); }
     return scene;

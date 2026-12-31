@@ -63,8 +63,10 @@ async function openWorkbench(width: number, height: number) {
       let result: unknown;
       if (request.method === 'listTargets') result = targets;
       if (request.method === 'session.state') result = state;
-      if (request.method === 'screenshot') result = { __base64: fixturePng.toString('base64') };
-      if (request.method === 'locateVisual') result = { x: 0, y: 0, width: 2, height: 1, visible: true, inViewport: true };
+      if (request.method === 'screenshot' || request.method === 'captureStepShot')
+        result = { __base64: fixturePng.toString('base64') };
+      if (request.method === 'locateVisual' || request.method === 'locateHighlight')
+        result = { x: 0, y: 0, width: 2, height: 1, visible: true, inViewport: true };
       if (request.method === 'startRecording') publish({ mode: 'recording' });
       if (request.method === 'stopRecording') { publish({ mode: 'idle' }); result = []; }
       if (request.method === 'playback') result = { ok: true };

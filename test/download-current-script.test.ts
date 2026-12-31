@@ -97,7 +97,7 @@ async function workbench(source: '共享' | '编辑' = '共享') {
     expect(card(id)?.textContent).toContain(name);
     app.click('close-inspector');
   }
-  const photos = () => app.requests.filter(r => r.method === 'screenshot');
+  const photos = () => app.requests.filter(r => r.method === 'captureStepShot');
   async function reply(index: number, imageUrl: string) {
     const id = photos()[index].id;
     const base64 = imageUrl.split(',')[1];
@@ -116,6 +116,9 @@ async function workbench(source: '共享' | '编辑' = '共享') {
       return JSON.parse(await file!.text());
     }));
     expect(app.requests.filter(r => ['playback', 'startRecording', 'startPick'].includes(r.method))).toEqual([]);
+    expect(app.requests.filter(r => r.method === 'screenshot')).toEqual([]);
+    expect(photos().map(r => r.args)).toEqual(captures.map(({ name }) =>
+      [{ target: 'nested', highlight: { role: 'button', name } }]));
     return actual;
   }
   async function checkDownloads(...expected: Script[]) {

@@ -164,12 +164,14 @@ export class WsKernel implements UiKernel {
     // 浏览器无 Buffer，故以字符串伪装：shell.captureFrame 的 buf.toString('base64')
     // 作用在字符串上会返回字符串自身，从而正确构造 data:image/png;base64,...。
     // 不传 undefined 参数（JSON 会序列化为 null，使服务端默认参数失效）。
+    // An older server must reject a step photo instead of silently returning an unmarked PNG.
+    const method = opts && typeof opts === 'object' && 'highlight' in opts && opts.highlight ? 'captureStepShot' : 'screenshot';
     const args = opts === undefined ? [] : [opts];
-    return this.call<{ __base64: string }>('screenshot', ...args).then((r) =>
+    return this.call<{ __base64: string }>(method, ...args).then((r) =>
       (r?.__base64 ?? '') as unknown as Buffer,
     );
   }
-  locateVisual(loc: Locator): Promise<VisualRect> { return this.call('locateVisual', loc); }
+  locateVisual(loc: Locator): Promise<VisualRect> { return this.call('locateHighlight', loc); }
 
   // ---- Recordable ----
   startRecording(): Promise<void> { return this.call('startRecording'); }

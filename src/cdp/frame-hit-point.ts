@@ -23,7 +23,7 @@ export const REQUIRE_VISIBLE_FRAME_HOSTS = `
 `;
 
 /** Map a child viewport point into its parent and check which element receives the pointer there. */
-export function parentPoint(host: Element, point: Point): Point {
+export function parentPoint(host: Element, point: Point, projectOnly = false): Point {
   const view = host.ownerDocument.defaultView;
   if (!view || !(host instanceof view.HTMLElement) || !host.isConnected) throw new Error('CLICK: 内嵌页已脱离');
   const box = host.getBoundingClientRect();
@@ -40,6 +40,7 @@ export function parentPoint(host: Element, point: Point): Point {
   const style = view.getComputedStyle(host);
   const x = box.left + (host.clientLeft + parseFloat(style.paddingLeft) + point.x) * box.width / host.offsetWidth;
   const y = box.top + (host.clientTop + parseFloat(style.paddingTop) + point.y) * box.height / host.offsetHeight;
+  if (projectOnly) return { x, y };
   let hit = host.ownerDocument.elementFromPoint(x, y);
   while (hit?.shadowRoot) {
     const inner = hit.shadowRoot.elementFromPoint(x, y);
@@ -49,6 +50,17 @@ export function parentPoint(host: Element, point: Point): Point {
   if (hit !== host) throw new Error('CLICK: 内嵌页的点击位置被其他对象覆盖');
   return { x, y };
 }
+
+// The document reports a shadow host. Its root can identify the actual receiver.
+export const DEEP_HIT_SOURCE = `(doc, x, y) => {
+  let hit = doc.elementFromPoint(x, y);
+  while (hit?.shadowRoot) {
+    const inner = hit.shadowRoot.elementFromPoint(x, y);
+    if (!inner || inner === hit) break;
+    hit = inner;
+  }
+  return hit;
+}`;
 
 /** Each owner is read in its own renderer, including cross-origin frames. */
 export async function topLevelHitPoint(frame: Frame, point: Point): Promise<Point> {

@@ -12,6 +12,10 @@ import { UiShell } from '../src/ui/shell';
 import { bootAppFixture } from './helpers/boot-app-fixture';
 import type { InteractionEvent } from '../src/recorder/recorder';
 
+const image = (name: string) => readFileSync(join(dirname(fileURLToPath(import.meta.url)),
+  'fixtures/independent-png', name + '.png')).toString('base64');
+const recordedImage = image('blue-2x1-stored');
+
 describe('真实 app.boot 录制与编辑契约（通过按钮和 WS 消息）', () => {
   afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
@@ -138,6 +142,7 @@ describe('真实 app.boot 录制与编辑契约（通过按钮和 WS 消息）',
 
   it('立即导出会等待正在拍摄的录制配图，不能悄悄导出无图脚本', async () => {
     const app = await bootAppFixture();
+    app.state.screenshotBase64 = recordedImage;
     let release!: () => void;
     app.state.screenshotGate = new Promise<void>(resolve => { release = resolve; });
     const blobs: Blob[] = [];
@@ -151,7 +156,8 @@ describe('真实 app.boot 录制与编辑契约（通过按钮和 WS 消息）',
     try {
       await app.startRecording();
       app.recording(event);
-      await vi.waitFor(() => expect(app.requests.some(r => r.method === 'screenshot')).toBe(true));
+      await vi.waitFor(() => expect(app.requests.filter(r => r.method === 'captureStepShot').map(r => r.args))
+        .toEqual([[{ target: 'main', highlight: { testId: 'submit' } }]]));
       await app.stopRecording([event]);
       app.click('export');
       expect(blobs).toHaveLength(0);
@@ -161,7 +167,9 @@ describe('真实 app.boot 录制与编辑契约（通过按钮和 WS 消息）',
       const reader = new FileReader(); reader.onload = () => resolve(String(reader.result)); reader.onerror = reject; reader.readAsText(blobs[0]);
     });
     const saved = JSON.parse(json);
-    expect(saved.shots[saved.steps[0].id]).toMatch(/^data:image\/png;base64,iVBOR/);
+    expect(app.requests.filter(r => r.method === 'screenshot')).toEqual([]);
+    expect(saved.steps).toMatchObject([event]);
+    expect(saved.shots).toEqual({ [saved.steps[0].id]: 'data:image/png;base64,' + recordedImage });
   });
 
   it('删除组内步骤后，真实运行载荷不再包含该步骤', async () => {
@@ -224,7 +232,7 @@ function makeMockKernel(recordedEvents: any[] = []) {
     eval: vi.fn(async (_c: string) => { calls.push('eval'); return undefined; }),
     snapshot: vi.fn(async (): Promise<any[]> => { calls.push('snapshot'); return []; }),
     query: vi.fn(async () => { calls.push('query'); return undefined; }),
-    screenshot: vi.fn(async (): Promise<Buffer> => { calls.push('screenshot'); return Buffer.from('PNG-BYTES-FOR-STEP-SHOT'); }),
+    screenshot: vi.fn(async (): Promise<Buffer> => { calls.push('screenshot'); return Buffer.from(recordedImage, 'base64'); }),
     locateVisual: vi.fn(async (_l: Locator) => ({ x: 1, y: 2, width: 3, height: 4, visible: true, inViewport: true })),
     startRecording: vi.fn(() => { calls.push('startRecording'); }),
     stopRecording: vi.fn(async () => recordedEvents),
@@ -387,9 +395,13 @@ describe('UI 主链路 e2e（DOM 事件委托入口）', () => {
       if (event === 'step-progress') progressCbs.push(cb);
     });
     kernel.off = vi.fn();
+    const frames: Record<string, string> = {
+      'agent-wait': image('red-1x2-stored'), 'agent-fill-chat': image('red-2x1-stored'),
+      'agent-click-send': recordedImage, 'agent-wait-token': image('red-half-alpha-2x1'),
+    };
     kernel.playback = vi.fn(async (script: Script) => {
       for (const s of script.steps) {
-        const shot = Buffer.from(`PNG-${s.id}`).toString('base64');
+        const shot = frames[s.id];
         for (const cb of progressCbs) cb({ stepId: s.id, status: 'running', shot });
         for (const cb of progressCbs) cb({ stepId: s.id, status: 'pass' });
       }
@@ -397,12 +409,12 @@ describe('UI 主链路 e2e（DOM 事件委托入口）', () => {
     });
     click(mount.querySelector('[data-action="run-all"]'));
     await vi.waitFor(() => {
-      expect(shell.getStepShots()['agent-fill-chat']).toBeTruthy();
-      expect(shell.getStepShots()['agent-click-send']).toBeTruthy();
+      expect(shell.getStepShots()['agent-fill-chat']).toBe(frames['agent-fill-chat']);
+      expect(shell.getStepShots()['agent-click-send']).toBe(frames['agent-click-send']);
     });
     click(mount.querySelector('[data-cfg-node="agent-fill-chat"]'));
     const img = mount.querySelector('img.ui-shell-frame-img') as HTMLImageElement | null;
-    expect(img?.src).toContain('base64');
+    expect(img?.src).toBe('data:image/png;base64,' + frames['agent-fill-chat']);
     expect(mount.getAttribute('data-layout')).toBe('flow');
   });
 

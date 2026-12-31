@@ -31,7 +31,7 @@ import { RecordingBridge } from './recording-bridge';
 import { PickBridge } from './pick-bridge';
 import type { KernelAdapter, RunSceneOptions } from '../session/kernel-adapter';
 
-type RpcReq = { id: number; method: keyof UiKernel | 'loadScript' | 'previewScript' | 'exportRun' | 'script.capabilities' | 'session.state' | 'refreshTargets' | 'snapshotTarget' | 'readText' | 'readOptions' | 'restoreWindow' | 'playbackTrace'; args: unknown[]; expectedPort?: number };
+type RpcReq = { id: number; method: keyof UiKernel | 'loadScript' | 'previewScript' | 'exportRun' | 'script.capabilities' | 'session.state' | 'refreshTargets' | 'snapshotTarget' | 'readText' | 'readOptions' | 'restoreWindow' | 'playbackTrace' | 'captureStepShot' | 'locateHighlight'; args: unknown[]; expectedPort?: number };
 type RpcRes = { id: number; ok: true; result?: unknown } | { id: number; ok: false; error: string };
 /** 服务端主动推送消息（非请求/响应），用于录制增量事件、运行进度等。 */
 type WsEvent = { type: 'event'; event: string; data: unknown };
@@ -404,6 +404,21 @@ export function attachKernelBridge(
           if (!adapter.snapshotTarget) throw new Error('工作台适配器不支持绑定目标读取快照');
           const nodes = await readTargetSnapshot(adapter, req.args[0]);
           send({ id: req.id, ok: true, result: nodes });
+          return;
+        }
+        // An unmarked screenshot is useful for inspection but is not evidence of a step's subject.
+        if (method === 'captureStepShot') {
+          const shot = req.args?.[0] as StepShot | undefined;
+          if (!shot?.highlight || !adapter.captureRunScene) throw new Error('当前服务无法确认步骤高亮，未保存配图');
+          const png = await adapter.captureRunScene({ target: shot.target, highlight: shot.highlight }, 'required');
+          send({ id: req.id, ok: true, result: serializeBuffers(png) });
+          return;
+        }
+        if (method === 'locateHighlight') {
+          const locator = req.args?.[0];
+          if (!isObject(locator)) throw new Error('高亮需要定位信息');
+          const rect = await adapter.locateVisual(locator, 'highlight');
+          send({ id: req.id, ok: true, result: rect });
           return;
         }
         const exclusive = ['click', 'fill', 'select', 'hover', 'selectTarget', 'eval'].includes(method);

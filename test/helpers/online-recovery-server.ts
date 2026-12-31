@@ -80,8 +80,8 @@ export async function recoveryServer(initial: Snapshot, startup?: { cdpPort: num
         let result: unknown;
         if (method === 'session.state') result = state;
         if (method === 'listTargets' || method === 'refreshTargets') result = state.targets;
-        if (method === 'screenshot') result = { __base64: initial.script.shots!.open.split(',')[1] };
-        if (method === 'locateVisual') result = { x: 0, y: 0, width: 2, height: 1, visible: true, inViewport: true };
+        if (method === 'screenshot' || method === 'captureStepShot') result = { __base64: initial.script.shots!.open.split(',')[1] };
+        if (method === 'locateVisual' || method === 'locateHighlight') result = { x: 0, y: 0, width: 2, height: 1, visible: true, inViewport: true };
         if (method === 'connect') {
           if (connectError) {
             peer.send(JSON.stringify({ id, ok: false, error: connectError }));

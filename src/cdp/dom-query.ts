@@ -1,4 +1,5 @@
 import { MODAL_SCOPE_SOURCE } from './modal-scope';
+import { REGION_EXPOSED_SOURCE } from './region-hit';
 import { CHECK_MENU_OWNER } from './menu-owner';
 import { hasLongExactCaption, LONG_CAPTION_SUBJECT_SOURCE } from './long-caption';
 import type { Locator } from '../types/step';
@@ -853,11 +854,12 @@ export function requiresStructuralIdentity(locator: Locator): boolean {
 }
 
 /** Return serialized real element state instead of guessing CSS/XPath from snapshot tags. */
-export function readElementSource(locator: Locator): string {
+export function readElementSource(locator: Locator, purpose?: 'highlight'): string {
   const strict = requiresStructuralIdentity(locator);
   return elementOperationSource(locator, `
     if (!el || el.nodeType !== 1) return null;
     const visual = visualStateOf(el);
+    ${purpose === 'highlight' ? `if (!(${REGION_EXPOSED_SOURCE})(visual.region || el)) return null;` : ''}
     const rect = visual.rect;
     return {
       role: roleOf(el), name: nameOf(el), text: textOf(el), tag: el.tagName.toLowerCase(),

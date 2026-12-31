@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { readFileSync } from 'node:fs';
+import { setImmediate } from 'node:timers/promises';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { PNG } from 'pngjs';
 import { bootAppFixture } from './helpers/boot-app-fixture';
@@ -106,15 +108,44 @@ describe('real app boot session boundaries', () => {
 
   it('a late image from the old script cannot overwrite a reused step id after import', async () => {
     const app = await bootAppFixture();
+    const png = (color: string) => readFileSync(`test/fixtures/independent-png/${color}-2x1-stored.png`).toString('base64');
+    app.state.screenshotBase64 = png('red');
+    const imported = 'data:image/png;base64,' + png('blue');
+    const displayed = () => document.querySelector('[data-stage][data-preview-step="action"] img')?.getAttribute('src');
     let release!: () => void;
     app.state.screenshotGate = new Promise<void>(resolve => { release = resolve; });
-    await app.load(script);
-    await vi.waitFor(() => expect(app.requests.some(request => request.method === 'screenshot')).toBe(true));
-    app.state.screenshotGate = undefined;
-    await app.load({ ...script, shots: { action: 'data:image/png;base64,NEW_IMPORTED_SCENE' } });
-    (document.querySelector('[data-cfg-node="action"]') as HTMLElement).click();
-    release(); await new Promise(resolve => setTimeout(resolve, 0));
-    expect(document.querySelector('[data-stage] img')?.getAttribute('src')).toBe('data:image/png;base64,NEW_IMPORTED_SCENE');
+    try {
+      await app.load(script);
+      await vi.waitFor(() => expect(app.requests.filter(r => r.method === 'captureStepShot').map(r => r.args))
+        .toEqual([[{ target: 'main', highlight: { testId: 'submit' } }]]));
+      app.state.screenshotGate = undefined;
+      await app.load({ ...script, shots: { action: imported } });
+      (document.querySelector('[data-cfg-node="action"]') as HTMLElement).click();
+      await vi.waitFor(() => expect(displayed()).toBe(imported));
+    } finally { release(); }
+    await setImmediate();
+    expect(displayed()).toBe(imported);
+    expect(app.requests.filter(r => r.method === 'screenshot')).toEqual([]);
+    expect(app.requests.filter(r => r.method === 'captureStepShot')).toHaveLength(1);
+    // The selected image could stay cached even if the draft was overwritten by the late response.
+    const files: Blob[] = [];
+    vi.stubGlobal('URL', class extends URL {
+      static createObjectURL(blob: Blob) { files.push(blob); return 'blob:session'; }
+      static revokeObjectURL() {}
+    });
+    const download = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    app.click('export');
+    await vi.waitFor(() => expect(download).toHaveBeenCalledOnce());
+    expect(files).toHaveLength(1);
+    const reader = new FileReader();
+    const json = await new Promise<string>((resolve, reject) => {
+      reader.onload = () => resolve(String(reader.result));
+      reader.onerror = () => reject(reader.error);
+      reader.readAsText(files[0]);
+    });
+    const saved: Script = JSON.parse(json);
+    expect(saved.steps).toEqual(script.steps);
+    expect(saved.shots).toEqual({ action: imported });
   });
 
   it('a valid step id containing CSS punctuation still receives its real failure scene', async () => {

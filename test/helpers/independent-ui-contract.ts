@@ -60,8 +60,19 @@ export async function contractServer(targetCount = 2, capture?: (options: any) =
       let result: unknown;
       if (request.method === 'listTargets') result = listedTargets ? await listedTargets : selectedTargets;
       if (request.method === 'session.state') result = state;
-      if (request.method === 'screenshot') result = { __base64: (capture ? await capture(request.args?.[0] ?? {}) : png).toString('base64') };
-      if (request.method === 'locateVisual') result = locate ? await locate(request.args?.[0]) : { x: 0, y: 0, width: 2, height: 1, visible: true, inViewport: true };
+      if (request.method === 'captureStepShot' || request.method === 'locateHighlight') {
+        const locator = request.method === 'captureStepShot' ? request.args?.[0]?.highlight : request.args?.[0];
+        if (!locator || typeof locator !== 'object' || !Object.keys(locator).length) {
+          throw new Error('Missing highlight locator for ' + request.method);
+        }
+      }
+      if (request.method === 'screenshot' || request.method === 'captureStepShot') {
+        const bytes = capture ? await capture(request.args?.[0] ?? {}) : png;
+        result = { __base64: bytes.toString('base64') };
+      }
+      if (request.method === 'locateVisual' || request.method === 'locateHighlight') {
+        result = locate ? await locate(request.args?.[0]) : { x: 0, y: 0, width: 2, height: 1, visible: true, inViewport: true };
+      }
       if (request.method === 'startRecording') publish({ mode: 'recording' });
       if (request.method === 'stopRecording') { publish({ mode: 'idle' }); result = []; }
       if (request.method === 'playback') result = playbackHandler

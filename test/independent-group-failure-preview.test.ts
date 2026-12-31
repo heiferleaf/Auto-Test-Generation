@@ -74,7 +74,8 @@ it.each(['while', 'if'] as const)('restores and reopens the actual failed %s con
   expect(stage().querySelector('[data-highlight-step="gate"]')).toBeNull();
   card('gate').click();
   expectFailurePreview('on reselection');
-  expect(app.requests.filter(r => ['playback', 'screenshot', 'locateVisual'].includes(r.method))).toEqual([]);
+  const live = ['playback', 'screenshot', 'captureStepShot', 'locateVisual', 'locateHighlight'];
+  expect(app.requests.filter(r => live.includes(r.method))).toEqual([]);
 });
 
 it.each(['while', 'if'] as const)('keeps a %s group blank before execution, on multi-selection and after success', async kind => {

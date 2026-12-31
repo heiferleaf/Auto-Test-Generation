@@ -365,7 +365,8 @@ it.each(['成功', '失败'] as const)('本端已收到同轮%s终态，调用�
     const box = ui.app.document.querySelector<HTMLElement>('[data-stage] [data-highlight-step="receipt"].is-fail');
     expect.soft(box?.style).toMatchObject({ left: '0px', top: '1px', width: '1px', height: '1px' });
   }
-  expect.soft(ui.app.requests.filter(r => r.method === 'screenshot')).toEqual([]);
+  const visuals = ['screenshot', 'captureStepShot', 'locateVisual', 'locateHighlight'];
+  expect.soft(ui.app.requests.filter(r => visuals.includes(r.method))).toEqual([]);
   expect(await ui.app.exported()).toEqual(final);
 });
 

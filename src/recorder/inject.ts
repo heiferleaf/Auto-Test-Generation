@@ -9,6 +9,7 @@
 
 import type { Locator } from '../types/step';
 import { EDITING_HOST_SOURCE } from '../cdp/editing-host';
+import { REGION_EXPOSED_SOURCE } from '../cdp/region-hit';
 import { MODAL_ANCESTORS } from '../cdp/modal-scope';
 import { COMMAND_CAPTION_SOURCE, ELEMENT_NAME_SOURCE, elementOperationSource, requiresStructuralIdentity } from '../cdp/dom-query';
 import { RENDERED_TEXT_SOURCE } from '../cdp/rendered-text';
@@ -1004,7 +1005,8 @@ const FRAME_COVERS = `(frame, rect) => {
 /** Recheck after capture, before clearing. A layout shift can move a still-valid control out of the frame. */
 export const HIGHLIGHT_ALIGNED = `(() => {
   const state = window.__atgHighlightHit;
-  return state?.region?.isConnected === true && (${FRAME_COVERS})(state.frame, state.region.getBoundingClientRect());
+  return (${REGION_EXPOSED_SOURCE})(state?.region)
+    && (${FRAME_COVERS})(state.frame, state.region.getBoundingClientRect());
 })()`;
 
 function paintRegionSource(confirmFrame = false): string {
@@ -1013,6 +1015,7 @@ function paintRegionSource(confirmFrame = false): string {
     const r = visual.rect;
     if (![r.left, r.top, r.width, r.height].every(Number.isFinite)) return false;
     if (r.right <= 0 || r.bottom <= 0 || r.left >= window.innerWidth || r.top >= window.innerHeight) return false;
+    if (!(${REGION_EXPOSED_SOURCE})(visual.region || el)) return false;
     const d = document.createElement('div');
     // The name is optional. Alignment and removal both use the owned node reference.
     if (!document.getElementById('__atgHl')) d.id = '__atgHl';

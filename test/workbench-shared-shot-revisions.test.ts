@@ -137,7 +137,9 @@ it('已连接时 Agent 打开共享稿，当前页补图有可见来源提示', 
   await vi.waitFor(() => expect(app.document.querySelector('[data-stage] img')?.getAttribute('src')).toBe(dataUrl(red)));
   expect(app.document.querySelector('.ui-shell-stage-wrap')?.textContent)
     .toMatch(/补拍|补图|当前(?:页面|界面|画面|观察)|来源未确认|来源不明/);
-  expect(app.requests.filter(r => r.method === 'screenshot')).toHaveLength(1);
+  expect(app.requests.filter(r => r.method === 'captureStepShot').map(r => r.args[0].highlight))
+    .toEqual([draft.steps[0].locator]);
+  expect(app.requests.filter(r => r.method === 'screenshot')).toHaveLength(0);
   expect(app.requests.filter(r => r.method === 'playback')).toHaveLength(0);
 }, 15_000);
 
@@ -156,7 +158,7 @@ it('文件导入只使用随稿配图，运行中的已有图保留来源提示'
   select('approval');
   expect(image()).toBeUndefined();
   expect((await app.exported()).shots).toEqual({ open: dataUrl(blue) });
-  expect(app.requests.filter(r => r.method === 'screenshot')).toHaveLength(0);
+  expect(app.requests.filter(r => ['screenshot', 'captureStepShot'].includes(r.method))).toHaveLength(0);
 
   let finish!: () => void;
   const held = new Promise<void>(resolve => { finish = resolve; });
@@ -203,6 +205,7 @@ it('重开工作台先恢复已通过但缺图的点击，连接完成后导出�
     await vi.waitFor(() => expect(app.document.querySelector('[data-target-select] option[value="late-list"]')).toBeTruthy());
     expect.soft((await app.exported()).shots?.open).toBeUndefined();
     expect.soft(app.document.querySelector('[data-stage] img')).toBeNull();
+    expect(app.requests.filter(r => ['screenshot', 'captureStepShot'].includes(r.method))).toHaveLength(0);
     expect(app.requests.filter(r => r.method === 'playback')).toHaveLength(0);
   } finally { reply([]); }
 }, 15_000);

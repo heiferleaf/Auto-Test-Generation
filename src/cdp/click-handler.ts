@@ -1,5 +1,6 @@
 import { UnconfirmedActionError } from './action-outcome';
 import { MODAL_SCOPE_SOURCE } from './modal-scope';
+import { DEEP_HIT_SOURCE } from './frame-hit-point';
 
 /** ARIA interaction roles recognized by both recording and pointer hit testing. */
 export const ACTION_ROLES_SOURCE = `
@@ -123,13 +124,7 @@ function ownedClickPointSource(requireCardHandler: boolean): string {
   const left = Math.max(0, originX), right = Math.min(innerWidth, rect.right - parseFloat(style.borderRightWidth));
   const top = Math.max(0, originY), bottom = Math.min(innerHeight, rect.bottom - parseFloat(style.borderBottomWidth));
   const ownsPoint = (x, y) => {
-    let hit = document.elementFromPoint(x, y);
-    // A document-level hit reports the host. Descend open roots to inspect the actual recipient.
-    while (hit && hit.shadowRoot) {
-      const inner = hit.shadowRoot.elementFromPoint(x, y);
-      if (!inner || inner === hit) break;
-      hit = inner;
-    }
+    const hit = (${DEEP_HIT_SOURCE})(document, x, y);
     for (let node = hit; node; node = composedParent(node)) {
       if (node === el) return true;
       // A list may delegate different operations to separately addressable descendants.

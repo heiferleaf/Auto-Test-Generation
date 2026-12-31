@@ -39,7 +39,8 @@ async function openFailure(withRect: boolean) {
     expect(card('open').dataset.cfgStatus).toBe('pass');
     expect(card('approval').dataset.cfgStatus).toBe('fail');
     expect(document.querySelector('[data-run-notice]')?.textContent).toContain(reason);
-    expect(app.requests.filter(r => ['playback', 'screenshot', 'locateVisual'].includes(r.method))).toEqual([]);
+    const live = ['playback', 'screenshot', 'captureStepShot', 'locateVisual', 'locateHighlight'];
+    expect(app.requests.filter(r => live.includes(r.method))).toEqual([]);
   };
   unchanged();
   expect(stage().dataset.failureCapture).toBe('ready');

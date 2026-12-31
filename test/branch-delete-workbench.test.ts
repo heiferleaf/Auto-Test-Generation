@@ -186,7 +186,8 @@ describe('UC-08 删除分支后导出、重新导入并运行全部', () => {
     expect.soft(saved.shots).toEqual({
       decline: shot('blue'), finish: 'data:image/png;base64,' + app.state.screenshotBase64,
     });
-    expect(app.requests.filter(request => request.method === 'screenshot').map(request => request.args))
+    expect(app.requests.filter(request => request.method === 'screenshot')).toEqual([]);
+    expect(app.requests.filter(request => request.method === 'captureStepShot').map(request => request.args))
       .toEqual([[{ target: 'main', highlight: { css: '#finish' } }]]);
     expect(app.requests.filter(request => request.method === 'playback')).toEqual([]);
   });
