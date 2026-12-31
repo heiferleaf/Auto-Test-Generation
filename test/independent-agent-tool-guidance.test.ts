@@ -62,6 +62,28 @@ describe('MCP guidance for a script author', () => {
     expect(listed(name).description).toMatch(field);
   });
 
+  it.each([
+    ['page.click', 'locator'], ['script.import', 'json'], ['actions.execute_steps', 'script'],
+  ])('%s explains how to target a button inside a known region and recheck stale results', async (name, key) => {
+    const { listed } = await agentSession();
+    const tool = listed(name);
+    const field = tool.inputSchema.properties?.[key] as {
+      description?: string; properties?: Record<string, { description?: string }>;
+    };
+    const help = [tool.description, field.description, field.properties?.css?.description]
+      .filter(Boolean).join('。');
+    // A container CSS plus the child's role/name would describe two different objects.
+    const statements = help.split(/[。\n]/);
+    const example = statements.find(s => /\bcss\b/i.test(s) && /#[\w-]+\s+button\b/.test(s));
+    expect(example, help).toBeDefined();
+    const sameTarget = statements.filter(s => /同一|同个|本身|自身|same (?:element|control|target)/i.test(s)).join(' ');
+    expect(sameTarget).toMatch(/\brole\b|角色/);
+    expect(sameTarget).toMatch(/\bname\b|名称/);
+    const stale = statements.filter(s => /失效|过期|变化|改变|更新|stale|changed/i.test(s)).join(' ');
+    expect(stale).toMatch(/重新|重查|复查|重读|再查|刷新|recheck|refresh|again/i);
+    expect(stale).toMatch(/snapshot|快照|界面|页面|控件|screen|page/i);
+  });
+
   it('delivers both advertised screenshot parameters and returns the captured bytes', async () => {
     const { adapter, listed, call } = await agentSession();
     const args = { targetId, highlight };

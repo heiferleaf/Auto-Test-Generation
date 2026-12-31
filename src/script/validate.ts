@@ -30,7 +30,7 @@ const PLAYWRIGHT_TYPE_HINTS: Readonly<Record<string, string>> = {
   waitfornavigation: '等待导航请用 waitUntil 步骤（params.assertion）',
   focus: '聚焦请用 click 步骤',
   blur: '失焦请用 eval 步骤',
-  screenshot: '截图请用 snapshot 步骤',
+  screenshot: 'snapshot 步骤读取控件清单。截图请用 page.screenshot 工具',
   innertext: '取文本做断言请用 assert 步骤（expect.kind）',
   textcontent: '取文本做断言请用 assert 步骤（expect.kind）',
   getattribute: '取属性做断言请用 assert 步骤（expect.kind）',

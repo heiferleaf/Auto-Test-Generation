@@ -178,6 +178,17 @@ describe('报错必须让 Agent 看得懂自己写错了什么', () => {
     expect(importErr([step('goto')])).toContain('eval');
   });
 
+  it('误写 screenshot 时区分控件清单与实际取图工具', () => {
+    // 合法值清单本身就含有 snapshot，不能把它当作纠错提示。
+    const hint = importErr([step('screenshot')]).replace(LEGAL_LIST, '');
+    const clauses = hint.split(/[。；;，,\n]/);
+    const snapshot = clauses.filter(s => /\bsnapshot\b/.test(s)).join(' ');
+    expect(snapshot).toMatch(/控件|元素|controls?|elements?/i);
+    expect(snapshot).toMatch(/清单|列表|集合|list|inventory/i);
+    const screenshot = clauses.filter(s => /\bpage\.screenshot\b/.test(s)).join(' ');
+    expect(screenshot).toMatch(/截图|取图|画面|图像|图片|PNG|image|capture/i);
+  });
+
   it('不在映射表里的乱值：至少给全量合法值，不编造提示', () => {
     const msg = importErr([step('frobnicate')]);
     expect(msg).toContain('frobnicate');

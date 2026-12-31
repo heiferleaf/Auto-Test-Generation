@@ -34,9 +34,12 @@ const locatorFields = (strict: boolean, field: 'locator' | 'highlight' = 'locato
   textExact: { type: 'boolean', description: matchingHelp(field) },
 });
 
+const actionTargetHelp =
+  'CSS 要选中控件本身。例如 {css:"#results button",role:"button",name:"打开"} 的条件须匹配同一控件。列表变化后重新用 page.snapshot 确认对象。';
+
 const locatorProp = {
   type: 'object',
-  description: '请提供能唯一定位控件的条件。使用 CSS 时优先提供唯一范围和完整文字。',
+  description: '请提供能唯一定位控件的条件。' + actionTargetHelp,
   properties: locatorFields(false),
   additionalProperties: true,
 };
@@ -60,7 +63,7 @@ const observationLocator = (description: string) => ({
 const SCRIPT_JSON_RULES =
   `步骤 type 是封闭集合，只接受: ${STEP_TYPE_LIST}；不在列表内的一律在导入期拒绝。`
   + `用自有 Script JSON，勿写 Playwright 的 press/type/dblclick/check/uncheck/tap。最小稿 {schema:"electron-auto-test/step/v2",app:{name:"示例"},steps:[{id:"open",type:"click",source:"agent",locator:{role:"button",name:"打开"}}]}。动作的 locator 与 params 并列。变化需要时间时用 waitUntil 的 params.assertion 等待，assert 只检查当前状态。`
-  + matchingHelp('locator')
+  + matchingHelp('locator') + actionTargetHelp
   + `唯一主界面可省略 target。点击后新建的同源详情子页可用 target:{frameText:"订单 A17"}，填 page.read_text 中持续可见的唯一业务整行，条件和动作分别指定。首次等 5 秒，target 内可加 timeoutMs。`
   + `输入值用 fill，勾选用 click，原生下拉先用 page.read_options，select 步骤的 params.value 填实际值或 params.optionText 填唯一显示标签，等待用 wait/waitUntil。`
   + `snapshot 步骤只确认能读取控件清单，限定区域用步骤的 locator。空清单也能成功。核对业务结果要用 assert、expect 或 waitUntil。`
