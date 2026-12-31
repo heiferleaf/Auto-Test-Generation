@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import type { FrameTarget, StepTarget } from '../types/step';
-import { acquireActivity } from './activity';
+import type { FrameTarget, Script, StepTarget } from '../types/step';
+import { validateRunnableScript } from '../script/validate';
+import { acquireActivity, assertIdle } from './activity';
 
 /** Concrete adapters provide actual target references; none of these references crosses JSON. */
 type RunTargets = {
@@ -13,7 +14,13 @@ type RunTargets = {
 };
 type RootRun = { owner: object; targets?: RunTargets; active: boolean };
 type StepResources = { release?: () => Promise<void> };
-type Operation = { root: RootRun; target?: object; step?: StepResources; verifyTarget?: () => Promise<void> };
+type Operation = {
+  root: RootRun;
+  target?: object;
+  step?: StepResources;
+  verifyTarget?: () => Promise<void>;
+  handoff?: { script: Script; fromStepId?: string };
+};
 type CaptureTargets = () => Promise<RunTargets>;
 const providers = new WeakMap<object, CaptureTargets>();
 const operations = new AsyncLocalStorage<Operation>();
@@ -28,9 +35,40 @@ export function insideRootRun(owner: object): boolean {
   return operation?.root.owner === owner && operation.root.active;
 }
 
-/** CLI, executor and the shared session borrow the same root lease through their internal call chain. */
+/** An adapter may prepare asynchronously, then pass the same script to one execution layer. */
+export async function delegateRun<T>(script: Script, fromStepId: string | undefined, call: () => Promise<T>): Promise<T> {
+  const parent = operations.getStore();
+  if (!parent?.root.active) throw new Error('内部回放缺少运行上下文');
+  const child: Operation = { ...parent, handoff: { script, fromStepId } };
+  try { return await operations.run(child, call); }
+  finally { child.handoff = undefined; }
+}
+
+/** An adapter that reports its own progress is already executing the script.
+ * Listeners still need its target context for screenshots, never its right to start a run. */
+export function beginRunProgress(owner: object): void {
+  const current = operations.getStore();
+  if (current?.root.owner === owner) current.handoff = undefined;
+}
+
+export async function enterScript<T>(
+  owner: object, script: Script, fromStepId: string | undefined, run: () => Promise<T>,
+  connect?: () => Promise<void>,
+): Promise<T> {
+  const current = operations.getStore();
+  const delegated = current?.root.active && current.root.owner === owner && current.handoff
+    && current.handoff.script === script && current.handoff.fromStepId === fromStepId;
+  if (delegated) current.handoff = undefined;
+  else assertIdle(owner);
+  // The caller can change its draft during connect. Validate before connecting at an
+  // external entry and again at the executor, after all asynchronous preparation.
+  if (!delegated || !connect) validateRunnableScript(script, fromStepId);
+  if (connect) await connect();
+  return delegated ? run() : withRootRun(owner, run);
+}
+
+/** A new root always acquires its own activity, even inside an observer callback. */
 export async function withRootRun<T>(owner: object, run: () => Promise<T>): Promise<T> {
-  if (insideRootRun(owner)) return run();
   const release = acquireActivity(owner, 'running');
   let root: RootRun | undefined;
   try {

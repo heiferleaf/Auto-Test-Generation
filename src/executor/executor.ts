@@ -11,8 +11,8 @@ import { invokeAction } from './actions';
 import { StepExecutionError } from './error-report';
 import { prepareScriptFiles } from './script-files';
 import type { AssertionContext } from '../vision/judge';
-import { currentRunTarget, withRootRun, withStepAttempt, withStepTarget } from '../session/run-context';
-import { ScriptError, validateRunnableScript } from '../script/validate';
+import { currentRunTarget, enterScript, withStepAttempt, withStepTarget } from '../session/run-context';
+import { ScriptError } from '../script/validate';
 import { assertionFailureLocator, snapshotFailureSubject, type FailureSubject } from './failure-context';
 
 /**
@@ -63,8 +63,7 @@ export async function runScriptWithFailureSubject(
   onFailure?: (subject: FailureSubject) => void,
   ctx?: AssertionContext | null,
 ): Promise<void> {
-  validateRunnableScript(script, fromStepId);
-  return withRootRun(adapter, async () => {
+  return enterScript(adapter, script, fromStepId, async () => {
     const files = await prepareScriptFiles(script, typeof adapter.selectFile === 'function');
     // 进度上报是辅助能力：订阅方回调抛错不得中断脚本执行。
     const report: StepProgress = onStep

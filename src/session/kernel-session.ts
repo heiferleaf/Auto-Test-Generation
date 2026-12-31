@@ -6,7 +6,7 @@ import type { Script, Step, StepTarget } from '../types/step';
 import type { SessionSnapshot, SharedRun } from './shared-state';
 import { acquireActivity, assertIdle, SessionBusyError } from './activity';
 import { isLeafStep, isPureTimer, needsOriginalScene, stepAssertion, stepLocator } from '../types/step';
-import { withRootRun, withStepTarget } from './run-context';
+import { beginRunProgress, delegateRun, withRootRun, withStepTarget } from './run-context';
 import { validateRunnableScript } from '../script/validate';
 import { assertionFailureLocator, failureSubjectOf, type FailureSubject } from '../executor/failure-context';
 
@@ -94,8 +94,9 @@ export class KernelSession {
       try {
         onAccepted?.(run.id);
         this.publish();
-        const result = await this.adapter.playback(script, async (stepId, status, decision) => {
+        const result = await delegateRun(script, fromStepId, () => this.adapter.playback(script, async (stepId, status, decision) => {
           if (this.state.run !== run || run.status !== 'running') return;
+          beginRunProgress(this.adapter);
           run.steps[stepId] = status;
           trace?.record(stepId, status, decision);
           const step = index.get(stepId);
@@ -142,7 +143,7 @@ export class KernelSession {
               shots[stepId] = `data:image/png;base64,${png.toString('base64')}`;
             } catch (error) { run.error ??= `步骤 ${stepId} 截图缺失：${error instanceof Error ? error.message : String(error)}`; }
           }
-        }, fromStepId);
+        }, fromStepId));
         const subject = failureSubjectOf(result);
         // A disconnect can publish session state while we are gathering evidence.
         // Keep the run in progress until the result and its scene can be observed together.

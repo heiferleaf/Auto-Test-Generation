@@ -5,9 +5,8 @@ import type { CdpAdapter, ConnectOptions } from './cdp/contracts';
 import type { Script } from './types/step';
 import type { AssertionContext } from './vision/judge';
 import { runScriptWithFailureSubject, type StepProgress } from './executor/executor';
-import { assertIdle, SessionBusyError } from './session/activity';
-import { insideRootRun, withRootRun } from './session/run-context';
-import { validateRunnableScript } from './script/validate';
+import { SessionBusyError } from './session/activity';
+import { delegateRun, enterScript } from './session/run-context';
 import { formatExecutionError } from './executor/error-report';
 import type { RunResult } from './types/run';
 import { retainFailureSubject, type FailureSubject } from './executor/failure-context';
@@ -36,22 +35,17 @@ export type RunCliOpts = {
 export async function runCli(opts: RunCliOpts): Promise<CliResult> {
   const { adapter, script, connectOpts, onStep, fromStepId, ctx } = opts;
 
-  const nested = insideRootRun(adapter);
-  if (!nested) assertIdle(adapter);
-  validateRunnableScript(script, fromStepId);
-  await adapter.connect(connectOpts);
-
-  return withRootRun(adapter, async () => {
+  return enterScript(adapter, script, fromStepId, async () => {
     let failureSubject: FailureSubject | undefined;
     try {
-      await runScriptWithFailureSubject(adapter, script, onStep, fromStepId, (subject) => {
+      await delegateRun(script, fromStepId, () => runScriptWithFailureSubject(adapter, script, onStep, fromStepId, (subject) => {
         failureSubject = subject;
-      }, ctx);
+      }, ctx));
       return { ok: true };
     } catch (err) {
       if (err instanceof SessionBusyError) throw err;
       const stepId = (err as { stepId?: string }).stepId;
       return retainFailureSubject({ ok: false, failedStepId: stepId ?? undefined, error: formatExecutionError(err) }, failureSubject);
     }
-  });
+  }, () => adapter.connect(connectOpts));
 }
