@@ -1,0 +1,219 @@
+{
+  "schema": "electron-auto-test/step/v2",
+  "app": {
+    "name": "WorkBuddy",
+    "version": "5.13.2"
+  },
+  "steps": [
+    {
+      "id": "search-documents",
+      "type": "fill",
+      "source": "agent",
+      "locator": {
+        "css": "[class*=\"expert\" i]:has(input) input",
+        "role": "textbox"
+      },
+      "params": {
+        "value": "文档"
+      }
+    },
+    {
+      "id": "check-document-results",
+      "type": "waitUntil",
+      "source": "agent",
+      "params": {
+        "assertion": {
+          "kind": "textContains",
+          "value": "文档处理专家",
+          "locator": {
+            "css": "[class*=\"expert\"][class*=\"page\"]"
+          }
+        },
+        "timeoutMs": 9000
+      }
+    },
+    {
+      "id": "clear-search",
+      "type": "fill",
+      "source": "agent",
+      "locator": {
+        "css": "[class*=\"expert\" i]:has(input) input",
+        "role": "textbox"
+      },
+      "params": {
+        "value": ""
+      }
+    },
+    {
+      "id": "check-default-catalog",
+      "type": "waitUntil",
+      "source": "agent",
+      "params": {
+        "assertion": {
+          "kind": "textContains",
+          "value": "职场的朋友",
+          "locator": {
+            "css": "[class*=\"expert\"][class*=\"page\"]"
+          }
+        },
+        "timeoutMs": 9000
+      }
+    },
+    {
+      "id": "filter-finance",
+      "type": "click",
+      "source": "agent",
+      "locator": {
+        "css": "[class*=\"expert\"][class*=\"page\"] [role=\"tab\"]",
+        "role": "tab",
+        "name": "金融投资",
+        "textExact": true
+      }
+    },
+    {
+      "id": "check-finance-results",
+      "type": "waitUntil",
+      "source": "agent",
+      "params": {
+        "assertion": {
+          "kind": "textContains",
+          "value": "股票研究专家",
+          "locator": {
+            "css": "[class*=\"expert\"][class*=\"page\"]"
+          }
+        },
+        "timeoutMs": 9000
+      }
+    },
+    {
+      "id": "reset-category",
+      "type": "click",
+      "source": "agent",
+      "locator": {
+        "css": "[class*=\"expert\"][class*=\"page\"] [role=\"tab\"]",
+        "role": "tab",
+        "name": "全部",
+        "textExact": true
+      }
+    },
+    {
+      "id": "wait-for-reset",
+      "type": "waitUntil",
+      "source": "agent",
+      "params": {
+        "assertion": {
+          "kind": "textContains",
+          "value": "职场的朋友",
+          "locator": {
+            "css": "[class*=\"expert\"][class*=\"page\"]"
+          }
+        },
+        "timeoutMs": 9000
+      }
+    },
+    {
+      "id": "show-teams",
+      "type": "click",
+      "source": "agent",
+      "locator": {
+        "css": "[class*=\"expert\"][class*=\"page\"] [role=\"tab\"]",
+        "role": "tab",
+        "name": "专家团",
+        "textExact": true
+      }
+    },
+    {
+      "id": "check-team-results",
+      "type": "waitUntil",
+      "source": "agent",
+      "params": {
+        "assertion": {
+          "kind": "textContains",
+          "value": "软件研发团队",
+          "locator": {
+            "css": "[class*=\"expert\"][class*=\"page\"]"
+          }
+        },
+        "timeoutMs": 9000
+      }
+    },
+    {
+      "id": "show-experts",
+      "type": "click",
+      "source": "agent",
+      "locator": {
+        "css": "[class*=\"expert\"][class*=\"page\"] [role=\"tab\"]",
+        "role": "tab",
+        "name": "专家",
+        "textExact": true
+      }
+    },
+    {
+      "id": "check-expert-results",
+      "type": "waitUntil",
+      "source": "agent",
+      "params": {
+        "assertion": {
+          "kind": "textContains",
+          "value": "职场的朋友",
+          "locator": {
+            "css": "[class*=\"expert\"][class*=\"page\"]"
+          }
+        },
+        "timeoutMs": 9000
+      }
+    },
+    {
+      "id": "sort-latest",
+      "type": "click",
+      "source": "agent",
+      "locator": {
+        "css": "[class*=\"expert\"][class*=\"page\"] button",
+        "role": "button",
+        "name": "最新",
+        "textExact": true
+      }
+    },
+    {
+      "id": "check-latest-results",
+      "type": "waitUntil",
+      "source": "agent",
+      "params": {
+        "assertion": {
+          "kind": "textContains",
+          "value": "美食短视频转菜谱专家",
+          "locator": {
+            "css": "[class*=\"expert\"][class*=\"page\"]"
+          }
+        },
+        "timeoutMs": 9000
+      }
+    },
+    {
+      "id": "restore-sort",
+      "type": "click",
+      "source": "agent",
+      "locator": {
+        "css": "[class*=\"expert\"][class*=\"page\"] button",
+        "role": "button",
+        "name": "综合",
+        "textExact": true
+      }
+    },
+    {
+      "id": "check-restored-results",
+      "type": "waitUntil",
+      "source": "agent",
+      "params": {
+        "assertion": {
+          "kind": "textContains",
+          "value": "职场的朋友",
+          "locator": {
+            "css": "[class*=\"expert\"][class*=\"page\"]"
+          }
+        },
+        "timeoutMs": 9000
+      }
+    }
+  ]
+}

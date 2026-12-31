@@ -79,9 +79,12 @@ Agent 再通过 `app.list_targets` 和界面内容核对软件、身份及当前
 | [筹备室](examples/discovery-studio.script.json) | 随 `npm run demo` 运行。展示首次创建、只补缺少的资料和重复运行。 |
 | [样品室的两个版本](test/fixtures/versioned-sample-room/README.md) | 对照两份稿件，保留登记、修改盘点、停用补发并新增冷藏登记。 |
 | [CodeBuddy 5.1.0 对话历史](examples/codebuddy-history.script.json) | 英文界面下打开、刷新和关闭历史抽屉。检查对话工具恢复，不发送消息。 |
+| [WorkBuddy 5.13.2 专家目录](examples/workbuddy-experts.script.json) | 中文“专家”页。搜索、筛选、切换专家团和排序后分别恢复。不会召唤专家。 |
 | [WorkBuddy 文件操作](examples/workbuddy-office-delivery.md) | 从对话进入作品，分别操作预览、个人资料库和[单文件访问权限](examples/workbuddy-library-access.script.json)。含外部可见性变化的步骤需要单独授权。 |
 
-后两项是版本相关的模板。Agent 应先核实当前界面、替换占位符，再按说明执行获准的部分。模板本身不能证明这些业务在本机已经通过。
+后三项与产品版本和界面语言有关。Agent 先确认实际页面、初态和授权范围，有占位符时先替换。
+
+运行专家目录示例前，Agent 先确认只有一个匹配的主界面，打开“专家”页，选中“专家”“全部”和“综合”。首步会替换搜索内容，搜索框已有文字就先停下。示例按 2026-12-31 公开目录中的文字等待结果，8 个 `waitUntil` 步骤各设置了 9 秒的条件等待时限。文字出现后还应核对选中项和排序。目录更新时，先核对列表实际变化，再调整等待文字。结束或中断时，核对搜索框、分类、类型、排序和首批条目，必要时清除本次搜索并恢复初态。
 
 ## MCP 工具
 
