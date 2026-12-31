@@ -18,6 +18,7 @@ import { Recorder, type InteractionEvent, type RecordingUpdate, sameRecordingFil
 import { isIncompleteRecording } from '../session/recording-status';
 import { checkedRecording } from '../session/recording-status';
 import { formatCoverage } from '../recorder/coverage';
+import { RecordingBuffer, type PreviousTail } from '../editor/recording-buffer';
 import { ScriptEditor, isAtomicGroup, wrapEditorSelection } from '../editor/editor';
 import { findStep, flattenSteps, unpackSelection } from '../script/edit';
 import { parseShotsMap, readScriptText, shotToBase64, shotToDataUrl } from '../script/io';
@@ -852,6 +853,7 @@ export class UiShell {
     this.recordingStart = undefined;
     this.pendingRecording = undefined;
     this.recordedHistory = [];
+    this.recordingBuffer.publish();
     this.stopListeningForPick();
     this.kernel.off?.('recording', this.onRecordingPush);
     this.bannerDemo = false;
@@ -1147,6 +1149,7 @@ export class UiShell {
   /** Playback and export must agree on the edited draft, including unexecuted steps.
    * Only the current cache knows which imported images have been retired or replaced. */
   getScript(): Script {
+    this.recordingBuffer.publish();
     const shots = this.shotsPayload();
     const { shots: _imported, ...draft } = this.script;
     return Object.keys(shots).length ? { ...draft, shots } : draft;
@@ -1271,6 +1274,7 @@ export class UiShell {
   }
 
   /** Each entry represents one occurrence, so equal clicks stay separate across live/stop handoff. */
+  private readonly recordingBuffer = new RecordingBuffer();
   private recordedHistory: Array<{ event: InteractionEvent; stepId: string }> = [];
   private eventKey(ev: RecordingUpdate): string {
     // fill 指纹不含 value：同一框连续输入要就地更新，不能因 n→nihao 被当成新步。
@@ -1292,6 +1296,7 @@ export class UiShell {
     // Reserve the controls, but retain a completed preview until start is confirmed.
     this.pendingRecording = [];
     this.recorder.reset();
+    this.recordingBuffer.publish();
     this.recordedHistory = [];
     this.kernel.off?.('recording', this.onRecordingPush);
     this.kernel.on?.('recording', this.onRecordingPush);
@@ -1356,20 +1361,30 @@ export class UiShell {
           && sameRecordingFill({ ...previous.event, locator: last.locator }, ev)) {
         previous.event = ev;
         const before = this.script;
-        this.updateRecordedFill(last, ev);
-        this.renderRecordedTail(before);
+        const previousTail = this.updateRecordedFill(last, ev);
+        this.renderRecordedTail(before, previousTail);
         void this.captureStepShot(last.id, 'recording', shotLocatorOf(last), ev.target);
-        this.selectStep(last.id);
+        this.selectRecordedStep(last.id);
         return;
       }
     }
     const before = this.script;
     const step = asAtomicGroup(this.recorder.toSingleStep(ev));
     this.recordedHistory.push({ event: ev, stepId: step.id });
-    this.script = ScriptEditor.insert(this.script, step);
-    this.renderRecordedTail(before);
+    const change = this.recordingBuffer.write(before, step);
+    this.script = change.script;
+    this.renderRecordedTail(before, change.previous);
     void this.captureStepShot(step.id, 'recording', shotLocatorOf(step), ev.target);
-    this.selectStep(step.id);
+    this.selectRecordedStep(step.id);
+  }
+
+  /** Recording follows the newest step, even if older cards were selected or hovered. */
+  private selectRecordedStep(stepId: string): void {
+    this.selectedIds = new Set([stepId]);
+    this.packMenuIds = undefined;
+    this.previewFromHover = false;
+    this.previewStepId = stepId;
+    this.selectStep(stepId);
   }
 
   /** 脚本末条可合并的叶子（原子组就是它自己）。 */
@@ -1383,14 +1398,21 @@ export class UiShell {
   }
 
   /** A later fill replaces the recorded value, including when the edit produced a valueless draft. */
-  private updateRecordedFill(step: Step, event: InteractionEvent): void {
+  private updateRecordedFill(step: Step, event: InteractionEvent): PreviousTail | undefined {
     const params = { ...step.params };
     if (event.params?.value === undefined) delete params.value;
     else params.value = event.params.value;
-    this.script = ScriptEditor.updateNested(this.script, step.id, {
-      params,
+    const next: Step = {
+      ...step, params,
       control: { ...step.control, kind: 'sequence', name: atomicGroupName({ ...step, params }) },
-    });
+    };
+    if (this.script.steps.at(-1) !== step) {
+      this.script = ScriptEditor.updateNested(this.script, step.id, next);
+      return undefined;
+    }
+    const change = this.recordingBuffer.write(this.script, next, step);
+    this.script = change.script;
+    return change.previous;
   }
 
   async stopRecording(): Promise<void> {
@@ -1442,6 +1464,7 @@ export class UiShell {
     } finally {
       if (generation === this.captureGeneration) {
         this.recordingStopping = false;
+        this.recordingBuffer.publish();
         this.recordedHistory = [];
         this.recordingStart = undefined;
         this.syncActivityControls();
@@ -2761,9 +2784,9 @@ export class UiShell {
 
   /** 录制追加可以先于下一次完整渲染。此时只从新稿读，不用旧索引。 */
   private draftStep(stepId: string): Step | undefined {
-    return this.indexedScript === this.script
-      ? this.previewSteps.get(stepId)
-      : findStep(this.script.steps, stepId);
+    if (this.indexedScript === this.script) return this.previewSteps.get(stepId);
+    const last = this.script.steps.at(-1);
+    return last?.id === stepId ? last : findStep(this.script.steps, stepId);
   }
 
   private findStep(stepId: string): Step | undefined {
@@ -4069,12 +4092,12 @@ export class UiShell {
   }
 
   /** Ordinary captures only append a step or replace a final fill. Rebuild for structural edits. */
-  private renderRecordedTail(before: Script): void {
+  private renderRecordedTail(before: Script, previous?: PreviousTail): void {
     if (!this.cfgView) {
       this.render();
       return;
     }
-    if (this.cfgView.patchRecordedTail(before, this.script)) return;
+    if (this.cfgView.patchRecordedTail(before, this.script, previous)) return;
     this.cfgView.update(this.script);
   }
 }

@@ -12,6 +12,7 @@
 // 边界安全（CODEBUDDY.md §4.1）：`children` 含 `null` 时不得抛错（跳过即可），
 // 渲染路径崩了会白屏，故防御而非抛错——与桥边界递归校验同族。
 
+import type { PreviousTail } from '../editor/recording-buffer';
 import type { Script, Step, StepType, ControlKind } from '../types/step';
 import { CONTROL_KINDS, isLeafStep } from '../types/step';
 import { pageControls, StepPages, type StepPage } from './step-pages';
@@ -609,36 +610,35 @@ export class CfgView {
     root.appendChild(this.renderNode(node, true));
   }
 
-  /** Only the recorder can guarantee the prefix is unchanged. Nested edges need a full layout. */
-  patchRecordedTail(before: Script, script: Script): boolean {
-    const root = this.flatTree;
-    if (this.lastScript !== before || !root || root.parentElement !== this.mount) return false;
-    const index = script.steps.length - 1;
-    const tail = script.steps[index];
+  /** The recorder guarantees an unchanged prefix. A nested page may need
+   * another layout, but its index still needs just one row updated. */
+  patchRecordedTail(before: Script, script: Script, previous: PreviousTail = {
+    length: before.steps.length, last: before.steps.at(-1),
+  }): boolean {
+    if (this.lastScript !== before) return false;
+    const tail = script.steps.at(-1);
     if (!tail || !isLeafStep(tail)) return false;
     const node = buildNode(tail, []);
     if (!node?.isLeaf) return false;
+    const appending = script.steps.length === previous.length + 1;
+    if (appending) {
+      if (this.stepIndex.get(tail.id)) return false;
+    } else if (script.steps.length !== previous.length || tail.type !== 'fill'
+      || previous.last?.type !== 'fill' || previous.last.id !== tail.id) return false;
 
-    if (index === before.steps.length && !this.stepIndex.get(tail.id)) {
-      this.stepIndex.recordLeaf(tail);
-      const page = this.stepIndex.page(this.stepIndex.last);
-      if (this.pageNumber !== this.stepIndex.last) {
-        this.lastScript = script;
-        this.turnPage(this.stepIndex.last);
-        return true;
-      }
-      this.appendTopLevel(root, node, index - (page?.start ?? 0));
-      if (page) this.renderNavigation(page);
-    } else {
-      const old = before.steps[index];
-      if (script.steps.length !== before.steps.length || tail.type !== 'fill'
-        || old.type !== 'fill' || old.id !== tail.id) return false;
-      const label = this.nodeEls.get(tail.id)?.querySelector('[data-locator-text]');
-      if (!label) return false;
-      this.stepIndex.recordLeaf(tail);
-      label.textContent = ' ' + this.nodeActionText(node);
-    }
+    this.stepIndex.recordLeaf(tail);
     this.lastScript = script;
+    if (this.pageNumber !== this.stepIndex.last) {
+      this.turnPage(this.stepIndex.last);
+    } else if (!appending) {
+      const label = this.nodeEls.get(tail.id)?.querySelector('[data-locator-text]');
+      if (label) label.textContent = ' ' + this.nodeActionText(node);
+      else this.update(script);
+    } else if (this.flatTree?.parentElement === this.mount) {
+      const page = this.stepIndex.page(this.pageNumber);
+      this.appendTopLevel(this.flatTree, node, page ? page.roots.length - 1 : script.steps.length - 1);
+      if (page) this.renderNavigation(page);
+    } else this.update(script);
     return true;
   }
 
