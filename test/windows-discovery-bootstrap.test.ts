@@ -28,7 +28,8 @@ const relatedNames = [
 ];
 
 // The query uses real file metadata, paths, PIDs, command lines and listeners.
-// Only the window cases override Get-Process window properties for one owned PID.
+// Window cases override two properties of one owned PID. One junction case
+// supplies the linked spelling of the same real executables for owned PIDs.
 vi.mock('../src/mcp/target-process', async importOriginal => {
   const actual = await importOriginal<typeof import('../src/mcp/target-process')>();
   const mainWindow = String.raw`
@@ -49,11 +50,27 @@ if ($control.MainWindowHandle -ne [IntPtr]991 -or $control.MainWindowTitle -ne '
   throw 'The window fixture was not installed'
 }
 `;
+  const linkedPaths = String.raw`
+function Get-CimInstance {
+  [CmdletBinding()]
+  param([string]$ClassName, [string]$Query, [string]$Filter, [string[]]$Property)
+  $paths = ConvertFrom-Json -InputObject $env:ATG_LINKED_PATHS
+  foreach ($row in CimCmdlets\Get-CimInstance @PSBoundParameters) {
+    $key = [string]$row.ProcessId
+    if ($key -and $paths.$key) {
+      $row | Add-Member -Force -NotePropertyName ExecutablePath -NotePropertyValue $paths.$key
+      [IO.File]::AppendAllText($env:ATG_LINKED_TRACE, $row.ExecutablePath + [Environment]::NewLine)
+    }
+    $row
+  }
+}
+`;
   return {
     ...actual,
     inspectWindows: async (script: string, variables?: Record<string, string>) => {
       const fixture = scope();
-      const prefix = fixture.variables.ATG_VISIBLE_PID ? mainWindow : '';
+      const prefix = (fixture.variables.ATG_VISIBLE_PID ? mainWindow : '') +
+        (fixture.variables.ATG_LINKED_PATHS ? linkedPaths : '');
       const at = Date.now();
       try {
         return await actual.inspectWindows(prefix + script, { ...variables, ...fixture.variables });
@@ -71,10 +88,12 @@ if ($control.MainWindowHandle -ne [IntPtr]991 -or $control.MainWindowTitle -ne '
 vi.mock('../src/mcp/windows-registration', () => ({
   REGISTRATION_READER: `
 function Read-Installations {
-  foreach ($entry in @($env:ATG_ENTRY, $env:ATG_OTHER)) {
+  $entries = @($env:ATG_ENTRY, $env:ATG_OTHER)
+  for ($i = 0; $i -lt $entries.Count; $i++) {
+    $entry = $entries[$i]
     if (!$entry) { continue }
     $name = $env:ATG_PRODUCT
-    if ($entry -eq $env:ATG_OTHER -and $env:ATG_OTHER_PRODUCT) { $name = $env:ATG_OTHER_PRODUCT }
+    if ($i -eq 1 -and $env:ATG_OTHER_PRODUCT) { $name = $env:ATG_OTHER_PRODUCT }
     @{ DisplayName=$name; DisplayIcon=$entry; InstallLocation=[IO.Path]::GetDirectoryName($entry) }
   }
 }
@@ -292,9 +311,9 @@ async function startGroup(...members: (string | (StartOptions & { path: string }
   return ports;
 }
 
-async function discover(name = product) {
+async function discover(name = product, catalogRoot = root) {
   const fixture = scope();
-  const result = await discoverWindowsApps(root, name);
+  const result = await discoverWindowsApps(catalogRoot, name);
   scope();
   for (const { child, label } of [...sharedRelease.children, ...fixture.children]) {
     expect(child.exitCode ?? child.signalCode, label).toBeNull();
@@ -302,6 +321,32 @@ async function discover(name = product) {
   // Compare complete installations and their own ports independent of the
   // order returned by Windows. Inventory ordering has its own contract test.
   return { ...result, matches: [...result.matches].sort((a, b) => a.appPath.localeCompare(b.appPath)) };
+}
+
+function installPreset(name: string) {
+  const fixture = scope();
+  const scripts = join(fixture.directory, 'scripts');
+  const discovery = { paths: ['Desk/' + product + '.exe'], displayNames: [product] };
+  const win32 = { exe: 'auto-detect', launchScript: 'scripts/launch-target.mjs', discovery };
+  const targets = [{ name, label: product, port: 9341, platforms: { win32 } }];
+  mkdirSync(scripts);
+  writeFileSync(join(scripts, 'targets.json'), JSON.stringify({ targets }));
+  fixture.variables.ATG_OTHER = '';
+}
+
+function registerLinkedDirectory() {
+  const fixture = scope();
+  const link = join(fixture.directory, 'Install');
+  symlinkSync(dirname(first), link, 'junction');
+  onTestFinished(() => {
+    expect(lstatSync(link).isSymbolicLink()).toBe(true);
+    expect(realpathSync(link)).toBe(realpathSync(dirname(first)));
+    unlinkSync(link);
+    expect(lstatSync(link, { throwIfNoEntry: false })).toBeUndefined();
+  });
+  fixture.variables.ATG_ENTRY = join(link, product + '.exe');
+  expect(realpathSync(fixture.variables.ATG_ENTRY)).toBe(realpathSync(first));
+  return link;
 }
 
 function drain(fixture: Fixture) {
@@ -529,6 +574,75 @@ describe.runIf(process.platform === 'win32')('UC-01 registered entry and differe
     idle.matches[0].appPath = realpathSync(entry);
     expect(await discover()).toEqual(idle);
   }), 30000);
+
+  it('finds the physical release when the preset installation is registered through a directory junction', withFixture(async () => {
+    const fixture = scope();
+    const name = product.toLowerCase();
+    installPreset(name);
+
+    // Two live releases have identical executable names and metadata. Only one
+    // is physically below the registered installation, regardless of its spelling.
+    const unrelated = join(fixture.directory, 'Unregistered', 'releases', '1.2.3', runtime);
+    compile(unrelated);
+    const [own, foreign] = await startGroup(executable, unrelated);
+    expect(own).not.toBe(foreign);
+    const result = {
+      matches: [{ name: expect.stringMatching(/\S/), appPath: realpathSync(first), running: true, ports: [own] }],
+      truncated: false,
+    };
+    expect(await discover(name, fixture.directory)).toEqual(result);
+
+    registerLinkedDirectory();
+    expect(await discover(name, fixture.directory)).toEqual(result);
+  }), 30_000);
+
+  const shortName = 'ld' + token;
+  it.each<[string, string, string]>([
+    ['linked process paths', product, ''],
+    ['a configured short name', product, ''],
+    ['a configured short name (short registration first)', shortName, product],
+    ['a configured short name (full registration first)', product, shortName],
+  ])(
+    'identifies the verified nested release with %s despite incomplete or different products',
+    withFixture(async (mode, registration, other) => {
+      const fixture = scope();
+      const linked = mode === 'linked process paths';
+      const name = linked ? product.toLowerCase() : shortName;
+      installPreset(name);
+      // The two registration records identify the very same file. Only the
+      // full display name matches the product metadata of both executables.
+      if (other) {
+        fixture.variables.ATG_PRODUCT = registration;
+        fixture.variables.ATG_OTHER = first;
+        fixture.variables.ATG_OTHER_PRODUCT = other;
+      }
+      const link = linked ? registerLinkedDirectory() : undefined;
+      const wrong = { ...identity, product: product + ' Plus' };
+      const unknown = { ...identity, publisher: '' };
+      const paths = [executable, join(dirname(first), 'wrong', runtime), join(dirname(first), 'unknown', runtime)];
+      compile(paths[1], wrong);
+      compile(paths[2], unknown);
+      const entries = paths.map(path => link ? join(link, relative(dirname(first), path)) : path);
+      const [own] = await startGroup(entries[0], { path: entries[1], metadata: wrong }, { path: entries[2], metadata: unknown });
+      if (link) {
+        // A host may resolve junctions before returning Win32_Process. Keep
+        // the spelling deterministic and verify the exact paths actually read.
+        entries.forEach((path, i) => expect(realpathSync(path)).toBe(realpathSync(paths[i])));
+        const rows = fixture.children.map(({ child }) => [child.pid, child.spawnfile]);
+        fixture.variables.ATG_LINKED_PATHS = JSON.stringify(Object.fromEntries(rows));
+        fixture.variables.ATG_LINKED_TRACE = join(fixture.directory, 'linked.txt');
+      }
+      const result = await discover(name, fixture.directory);
+      if (link) {
+        const read = readFileSync(fixture.variables.ATG_LINKED_TRACE, 'utf8').trim().split(/\r?\n/);
+        expect(read.sort()).toEqual([...entries].sort());
+      }
+      expect(result).toEqual({
+        matches: [{ name: expect.stringMatching(/\S/), appPath: realpathSync(first), running: true, ports: [own] }],
+        truncated: false,
+      });
+    }), 30_000,
+  );
 
   it('excludes a listener launched via a junction outside the verified installation', withFixture(async () => {
     const neighbor = join(scope().directory, 'Unregistered');

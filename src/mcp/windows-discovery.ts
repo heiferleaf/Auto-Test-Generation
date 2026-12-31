@@ -5,7 +5,8 @@ import { matchLocalApps, matchingProgramName, nameKey, type AppMatches, type Dis
 import { loadTargetCatalog } from './launch-target';
 import { REGISTRATION_READER } from './windows-registration';
 import { WINDOWS_ARGV } from './windows-argv';
-import { inspectWindows, installedExecutables } from './target-process';
+import { registrationRule, type RegistrationRule } from './installation-rule';
+import { inspectWindows, localExecutables } from './target-process';
 
 // Input crosses the process boundary as data. Never interpolate a user-supplied name into PowerShell.
 // Only return paths for this query. Command lines and window titles stay inside the helper.
@@ -16,11 +17,36 @@ function Name-Key([string] $value) {
   return (($value.Trim() -replace '\.exe$','') -replace '\s+','').ToLowerInvariant()
 }
 function Local-Path([string] $path) { return $path -match '^[a-z]:[\\/]' }
+# CIM can report the physical release directory even if the installer was
+# registered through a junction. Resolve only the ancestors of a verified file.
+function Physical-Parent([IO.FileInfo] $item) {
+  $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+  while ($seen.Add($item.FullName)) {
+    $candidate = $item
+    while ($candidate -and !($candidate.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+      if ($candidate -is [IO.FileInfo]) { $candidate = $candidate.Directory }
+      else { $candidate = $candidate.Parent }
+    }
+    if (!$candidate) { return $item.DirectoryName }
+    # Get-Item exposes Target on both Windows PowerShell and pwsh.
+    $dest = (Get-Item -Force -LiteralPath $candidate.FullName -ErrorAction Stop).Target | Select-Object -First 1
+    if (!$dest) { return $item.DirectoryName }
+    if (![IO.Path]::IsPathRooted($dest)) { $dest = [IO.Path]::Combine([IO.Path]::GetDirectoryName($candidate.FullName), $dest) }
+    if (!(Local-Path $dest)) { throw 'Unverified installation root' }
+    $item = [IO.FileInfo]::new($dest + $item.FullName.Substring($candidate.FullName.Length))
+  }
+  throw 'Unresolvable installation root'
+}
 $files = @{}
 $installDirs = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+$products = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 $rows = [Collections.Generic.List[object]]::new()
-function Add-File([string] $file, [string] $label, [bool] $registered = $false) {
-  if (!(Local-Path $file) -or $file -notmatch '\.exe$' -or $files.ContainsKey($file)) { return }
+function Add-File([string] $file, [string] $label, [bool] $registered = $false, [int] $ruleId = -1) {
+  if (!(Local-Path $file) -or $file -notmatch '\.exe$') { return }
+  if ($files.ContainsKey($file)) {
+    if ($ruleId -ge 0) { [void]$files[$file].rules.Add($ruleId) }
+    return
+  }
   # Missing registered files are stale. Access errors leave a known candidate unresolved.
   # PATH, in contrast, contains speculative paths for unrelated programs.
   if ($registered -or $label) {
@@ -30,23 +56,40 @@ function Add-File([string] $file, [string] $label, [bool] $registered = $false) 
     $item = Get-Item -LiteralPath $file -ErrorAction SilentlyContinue
   }
   if (!$item -or $item.PSIsContainer) { return }
-  $row = @{ appPath=$item.FullName; displayName=$label }
+  $row = @{ appPath=$item.FullName; displayName=$label; rules=[Collections.Generic.HashSet[int]]::new() }
   $version = $item.VersionInfo
   $row.productName = $version.ProductName
   $row.fileDescription = $version.FileDescription
   $row.publisher = $version.CompanyName
-  if ((Name-Key $version.ProductName) -eq $query.key -and $version.FileDescription -and $version.CompanyName) {
-    $dir = $item.DirectoryName
-    if ($dir -ne [IO.Path]::GetPathRoot($dir)) { [void]$installDirs.Add($dir) }
-  }
-  $files[$item.FullName] = $true
+  if ($ruleId -ge 0) { [void]$row.rules.Add($ruleId) }
+  $files[$item.FullName] = $row
   $rows.Add($row)
 }
-foreach ($file in $query.presets) { Add-File $file '' $true }
+$presets = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+foreach ($file in $query.presets) {
+  [void]$presets.Add($file)
+  Add-File $file '' $true
+}
 ${REGISTRATION_READER}
 foreach ($app in (Read-Installations)) {
-  if ((Name-Key $app.DisplayName) -ne $query.key) { continue }
   $dir = ([string] $app.InstallLocation).Trim().Trim('"')
+  if ($query.rules.Count) {
+    $title = (([string] $app.DisplayName).Trim() -replace '\s+', ' ').ToLowerInvariant()
+    for ($i = 0; $i -lt $query.rules.Count; $i++) {
+      $rule = $query.rules[$i]
+      if ($title -cnotmatch $rule.include -or ($rule.exclude -and $title -cmatch $rule.exclude)) { continue }
+      # A registered directory takes precedence over a possibly stale icon.
+      if ($dir) {
+        if (Local-Path $dir) {
+          foreach ($leaf in $rule.files) { Add-File ([IO.Path]::Combine($dir, $leaf)) '' $true $i }
+        }
+      } elseif ($app.DisplayIcon -match '^"?(.+?\.exe)(?:"|,|$)') {
+        $icon = $Matches[1]
+        if ($rule.files -contains [IO.Path]::GetFileName($icon)) { Add-File $icon '' $true $i }
+      }
+    }
+  }
+  if ((Name-Key $app.DisplayName) -ne $query.key) { continue }
   if ($dir) {
     if (Local-Path $dir) {
       try { $executables = Get-ChildItem -LiteralPath $dir -File -Filter '*.exe' -ErrorAction Stop }
@@ -84,7 +127,24 @@ foreach ($dir in $env:PATH.Split(';')) {
 $expected = @{}
 $expected[$query.key] = $true
 # Include files from matching installation records. Verify their product identity in the matcher.
-foreach ($file in $files.Keys) { $expected[(Name-Key ([IO.Path]::GetFileName($file)))] = $true }
+foreach ($row in $files.Values) {
+  # A later registration can identify a file already seen under its short name.
+  # Build the product index once, after all aliases have been collected.
+  $product = Name-Key $row.productName
+  if ($product -and ($product -eq $query.key -or $row.rules.Count -or $presets.Contains($row.appPath)) -and $row.fileDescription -and $row.publisher) {
+    [void]$products.Add($product)
+    $item = [IO.FileInfo]::new($row.appPath)
+    # Process paths may use either spelling. The matcher verifies the physical owner.
+    foreach ($dir in @($item.DirectoryName, (Physical-Parent $item))) {
+      if ($dir -and $dir -ne [IO.Path]::GetPathRoot($dir)) { [void]$installDirs.Add($dir) }
+    }
+  }
+  $expected[(Name-Key ([IO.Path]::GetFileName($row.appPath)))] = $true
+  # A registered link can point to another executable allowed by that very same rule.
+  foreach ($ruleId in $row.rules) {
+    foreach ($leaf in $query.rules[$ruleId].files) { $expected[(Name-Key $leaf)] = $true }
+  }
+}
 $parserLoaded = $false
 function In-ReleaseDirectory([string] $path) {
   if (!$installDirs.Count) { return $false }
@@ -142,7 +202,7 @@ foreach ($app in (Get-CimInstance Win32_Process -Property Name,ExecutablePath,Pr
     if (!$window -and !$declared.Count) { continue }
     try { $version = [Diagnostics.FileVersionInfo]::GetVersionInfo($path) }
     catch [IO.FileNotFoundException] { continue }
-    if ((Name-Key $version.ProductName) -ne $query.key) { continue }
+    if (!$products.Contains((Name-Key $version.ProductName))) { continue }
     $row.nestedMain = $true
     $row.hasMainWindow = $window
     $row.productName = $version.ProductName
@@ -158,29 +218,34 @@ foreach ($app in (Get-CimInstance Win32_Process -Property Name,ExecutablePath,Pr
 ConvertTo-Json -InputObject $rows.ToArray() -Depth 4 -Compress
 `;
 
-async function presetPaths(root: string, key: string): Promise<string[]> {
-  if (!existsSync(join(root, 'scripts', 'targets.json'))) return [];
+async function presetQuery(root: string, key: string) {
+  const rules: RegistrationRule[] = [];
+  if (!existsSync(join(root, 'scripts', 'targets.json'))) return { presets: [], rules };
   const paths = new Set<string>();
   for (const target of loadTargetCatalog(root)) {
     const platform = target.platforms?.win32;
     const names = platform?.discovery?.displayNames ?? [];
     if (![target.name, target.label, ...names].some(name => nameKey(name) === key)) continue;
     if (platform?.exe && platform.exe !== 'auto-detect' && existsSync(platform.exe)) paths.add(platform.exe);
-    for await (const candidate of installedExecutables(target)) paths.add(candidate);
+    for await (const candidate of localExecutables(target)) paths.add(candidate);
+    const rule = registrationRule(platform?.discovery);
+    if (rule) rules.push(rule);
   }
-  return [...paths];
+  return { presets: [...paths], rules };
 }
 
 export async function discoverWindowsApps(root: string, name: string): Promise<AppMatches> {
   if (process.platform !== 'win32') throw new Error('系统应用查询目前只支持 Windows，可直接连接已授权端口');
   const key = nameKey(name);
   try {
-    const presets = await presetPaths(root, key);
-    const knownPaths = new Set(presets.map(path => path.toLowerCase()));
-    const knownNames = new Set(presets.map(path => nameKey(basename(path))));
+    const query = await presetQuery(root, key);
     const stems = [...new Set([name.replace(/\.exe$/i, ''), key])];
-    const json = await inspectWindows(INVENTORY, { ATG_QUERY: JSON.stringify({ key, stems, presets }) });
-    const candidates = JSON.parse(json) as (DiscoveryInventory[number] & { pid?: number; port?: number })[];
+    const json = await inspectWindows(INVENTORY, { ATG_QUERY: JSON.stringify({ key, stems, ...query }) });
+    type Entry = DiscoveryInventory[number] & { pid?: number; port?: number; rules?: number[] };
+    const candidates = JSON.parse(json) as Entry[];
+    const local = new Set(query.presets.map(path => path.toLowerCase()));
+    const allowed = query.rules.map(rule => new Set(rule.files.map(file => file.toLowerCase())));
+    const knownNames = new Set(query.presets.map(file => nameKey(basename(file))));
     // Read the OS listener table once. Never connect to a candidate or trust another process's port.
     const listening = new Set<string>();
     if (candidates.some(candidate => candidate.port)) {
@@ -190,6 +255,7 @@ export async function discoverWindowsApps(root: string, name: string): Promise<A
       }
     }
     const inventory: DiscoveryInventory = [];
+    const registered = new Map<string, string>();
     for (const item of candidates) {
       let realPath: string | undefined;
       if (item.appPath) {
@@ -201,7 +267,7 @@ export async function discoverWindowsApps(root: string, name: string): Promise<A
           // inspect is not evidence that another installation is the only one.
           const code = (error as NodeJS.ErrnoException).code;
           if (!item.running && code !== 'ENOENT' && code !== 'ENOTDIR' &&
-              (knownPaths.has(item.appPath.toLowerCase()) || matchingProgramName(key, item))) throw error;
+              (item.rules?.length || local.has(item.appPath.toLowerCase()) || matchingProgramName(key, item))) throw error;
         }
       }
       if (!realPath) {
@@ -213,9 +279,19 @@ export async function discoverWindowsApps(root: string, name: string): Promise<A
         }
         continue;
       }
-      const aliases = knownPaths.has(realPath.toLowerCase()) ? [name] : [];
+      const pathKey = item.appPath.toLowerCase();
+      const realKey = realPath.toLowerCase();
+      // Registration rows precede process rows. Trust a renamed link only when
+      // a single matched catalog entry accepts both names, as during launch.
+      if (!item.running && item.rules?.some(i =>
+        allowed[i]?.has(basename(item.appPath).toLowerCase()) && allowed[i].has(basename(realPath).toLowerCase()))) {
+        registered.set(pathKey, realKey);
+        knownNames.add(nameKey(basename(item.appPath)));
+      }
+      const verified = registered.get(pathKey) === realKey;
+      const aliases = verified || local.has(realKey) ? [name] : [];
       const ports = item.port && listening.has(item.pid + ':' + item.port) ? [item.port] : [];
-      inventory.push({ ...item, realPath, aliases, ports });
+      inventory.push({ ...item, appPath: verified ? realPath : item.appPath, realPath, aliases, ports });
     }
     return matchLocalApps(name, inventory);
   } catch {

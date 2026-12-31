@@ -7,10 +7,10 @@ import { basename, join, dirname } from 'node:path';
 import { promisify } from 'node:util';
 import { sendBrowserCommand, chooseFreePort, listeningProcesses, localBrowserEndpoint, ownedBrowserEndpoint, spawnTargetProcess, waitForTargetReady } from '../cdp/launch-process';
 import { REGISTRATION_READER } from './windows-registration';
+import { programFiles, registrationFilter, registrationRule } from './installation-rule';
 import { adoptLaunchedBrowser, type AdoptedBrowser } from './launcher-handoff';
 export { browserCommand, chooseFreePort, pidsListeningOnPort, waitForTargetReady } from '../cdp/launch-process';
 import type { TargetSpec } from './launch-target';
-
 const exec = promisify(execFile);
 export type TargetRuntime = {
   resolveExecutable(spec: TargetSpec): Promise<string>;
@@ -56,18 +56,22 @@ export async function resolveInstalledExecutable(spec: TargetSpec): Promise<stri
   throw new Error(`未找到 ${spec.label}；可用 ${spec.name.toUpperCase()}_EXE 指定安装路径`);
 }
 
-/** Launch uses the first match. Read-only discovery must retain every installation. */
-export async function* installedExecutables(spec: TargetSpec): AsyncGenerator<string> {
-  const discovery = spec.platforms?.win32?.discovery;
-  if (!discovery?.paths.length) return;
-  // Implicit candidates must match both before and after resolving links.
-  const files = [...new Set(discovery.paths.map(path => basename(path)))];
+// Implicit candidates must match both before and after resolving links.
+function checkProgram(files: string[]) {
   const allowed = new Set(files.map(file => file.toLowerCase()));
-  const discovered = (file: string | undefined) => {
+  return (file: string | undefined) => {
     if (!file || !allowed.has(basename(file).toLowerCase())) return;
     const resolved = validExecutable(file);
     if (resolved && allowed.has(basename(resolved).toLowerCase())) return resolved;
   };
+}
+
+/** Filesystem and PATH only. Discovery supplies registration candidates in its single inventory. */
+export async function* localExecutables(spec: TargetSpec): AsyncGenerator<string> {
+  const discovery = spec.platforms?.win32?.discovery;
+  if (!discovery?.paths.length) return;
+  const files = programFiles(discovery);
+  const discovered = checkProgram(files);
   const local = process.env.LOCALAPPDATA;
   const roots = [local && join(local, 'Programs'), process.env.ProgramFiles, process.env['ProgramFiles(x86)']];
   if (discovery.localAppData) roots.push(local);
@@ -90,12 +94,19 @@ export async function* installedExecutables(spec: TargetSpec): AsyncGenerator<st
       }
     }
   }
-  if (!discovery.displayNames?.length) return;
-  // Read installation metadata to support non-default drives without a previous user's absolute path.
+}
+
+/** Launch can stop at the first valid local executable without querying the registry. */
+async function* installedExecutables(spec: TargetSpec): AsyncGenerator<string> {
+  yield* localExecutables(spec);
+  const rule = registrationRule(spec.platforms?.win32?.discovery);
+  if (!rule) return;
+  const { files } = rule;
+  const discovered = checkProgram(files);
   const raw = await inspectWindows(REGISTRATION_READER + 'ConvertTo-Json -Compress -InputObject @(Read-Installations)');
   const parsed = raw ? JSON.parse(raw) : [];
   const installed = (Array.isArray(parsed) ? parsed : [parsed]) as { DisplayName?: string; DisplayIcon?: string; InstallLocation?: string }[];
-  const accepts = installationNameFilter(discovery.displayNames, discovery.excludeDisplayNames);
+  const accepts = registrationFilter(rule);
   for (const app of installed) {
     if (!accepts(app?.DisplayName)) continue;
     // A stale icon can point to a same-named executable from a different installation.
@@ -112,18 +123,6 @@ export async function* installedExecutables(spec: TargetSpec): AsyncGenerator<st
   }
 }
 
-// Literal aliases allow punctuation in product names without interpreting it as a pattern.
-function installationNameFilter(include: string[], exclude: string[] = []) {
-  const normalize = (s: string) => s.trim().replace(/\s+/g, ' ').toLowerCase();
-  const allowed = include.map(normalize).filter(Boolean);
-  const blocked = exclude.map(normalize).filter(Boolean);
-  return (displayName?: string) => {
-    const name = normalize(displayName ?? '');
-    const matches = (alias: string) => name === alias ||
-      (name.startsWith(alias) && /[ (-]/.test(name.charAt(alias.length)));
-    return allowed.some(matches) && !blocked.some(matches);
-  };
-}
 
 function hasExited(child: ChildProcess): boolean {
   return child.exitCode !== null || child.signalCode !== null;

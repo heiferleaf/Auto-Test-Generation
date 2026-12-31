@@ -71,11 +71,11 @@ export function matchingProgramName(key: string, item: Candidate): string | unde
   if (same(item.displayName) && (same(item.productName) || same(item.fileDescription))) return item.displayName;
 }
 
-function productIdentity(key: string, candidate: Candidate): string | undefined {
-  if (!candidate.productName || nameKey(candidate.productName) !== key) return;
+function productIdentity(candidate: Candidate): string | undefined {
+  const product = candidate.productName && nameKey(candidate.productName);
   const publisher = candidate.publisher?.trim().toLowerCase();
   const description = candidate.fileDescription?.trim().toLowerCase();
-  if (publisher && description) return JSON.stringify([publisher, description]);
+  if (product && publisher && description) return JSON.stringify([product, publisher, description]);
 }
 
 // Index only verified entries. Do not scan installation directories for other executables.
@@ -85,7 +85,10 @@ class Installations {
   constructor(private readonly key: string) {}
 
   add(entry: Candidate, match: AppMatch): void {
-    const identity = productIdentity(this.key, entry);
+    // A verified catalog alias identifies the launcher only. A release process
+    // must still have exactly the same product, publisher and description.
+    if (nameKey(entry.productName ?? '') !== this.key && !entry.aliases?.some(alias => nameKey(alias) === this.key)) return;
+    const identity = productIdentity(entry);
     if (!identity) return;
     const dir = win32.dirname(match.appPath).toLowerCase();
     if (dir === win32.parse(dir).root) return;
@@ -96,8 +99,9 @@ class Installations {
 
   owner(process: Candidate): AppMatch | undefined {
     if (!process.nestedMain || (!process.hasMainWindow && !process.ports?.length)) return;
-    if (isAuxiliary(this.key, process.realPath)) return;
-    const identity = productIdentity(this.key, process);
+    if (isAuxiliary(this.key, process.realPath) ||
+        (process.productName && isAuxiliary(nameKey(process.productName), process.realPath))) return;
+    const identity = productIdentity(process);
     if (!identity) return;
     // Recheck resolved paths. A lexical prefix or a junction outside the installation is insufficient.
     let dir = win32.dirname(process.realPath).toLowerCase();
