@@ -2,7 +2,7 @@
 // 设计依据：docs/design/design.md §5；错误需带明确错误码，不静默崩溃（§8-5）。
 
 import { PickBinding, pickOwner, PICK_READY_MS } from './pick-binding';
-import { actionReceipt } from './action-outcome';
+import { actionReceipt, pageWriteReceipt } from './action-outcome';
 import type { ChildProcess } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
@@ -546,7 +546,7 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
     const check = currentStepResources<ActionSubject>(this)?.verifySubject;
     // A pinned operation still has a read-only context lookup before it can send the write.
     if (check) return check(entry.target, source);
-    if (entry.target instanceof WebviewCdpTarget) return entry.target.evaluateAction<void>(source);
+    if (entry.target.evaluateAction) return entry.target.evaluateAction<void>(source);
     await actionReceipt(entry.target.evaluate(source));
   }
 
@@ -612,7 +612,7 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
     const entry = this.operationEntry();
     const source = await bindGuestOperation(entry, `(() => (${code}))()`);
     if (intent !== 'action') return entry.target.evaluate(source);
-    return entry.target instanceof WebviewCdpTarget
+    return entry.target.evaluateAction
       ? entry.target.evaluateAction(source)
       : actionReceipt(entry.target.evaluate(source));
   }
@@ -1236,9 +1236,11 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
     const document = pinned ?? capturedContext;
     const attempt = strict && document ? currentStepResources<ActionSubject>(this) : undefined;
     const guestClick = isClick && capturedContext ? currentStepResources<ActionSubject>(this) : undefined;
-    const bound = (source: string, use: 'subject' | 'action' = 'subject') => guest && capturedContext
-      ? guest.evaluateInDocument(capturedContext, source, use)
-      : pinned!.evaluate(source, true);
+    const bound = (source: string, use: 'subject' | 'action' = 'subject') => {
+      if (guest && capturedContext) return guest.evaluateInDocument(capturedContext, source, use);
+      const reply = pinned!.evaluate(source, true);
+      return use === 'action' ? pageWriteReceipt(reply) : reply;
+    };
     let retained = false;
     return this.screenshots.run(async () => {
       // An older request can be waiting for another screenshot while this Frame navigates.

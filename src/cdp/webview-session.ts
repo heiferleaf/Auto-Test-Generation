@@ -8,7 +8,7 @@ import { beforeRead, releaseObservation } from '../util/observation';
 // 依据：docs/design/m2-webview-cdp.md §3。
 
 import { randomUUID } from 'node:crypto';
-import { actionReceipt, MissingReplyError, UnconfirmedActionError } from './action-outcome';
+import { actionReceipt, MissingReplyError, pageWriteReceipt, UnconfirmedActionError } from './action-outcome';
 import WebSocket from 'ws';
 import type { TargetType } from './targets';
 import type { SerializedNode } from './contracts';
@@ -107,6 +107,8 @@ export interface CdpTarget {
   pickContexts?(): Promise<number[]>;
   /** 在目标作用域内求值；webview 默认转发到内层 UI context。 */
   evaluate<T = unknown>(expr: string, ctxId?: number): Promise<T>;
+  /** The target knows where preparation ends and the write starts. */
+  evaluateAction?<T = unknown>(expr: string): Promise<T>;
   readExpression?(source: string): Promise<boolean>;
   snapshot(): Promise<SerializedNode[]>;
   /**
@@ -919,6 +921,10 @@ export class PlaywrightPageTarget implements CdpTarget {
     return this.page.evaluate(asPlaywrightExpression(expr)) as Promise<T>;
   }
 
+  evaluateAction<T = unknown>(expr: string): Promise<T> {
+    return pageWriteReceipt(this.evaluate<T>(expr));
+  }
+
   async snapshot(): Promise<SerializedNode[]> {
     return this.evaluate<SerializedNode[]>(SNAPSHOT_COLLECT);
   }
@@ -991,6 +997,10 @@ export class PlaywrightFrameTarget implements CdpTarget {
 
   async evaluate<T = unknown>(expr: string, _ctxId?: number): Promise<T> {
     return this.inDocument(world => world.evaluate(asPlaywrightExpression(expr)) as Promise<T>);
+  }
+
+  evaluateAction<T = unknown>(expr: string): Promise<T> {
+    return this.inDocument(world => pageWriteReceipt(world.evaluate(asPlaywrightExpression(expr)) as Promise<T>));
   }
 
   async snapshot(): Promise<SerializedNode[]> {

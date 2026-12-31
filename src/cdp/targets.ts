@@ -4,7 +4,7 @@
 import { randomUUID } from 'node:crypto';
 import { MODAL_BLOCKED, MODAL_SCOPE_SOURCE } from './modal-scope';
 import { EDITING_HOST_SOURCE, type editingHost } from './editing-host';
-import { ClickTargetError, UnconfirmedActionError } from './action-outcome';
+import { ClickTargetError, pageWriteFailure, UnconfirmedActionError } from './action-outcome';
 import type { Browser, CDPSession, Frame, Locator as PwLocator, Mouse, Page } from 'playwright';
 import type { WebSocket as WsType } from 'ws';
 import type { Locator } from '../types/step';
@@ -789,6 +789,7 @@ export async function fillOnPage(page: Page | Frame, loc: Locator, value: string
     const ownerRequired = chosen.renderedOwner === true;
     const keyboard = 'keyboard' in page ? page.keyboard : page.page().keyboard;
     let phase = '聚焦准备';
+    let dispatched = false;
     try {
       const source = editContextSelectionSource(l, value, ownerRequired, checkFillEditContext.toString());
       const selection = await reference.evaluateHandle((ref, { source, state }) =>
@@ -806,6 +807,7 @@ export async function fillOnPage(page: Page | Frame, loc: Locator, value: string
       try {
         await chosen.candidate.evaluateAll((nodes, pinned) => pinned.verify(nodes, false), selection);
         phase = '文本派发';
+        dispatched = true;
         if (value === '') await keyboard.press('Backspace');
         else await keyboard.insertText(value);
       } catch (error) {
@@ -815,9 +817,13 @@ export async function fillOnPage(page: Page | Frame, loc: Locator, value: string
       await release();
       phase = '派发后身份确认';
       if (!(await reference.evaluate(checkFillEditContext, { ownerRequired, identityOnly: true }))) {
-        throw new Error('原宿主、EditContext 或编辑区域已失效，执行结果未确认');
+        throw new UnconfirmedActionError('FILL: 派发后身份确认失败，原宿主、EditContext 或编辑区域已失效，执行结果未确认，请勿自动重试');
       }
     } catch (error) {
+      if (dispatched) {
+        const outcome = pageWriteFailure(error, `FILL: ${phase}，编辑`);
+        if (outcome instanceof UnconfirmedActionError) throw outcome;
+      }
       throw new Error(`FILL: ${phase}失败，未重试: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
     }
   } finally {

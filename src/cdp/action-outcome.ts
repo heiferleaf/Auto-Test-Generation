@@ -12,6 +12,26 @@ export class ClickTargetError extends Error {
 /** A transport timeout or disconnect after send says nothing about the renderer's result. */
 export class MissingReplyError extends Error {}
 
+/** Playwright exposes transport loss as a command error. Classify only a dispatched
+ * write or its receipt, never a locator read, setup, or a renderer's explicit refusal. */
+export function pageWriteFailure(cause: unknown, action = '操作'): unknown {
+  if (!(cause instanceof Error) || cause instanceof UnconfirmedActionError) return cause;
+  const [reason] = cause.message.split(/\r?\n/, 1);
+  const lost = /^(?:[\w.]+: )?(?:Protocol error \([^)]+\): )?(?:Target page, context or browser has been closed|Target closed|Target crashed|Connection closed|Browser disconnected|Execution context was destroyed|Frame was detached|Cannot find context with specified id)\b/i;
+  // Playwright can time out on either side of the input event. Once a write
+  // command was sent, the absence of its receipt is not evidence of rejection.
+  if (cause.name !== 'TargetClosedError' && cause.name !== 'TimeoutError' && !lost.test(reason)) return cause;
+  return new UnconfirmedActionError(`${action}结果未确认，请勿自动重试（${reason}）`, { cause });
+}
+
+export async function pageWriteReceipt<T>(pending: Promise<T>): Promise<T> {
+  try {
+    return await pending;
+  } catch (error) {
+    throw pageWriteFailure(error);
+  }
+}
+
 export async function actionReceipt<T>(pending: Promise<T>): Promise<T> {
   try {
     return await pending;

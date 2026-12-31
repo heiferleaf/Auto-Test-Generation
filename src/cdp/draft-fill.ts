@@ -5,7 +5,7 @@ import { DISCLOSURE_SUMMARY_SOURCE } from './click-handler';
 import { cssCandidatesSource, ELEMENT_NAME_SOURCE, elementOperationSource, namedSubjects, visibleSubjectSource } from './dom-query';
 import { MODAL_SCOPE_SOURCE } from './modal-scope';
 import { DRAFT_READBACK } from './draft-readback';
-import { UnconfirmedActionError } from './action-outcome';
+import { pageWriteFailure } from './action-outcome';
 
 type DraftStatus = 'applied' | 'declined' | 'pending';
 type DraftEdit = { status(): DraftStatus; release(): void };
@@ -249,15 +249,6 @@ export function editContextSelectionSource(identity: Locator, value: string, own
   }`;
 }
 
-// Playwright reports a lost CDP connection as a closed target. Restrict this
-// classification to the write and its receipt, never to a failed locator read.
-function editFailure(cause: unknown): unknown {
-  if (!(cause instanceof Error)) return cause;
-  const [reason] = cause.message.split(/\r?\n/, 1);
-  if (!/(?:Target page, context or browser has been closed|Target closed|Connection closed|Browser disconnected)/i.test(reason)) return cause;
-  return new UnconfirmedActionError(`FILL: 连接已断开，编辑结果未确认，请勿自动重试（${reason}）`, { cause });
-}
-
 /** Pin the resolved control through focus and beforeinput. A focus handler can open a dialog. */
 export async function fillPinnedField(
   editor: ElementHandle<HTMLElement>, value: string, verifySelection: (() => Promise<void>) | undefined, selection: FieldSelection,
@@ -290,7 +281,7 @@ export async function fillPinnedField(
     }
     await finish.evaluate(release => release());
   } catch (error) {
-    throw dispatched ? editFailure(error) : error;
+    throw dispatched ? pageWriteFailure(error, 'FILL: 编辑') : error;
   } finally { await finish.dispose().catch(() => undefined); }
 }
 
@@ -407,7 +398,7 @@ export async function fillPinnedDraft(
       status = await observation.evaluate(edit => edit.status());
     }
   } catch (error) {
-    throw dispatched ? editFailure(error) : error;
+    throw dispatched ? pageWriteFailure(error, 'FILL: 编辑') : error;
   } finally {
     await observation.dispose().catch(() => undefined);
   }

@@ -207,6 +207,10 @@ export class KernelSession {
     const target = confirmed ? confirmed.target : step?.target;
     const id = exactId(target);
     const scene: NonNullable<SharedRun['failure']> = { stepId, target: id };
+    if (confirmed?.phase === 'action-acknowledgement') {
+      scene.error = '操作结果未确认，界面可能已改变。请先核对实际结果，不要自动重试。';
+      return scene;
+    }
     if (confirmed?.phase === 'observation-timeout') {
       scene.error = '等待期间界面未及时响应，未采集截图或高亮区域';
       return scene;
