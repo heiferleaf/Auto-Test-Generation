@@ -2,6 +2,7 @@ import { validTextLocator, type Locator } from '../types/step';
 import type { SelectOptions } from './contracts';
 import { elementOperationSource } from './dom-query';
 import { OPTION_POINTS, OPTION_ROWS } from './option-observation';
+import { REQUIRE_EXPOSED_SOURCE } from './region-hit';
 
 // Resolve native properties without invoking instance accessors installed by
 // the host application. Reading a list must never dispatch a selection.
@@ -148,6 +149,7 @@ export function nativeSelectSource(locator: Locator, option: string, options?: S
     if (rowSize(row) > ${OPTION_POINTS}) throw new Error('SELECT: 单个选项超过 ${OPTION_POINTS} 个码点，不能选择');
     const selected = match.item;
     const initialValue = row.value;
+    (${REQUIRE_EXPOSED_SOURCE})(el, 'SELECT');
     const setter = Object.getOwnPropertyDescriptor(el.ownerDocument.defaultView.HTMLSelectElement.prototype, 'selectedIndex').set;
     setter.call(el, optionIndex(selected));
     el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));

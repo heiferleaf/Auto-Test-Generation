@@ -1,6 +1,17 @@
 import type { Locator } from '../types/step';
 import { REQUIRE_VISIBLE_FRAME_HOSTS } from './frame-hit-point';
+import { REQUIRE_EXPOSED_SOURCE } from './region-hit';
 import { elementOperationSource } from './dom-query';
+
+/** Reject invalid data before dispatch. HTML color values are returned in lower case. */
+export const NATIVE_INPUT_VALUE_SOURCE = `(el, value) => {
+  if (el.localName !== 'input' || !/^(color|date|datetime-local|month|range|time|week)$/.test(el.type)) return null;
+  const next = el.type === 'color' ? value.trim().toLowerCase() : value.trim();
+  const probe = el.cloneNode(false);
+  probe.value = next;
+  if (probe.value !== next) throw new Error('FILL: 值不符合当前输入控件的格式');
+  return next;
+}`;
 
 /** Keep the edit inside the selected renderer even when another WebContents owns keyboard input. */
 export function nativeFillSource(locator: Locator, value: string): string {
@@ -11,7 +22,8 @@ export function nativeFillSource(locator: Locator, value: string): string {
     const resolve = () => ${lookup};
     const { el, visibleOf, nameOf } = resolve();
     if (!el || !visibleOf(el)) throw new Error('FILL: 未找到可见的编辑控件');
-    const value = ${JSON.stringify(value)};
+    const requested = ${JSON.stringify(value)};
+    const value = (${NATIVE_INPUT_VALUE_SOURCE})(el, requested) ?? requested;
     const doc = el.ownerDocument;
     // A form moved into another document retains the prototypes of its original window.
     const input = el.localName === 'input';
@@ -19,9 +31,11 @@ export function nativeFillSource(locator: Locator, value: string): string {
     const form = field ? el.form : null;
     const identity = () => JSON.stringify([el.type, el.getAttribute('name'), el.getAttribute('data-testid'), nameOf(el) || el.placeholder]);
     const original = identity();
+    const requireExposed = ${REQUIRE_EXPOSED_SOURCE};
     const editable = () => {
       ${REQUIRE_VISIBLE_FRAME_HOSTS}
       if (!el.isConnected || !visibleOf(el) || el.editContext || el.matches(':disabled') || el.readOnly) return false;
+      requireExposed(el, 'FILL');
       for (let parent = el; parent; parent = parent.parentElement || parent.getRootNode().host) {
         if (parent.matches('[aria-disabled="true" i],[aria-readonly="true" i]')) return false;
       }

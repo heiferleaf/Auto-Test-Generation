@@ -4,6 +4,8 @@ import type { Locator } from '../types/step';
 import { DISCLOSURE_SUMMARY_SOURCE } from './click-handler';
 import { cssCandidatesSource, ELEMENT_NAME_SOURCE, elementOperationSource, namedSubjects, visibleSubjectSource } from './dom-query';
 import { MODAL_SCOPE_SOURCE } from './modal-scope';
+import { REQUIRE_EXPOSED_SOURCE } from './region-hit';
+import { NATIVE_INPUT_VALUE_SOURCE } from './native-fill';
 import { DRAFT_READBACK } from './draft-readback';
 import { pageWriteFailure } from './action-outcome';
 
@@ -77,6 +79,7 @@ function fieldSelectionSource(identity: Locator): string {
 }
 
 const EDITOR_STATE = String.raw`
+    const requireExposed = ${REQUIRE_EXPOSED_SOURCE};
     const drawn = node => {
       const box = node.getBoundingClientRect();
       if (!box.width || !box.height || node.checkVisibility?.({ checkOpacity: true, checkVisibilityCSS: true }) === false) return false;
@@ -108,6 +111,7 @@ const FOCUS_EDITOR = String.raw`
     const visible = drawn;
     const editable = () => {
       if (!el.isConnected || el.ownerDocument !== doc || el.editContext || !visible(el) || !frameVisible()) return false;
+      requireExposed(el, 'FILL');
       if (field && (el.form !== originalForm || el.getAttribute('name') !== originalFieldName)) return false;
       if (field ? el.matches(':disabled') || el.readOnly || el.type !== originalType
           : !el.isContentEditable || el.parentElement?.isContentEditable) return false;
@@ -216,10 +220,14 @@ export function editContextSelectionSource(identity: Locator, value: string, own
     const options = { ownerRequired: ${ownerRequired} };
     if (!valid(reference, options)) throw new Error('原宿主或编辑区域已失效');
     ${EDITOR_STATE}
+    // A zero-width EditContext receives text on behalf of its visible editor.
+    const region = options.ownerRequired ? reference.owner : el;
+    requireExposed(region, 'FILL');
     const visible = node => drawn(node) || valid(node, { ownerRequired: true, zeroWidthOnly: true });
     ${fieldSelectionSource(identity)}
     const verify = nodes => {
       scope(reference.document).require(el);
+      requireExposed(region, 'FILL');
       if (!focused() || !frameVisible() || !valid(reference, options) || el.getAttribute('name') !== originalFieldName ||
           el.getAttribute('data-testid') !== originalId || !sameSelection(nodes)) {
         throw new Error('原宿主、EditContext、编辑区域或定位对象已变化');
@@ -258,28 +266,48 @@ export async function fillPinnedField(
     ${fieldSelectionSource(selection.identity)}
     ${FOCUS_EDITOR}
     ${TRUSTED_EDIT_GUARD}
-    return () => {
-      releaseGuard();
-      if (misdirected || (lostFocus && !receivedInput)) {
-        scope(el.ownerDocument).require(el);
-        if (selectionError) throw selectionError;
-        throw new Error('FILL: 焦点或编辑对象已变化，未重试');
+    return {
+      // These native controls have no trusted beforeinput. Recheck and
+      // apply the value in one renderer turn after asynchronous focus work.
+      commitNative() {
+        const next = (${NATIVE_INPUT_VALUE_SOURCE})(el, value);
+        if (next === null) return false;
+        scope(doc).require(el);
+        if (lostFocus || !focused() || !stillSelected()) {
+          throw selectionError || new Error('FILL: 焦点或编辑对象已变化，未填入');
+        }
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, next);
+        // Application listeners may move focus to the next field on success.
+        receivedInput = true;
+        el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        if (el.isConnected && el.value !== next) throw new Error('FILL: 输入已派发，目标实际值不符，未重试');
+        return true;
+      },
+      release() {
+        releaseGuard();
+        if (misdirected || (lostFocus && !receivedInput)) {
+          scope(el.ownerDocument).require(el);
+          if (selectionError) throw selectionError;
+          throw new Error('FILL: 焦点或编辑对象已变化，未重试');
+        }
       }
     };
   }`;
-  const finish = await editor.evaluateHandle((node, { source, state }) => (0, eval)(source)(node, state) as () => void,
+  type PreparedEdit = { commitNative(): boolean; release(): void };
+  const finish = await editor.evaluateHandle((node, { source, state }) => (0, eval)(source)(node, state) as PreparedEdit,
     { source: prepare, state: selection.subject });
   let dispatched = false;
   try {
     try {
       await verifySelection?.();
       dispatched = true;
-      await editor.fill(value, { timeout: 1500 });
+      if (!await finish.evaluate(edit => edit.commitNative())) await editor.fill(value, { timeout: 1500 });
     } catch (error) {
-      await finish.evaluate(release => release()).catch(() => undefined);
+      await finish.evaluate(edit => edit.release()).catch(() => undefined);
       throw error;
     }
-    await finish.evaluate(release => release());
+    await finish.evaluate(edit => edit.release());
   } catch (error) {
     throw dispatched ? pageWriteFailure(error, 'FILL: 编辑') : error;
   } finally { await finish.dispose().catch(() => undefined); }

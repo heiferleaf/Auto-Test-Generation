@@ -834,7 +834,7 @@ export class WebviewCdpTarget implements CdpTarget {
   }
 
   async selectFile(locator: Locator, files: readonly string[], scope?: GuestScope, original?: GuestScreenshotDocument): Promise<void> {
-    const { expression: lookup, paths } = prepareFileSelection(locator, files);
+    const { expression: lookup, paths, confirm } = prepareFileSelection(locator, files);
     const expression = scope?.bind(lookup) ?? lookup;
     const world = await this.resolveWorld();
     const objectGroup = 'atg-file-' + randomUUID();
@@ -847,7 +847,14 @@ export class WebviewCdpTarget implements CdpTarget {
       }` : expression;
       const { objectId } = await this.retainLookup(world, objectGroup, source, original);
       if (!objectId) throw new Error('SELECT_FILE: 无法保留文件输入控件');
-      if (scope) await scope.verify();
+      if (scope) {
+        await scope.verify();
+        this.liveRealm(world);
+        rendererResult(await this.session.send('Runtime.callFunctionOn', {
+          objectId, objectGroup, returnByValue: true,
+          functionDeclaration: `function () { (${confirm})(this); }`,
+        }));
+      }
       this.liveRealm(world);
       await dispatchFileSelection(async () => {
         const reply = await this.session.send('DOM.setFileInputFiles', { objectId, files: paths });
