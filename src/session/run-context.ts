@@ -6,6 +6,7 @@ import { acquireActivity, assertIdle } from './activity';
 
 /** Concrete adapters provide actual target references; none of these references crosses JSON. */
 type RunTargets = {
+  connection?: object;
   defaultTarget(): object;
   resolveTarget(id: string): object;
   resolveFrame?(ref: FrameTarget): Promise<object>;
@@ -176,6 +177,11 @@ export async function withStepTarget<T>(
 /** Hover, focus or an asynchronous reply can change the record without replacing its controls. */
 export function stepTargetVerifier(owner: object): (() => Promise<void>) | undefined {
   return operationOf(owner)?.verifyTarget;
+}
+
+/** Reconnecting creates a new transport. Replies from the old one cannot reserve its slots. */
+export function runConnection(owner: object): object {
+  return operationOf(owner)?.root.targets?.connection ?? owner;
 }
 
 /** Adapter methods read this request's reference instead of the observation cursor. */

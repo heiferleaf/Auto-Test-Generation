@@ -5,6 +5,7 @@ import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { PlaywrightCdpAdapter } from '../src/cdp/adapter';
 import { runCli } from '../src/cli';
 import type { Script, Step } from '../src/types/step';
+import { pollObservation } from '../src/util/observation';
 import { ContextFixture, gate } from './helpers/independent-default-operation-context';
 import { independentDom } from './helpers/independent-dom';
 import { independentFrameRealm, type FrameTransport } from './helpers/independent-frame-realm';
@@ -267,5 +268,58 @@ it('等待中的视觉取图排在已有截图之后，到期后即使前一张�
   expect(await existing.result()).toEqual(previous);
   expect(f.captures()).toBe(1);
   expect(f.judge).not.toHaveBeenCalled();
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it('无框运行配图超时后不重复请求同一页，底层回复后才能再拍新图', async () => {
+  const f = new ContextFixture();
+  const held = gate();
+  onTestFinished(async () => {
+    held.release();
+    try { if (vi.isFakeTimers()) await tick(10_001); }
+    finally {
+      vi.useRealTimers();
+      try { await f.stop(); }
+      finally { vi.restoreAllMocks(); vi.unstubAllGlobals(); }
+    }
+  });
+  // The trace records dispatch before the gate. Only an actual reply reaches
+  // pageScreenshot, so an expired caller cannot impersonate camera recovery.
+  const replies = vi.fn(() => current).mockReturnValueOnce(previous);
+  await f.start({ pageScreenshot: replies });
+  f.captureGate = held;
+  const dispatched = () => f.trace.filter(e => e.object === 'A' && e.operation === 'screenshot').length;
+  const frame = () => {
+    let png: Buffer | undefined;
+    return observe(pollObservation(5000, async () => {
+      png = await f.adapter.captureRunScene({ target: 'A' });
+      return { passed: true };
+    }, () => new Error('运行配图超时')).then(() => png));
+  };
+  clock();
+  const first = frame();
+  await tick(4999);
+  first.pending();
+  expect(dispatched()).toBe(1);
+  await tick(1);
+  await expect(first.result()).rejects.toThrow(/超时|时限|期限|time.?out|timed out|deadline/i);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const repeated = frame();
+    await tick(5000);
+    await expect(repeated.result()).rejects.toThrow(
+      /超时|时限|期限|等待|未结束|未完成|未返回|未回复|仍在|忙|timeout|timed out|deadline|pending|busy|in flight/i,
+    );
+    expect(dispatched()).toBe(1);
+    expect(replies).not.toHaveBeenCalled();
+  }
+  held.release();
+  await tick(10_001);
+  expect(dispatched()).toBe(1);
+  expect(replies).toHaveBeenCalledOnce();
+  const restored = frame();
+  await tick(500);
+  expect(await restored.result()).toEqual(current);
+  expect(dispatched()).toBe(2);
+  expect(replies).toHaveBeenCalledTimes(2);
   expect(vi.getTimerCount()).toBe(0);
 });

@@ -155,6 +155,7 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
         return entry;
       };
       return {
+        connection: browser,
         validate: () => {
           if (this.browser !== browser || this.connectionGeneration !== generation) {
             throw new CdpError('CDP_RUN_CONNECTION_CHANGED', '运行期间连接已改变，不能继续操作旧界面');
@@ -1245,6 +1246,9 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
     }
     // Pin before queuing. A replacement with the same URL and controls must
     // receive neither this request's drawing nor its cleanup.
+    // Resolve step resources before pinning. A timed-out run must never
+    // strand a late document handle outside the queue's release path.
+    const resources = (strict || (isClick && guest)) ? currentStepResources<ActionSubject & ClickAttempt>(this) : undefined;
     const capturedContext = await guest?.pinScreenshotDocument();
     const pinned = page && (entry.target instanceof PlaywrightPageTarget || entry.target instanceof PlaywrightFrameTarget)
       ? await pinScreenshotDocument(entry.frame ?? page) : undefined;
@@ -1252,8 +1256,8 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
       ? guest.evaluateInDocument<T>(capturedContext, source)
       : pinned ? pinned.evaluate<T>(source) : entry.target.evaluate<T>(source);
     const document = pinned ?? capturedContext;
-    const attempt = strict && document ? currentStepResources<ActionSubject>(this) : undefined;
-    const guestClick = isClick && capturedContext ? currentStepResources<ActionSubject & ClickAttempt>(this) : undefined;
+    const attempt = strict && document ? resources : undefined;
+    const guestClick = isClick && capturedContext ? resources : undefined;
     const bound = (source: string, use: 'subject' | 'action' = 'subject') => {
       if (guest && capturedContext) return guest.evaluateInDocument(capturedContext, source, use);
       const reply = pinned!.evaluate(source, true);
@@ -1363,7 +1367,9 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
           await clear.catch(() => undefined);
         }
       }
-    }, !o.highlight && !o.savePath).finally(() => retained ? undefined : document?.release());
+    // Independent read-only assertions can abandon a plain screenshot. A session
+    // photo keeps its slot until the actual capture finishes, even without a frame.
+    }, purpose === 'requested' && !o.highlight && !o.savePath).finally(() => retained ? undefined : document?.release());
   }
 
   /**

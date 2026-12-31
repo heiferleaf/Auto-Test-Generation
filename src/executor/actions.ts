@@ -6,8 +6,8 @@ import type { CdpAdapter } from '../cdp/contracts';
 import type { Step, Locator, StepType } from '../types/step';
 import { DEFAULT_WAIT_UNTIL_TIMEOUT_MS } from '../types/step';
 import { runAssertion } from './assert';
-import { pollObservation } from '../util/observation';
-import { stepTargetVerifier } from '../session/run-context';
+import { pollObservation, singleRead } from '../util/observation';
+import { runConnection, stepTargetVerifier } from '../session/run-context';
 import type { AssertionContext } from '../vision/judge';
 
 // 执行宿主提供判定器和预检过的本步文件。它们不写回脚本。
@@ -17,6 +17,8 @@ export type ActionHandler = (
   ctx?: AssertionContext | null,
   files?: readonly string[],
 ) => Promise<void>;
+
+const observeRegion = singleRead('读取区域控件清单', 5000);
 
 const noLoc = (loc: Locator | undefined): Locator => {
   if (!loc) throw new Error('该步骤缺少 locator');
@@ -58,12 +60,8 @@ export const actionHandlers: Record<Exclude<StepType, 'assert'>, ActionHandler> 
       const target = typeof step.target === 'string' ? step.target : undefined;
       const locator = step.locator;
       const read = adapter.snapshotRegion.bind(adapter);
-      // Reuse the observation deadline. One reply is final, even for an empty region.
-      await pollObservation(5000, async () => {
-        const nodes = await read(target, locator);
-        if (!Array.isArray(nodes)) throw new Error('限定区域的控件清单无效');
-        return { passed: true };
-      }, (_, _reason, cause) => new Error('读取区域控件清单超时', { cause }));
+      const nodes = await observeRegion(runConnection(adapter), () => read(target, locator));
+      if (!Array.isArray(nodes)) throw new Error('限定区域的控件清单无效');
     }
     // A frame can stay attached and display the same controls for another record.
     if (verify) await verify();

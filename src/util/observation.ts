@@ -68,6 +68,29 @@ export async function cancellableRead<T>(read: () => Promise<T>): Promise<T> {
   }
 }
 
+/**
+ * One in-flight observation per connection. A timeout ends the wait, not the
+ * transport request. Keep its slot until the real reply arrives. Never wrap
+ * dispatch, or preparation that holds the recipient for a pending write.
+ */
+export function singleRead(label: string, timeout: number) {
+  const pending = new WeakSet<object>();
+  return async function readOnce<T>(connection: object, read: () => Promise<T>): Promise<T> {
+    if (pending.has(connection)) throw new UnansweredObservation(`上一次${label}尚未返回`);
+    let value!: T;
+    await pollObservation(timeout, async () => {
+      pending.add(connection);
+      try {
+        value = await read();
+        return { passed: true };
+      } finally {
+        pending.delete(connection);
+      }
+    }, (_, _reason, cause) => new UnansweredObservation(`${label}超时`, { cause }));
+    return value;
+  };
+}
+
 type Observation = { passed: boolean; reason?: string };
 type Expired = (attempts: number, lastReason?: string, cause?: UnansweredObservation) => Error;
 

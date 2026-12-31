@@ -6,9 +6,12 @@ import type { Script, Step, StepTarget } from '../types/step';
 import type { SessionSnapshot, SharedRun } from './shared-state';
 import { acquireActivity, assertConnectionStable, assertIdle, SessionBusyError } from './activity';
 import { isLeafStep, isPureTimer, needsOriginalScene, stepAssertion, stepLocator } from '../types/step';
-import { beginRunProgress, delegateRun, readRefusalRect, withRootRun, withStepTarget } from './run-context';
+import { beginRunProgress, delegateRun, readRefusalRect, runConnection, withRootRun, withStepTarget } from './run-context';
 import { validateRunnableScript } from '../script/validate';
 import { assertionFailureLocator, failureSubjectOf, type FailureSubject } from '../executor/failure-context';
+import { beforeRead, singleRead } from '../util/observation';
+
+const readScene = singleRead('采集步骤截图', 5000);
 
 // Frame bindings live in the current operation. Only legacy exact IDs belong on the wire.
 function exactId(target?: StepTarget): string | undefined {
@@ -150,7 +153,8 @@ export class KernelSession {
               const locator = stepLocator(step);
               // Burn the executed object's frame into this step's PNG, so cached history needs no live coordinates.
               const options = { ...(typeof step.target === 'string' ? { target: step.target } : {}), ...(locator ? { highlight: locator } : {}) };
-              const png = await this.captureRunScene(Object.keys(options).length ? options : undefined);
+              const png = await readScene(runConnection(this.adapter),
+                () => this.captureRunScene(Object.keys(options).length ? options : undefined));
               shots[stepId] = `data:image/png;base64,${png.toString('base64')}`;
             } catch (error) { run.error ??= `步骤 ${stepId} 截图缺失：${error instanceof Error ? error.message : String(error)}`; }
           }
@@ -202,7 +206,8 @@ export class KernelSession {
     if (preview.target !== undefined && preview.target !== step.target) return;
     try {
       const png = await withStepTarget(this.adapter, step.target, true,
-        () => this.captureRunScene({ target: exactId(step.target), highlight: preview.highlight }));
+        () => readScene(runConnection(this.adapter),
+          () => this.captureRunScene({ target: exactId(step.target), highlight: preview.highlight })));
       return Buffer.isBuffer(png) ? png.toString('base64') : undefined;
     } catch {
       return undefined;
@@ -238,7 +243,7 @@ export class KernelSession {
     // The shared operation remains busy until evidence is acquired, so the next run cannot change the scene.
     try {
       // The run's frozen index resolves to the original entry, even if observation selected another interface.
-      await withStepTarget(this.adapter, target, true, async () => {
+      await readScene(runConnection(this.adapter), () => withStepTarget(this.adapter, target, true, async () => {
         if (id) await this.adapter.selectTarget(id);
         let locator = confirmed?.locator;
         if (!unconfirmed && !confirmed && step) {
@@ -255,7 +260,9 @@ export class KernelSession {
           if (locator) return this.adapter.locateVisual(locator, 'highlight');
         };
         const before = await measure().catch(() => undefined);
+        beforeRead();
         scene.pngBase64 = (await this.captureRunScene(id ? { target: id } : undefined)).toString('base64');
+        beforeRead();
         const after = before?.visible && await measure().catch(() => undefined);
         if (before && after && after.visible && before.x === after.x && before.y === after.y &&
             before.width === after.width && before.height === after.height &&
@@ -265,8 +272,12 @@ export class KernelSession {
         else if (unconfirmed) scene.error = '失败阶段未确认，无法确定高亮对象；已保留失败截图';
         else if (locator) scene.error = '定位目标未找到、不可见或位置发生变化；已保留失败截图，高亮区域不可用';
         else scene.error = '此步骤未提供元素定位（例如整页条件）；已保留失败截图，高亮区域不适用';
-      });
-    } catch (error) { scene.error = error instanceof Error ? error.message : String(error); }
-    return scene;
+      }));
+      return scene;
+    } catch (error) {
+      // The timed-out collector still owns its local object. Never publish that
+      // reference or a late image could overwrite the completed failure.
+      return { stepId, target: id, error: error instanceof Error ? error.message : String(error) };
+    }
   }
 }
