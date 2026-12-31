@@ -9,6 +9,19 @@ export class ClickTargetError extends Error {
   }
 }
 
+/** Both Playwright and guest CDP wrap the renderer error. Only its explicit
+ * ambiguity code makes an otherwise best-effort preview a binding refusal. */
+export function rejectClickSelection(
+  error: unknown, attempt?: { error?: ClickTargetError }, requireOriginal = false,
+): never {
+  if (error instanceof UnconfirmedActionError) throw error;
+  const ambiguous = error instanceof Error && /(?:^|: )LOCATOR_AMBIGUOUS:/.test(error.message.split('\n', 1)[0]);
+  if (!requireOriginal && !ambiguous) throw error;
+  const failure = error instanceof ClickTargetError ? error : new ClickTargetError(error);
+  if (attempt) attempt.error = failure;
+  throw failure;
+}
+
 /** A transport timeout or disconnect after send says nothing about the renderer's result. */
 export class MissingReplyError extends Error {}
 

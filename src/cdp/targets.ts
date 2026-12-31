@@ -4,7 +4,7 @@
 import { randomUUID } from 'node:crypto';
 import { MODAL_BLOCKED, MODAL_SCOPE_SOURCE } from './modal-scope';
 import { EDITING_HOST_SOURCE, type editingHost } from './editing-host';
-import { ClickTargetError, pageWriteFailure, UnconfirmedActionError } from './action-outcome';
+import { ClickTargetError, pageWriteFailure, rejectClickSelection, UnconfirmedActionError } from './action-outcome';
 import type { Browser, CDPSession, Frame, Locator as PwLocator, Mouse, Page } from 'playwright';
 import type { WebSocket as WsType } from 'ws';
 import type { Locator } from '../types/step';
@@ -528,13 +528,7 @@ export async function withClickOnPage<T>(
   const scene = purpose !== 'inspect' ? attempt : undefined;
   if (scene?.error) throw scene.error;
   const structural = !!loc.xpath || !!loc.css;
-  const rejectSelection = (error: unknown): never => {
-    if (!structural && !scene?.pin) throw error;
-    const failure = new ClickTargetError(error);
-    // An ambiguous preview cannot become permission to click the last surviving row.
-    if (scene) scene.error = failure;
-    throw failure;
-  };
+  const rejectSelection = (error: unknown) => rejectClickSelection(error, scene, structural || !!scene?.pin);
   const original = scene?.pin;
   const pin = original ?? await pinClick(page, loc, purpose === 'inspect').catch(rejectSelection);
   if (scene && purpose === 'preview' && !original) {

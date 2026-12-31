@@ -2,7 +2,7 @@
 // 设计依据：docs/design/design.md §5；错误需带明确错误码，不静默崩溃（§8-5）。
 
 import { PickBinding, pickOwner, PICK_READY_MS } from './pick-binding';
-import { actionReceipt, pageWriteReceipt } from './action-outcome';
+import { actionReceipt, pageWriteReceipt, rejectClickSelection } from './action-outcome';
 import type { ChildProcess } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
@@ -506,17 +506,20 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
 
   async click(loc: Locator): Promise<void> {
     const entry = this.operationEntry();
+    const attempt = currentStepResources<ActionSubject & ClickAttempt>(this);
+    if (attempt?.error) throw attempt.error;
     // 主窗口：Playwright 真实指针。许多 Electron 壳只认鼠标，DOM e.click() 会「调用成功、界面不动」。
     if (entry.page) {
       if (entry.frame) await assertEmbeddedAccess(entry.frame, entry.frameDocument);
-      await clickOnPage(entry.frame || entry.page, loc, currentStepResources<ClickAttempt>(this), this.actionVerifier(entry));
+      await clickOnPage(entry.frame || entry.page, loc, attempt, this.actionVerifier(entry));
       return;
     }
     if (entry.target instanceof WebviewCdpTarget) {
       const scope = await guestScope(entry);
-      const original = currentStepResources<ActionSubject>(this)?.originalGuest;
+      const original = attempt?.originalGuest;
       const source = original ? '(_node, evidence) => evidence.readClickPoint' : nativeClickPointReader(loc);
-      await entry.target.clickWithPointReader(scope?.bind(source) ?? source, hasRecordedButtonPosition(loc), scope?.verify, original);
+      await entry.target.clickWithPointReader(scope?.bind(source) ?? source, hasRecordedButtonPosition(loc), scope?.verify, original)
+        .catch(error => rejectClickSelection(error, attempt));
       return;
     }
     const sel = locatorToSelector(loc);
@@ -1235,7 +1238,7 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
       : pinned ? pinned.evaluate<T>(source) : entry.target.evaluate<T>(source);
     const document = pinned ?? capturedContext;
     const attempt = strict && document ? currentStepResources<ActionSubject>(this) : undefined;
-    const guestClick = isClick && capturedContext ? currentStepResources<ActionSubject>(this) : undefined;
+    const guestClick = isClick && capturedContext ? currentStepResources<ActionSubject & ClickAttempt>(this) : undefined;
     const bound = (source: string, use: 'subject' | 'action' = 'subject') => {
       if (guest && capturedContext) return guest.evaluateInDocument(capturedContext, source, use);
       const reply = pinned!.evaluate(source, true);
@@ -1274,7 +1277,8 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
               ), isClick ? 'preview' : 'inspect', isClick ? currentStepResources<ClickAttempt>(this) : undefined);
             }
             if (guestClick && capturedContext) {
-              const framed = await bound(nativeClickPointReader(loc, CLICK_HIGHLIGHT_PAINT));
+              const framed = await bound(nativeClickPointReader(loc, CLICK_HIGHLIGHT_PAINT))
+                .catch(error => rejectClickSelection(error, guestClick));
               // A frame can fail to paint even though we found the click recipient.
               if (framed !== null) {
                 guestClick.originalGuest = capturedContext;
