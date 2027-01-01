@@ -146,7 +146,7 @@ async function fixture(initial: Script = draft) {
     return observer;
   };
   return {
-    owner, actions, doc, button, click, card, preview, rows, edit, visibleText, screenshot, captureRunScene,
+    owner, actions, doc, button, click, card, preview, rows, edit, visible, visibleText, screenshot, captureRunScene,
     disconnectObserver() { connectedSocket().terminate(); },
     refuseNextStart() {
       const refusal = vi.spyOn(adapter, 'startRecording').mockImplementationOnce(() => {
@@ -499,6 +499,268 @@ it.each(['断线后追加', '断线后忽略', '拒绝后追加', '拒绝后忽�
     expect(ui.preview()).toBeNull();
     expect(await ui.exported()).toMatchObject({ steps: append ? [...draft.steps, plus] : draft.steps, shots: draft.shots });
   }
+  expect(ui.actions).toEqual([]);
+});
+
+async function editDuringLocalStart() {
+  // 把正在修改的备注放在首位，才能区分追加到稿末和误插到当前编辑项后面。
+  const original: Script = { ...draft, steps: [draft.steps[1], draft.steps[0]] };
+  const ui = await fixture(original);
+  await ui.boot();
+  await vi.waitFor(() => expect(ui.button('toggle-record')?.disabled).toBe(false));
+  const start = ui.holdLocalStart();
+  ui.click('toggle-record');
+  await vi.waitFor(() => expect(start.held()).toBe(true));
+  expect(ui.button('toggle-record')?.dataset.recording).not.toBe('true');
+  const value = '  收货前致电\n保留外包装  ';
+  const input = ui.edit('memo', value);
+  expect(input.matches(':enabled:not([readonly])')).toBe(true);
+  input.focus();
+  expect(ui.doc.activeElement).toBe(input);
+  expect(input.value).toBe(value);
+  expect((await ui.exported()).steps).toEqual(original.steps);
+  expect(start.held()).toBe(true);
+  const revised = [{ ...original.steps[0], params: { value } }, original.steps[1]];
+  const confirmDraft = () => {
+    const field = () => ui.doc.querySelector<HTMLInputElement>(
+      '[data-detail-open="true"] [data-edit-field="params.value"]:enabled:not([readonly])',
+    );
+    if (!field()) {
+      ui.card('memo')!.click();
+      ui.click('edit');
+    }
+    const current = field()!;
+    expect(current.value).toBe(value);
+    current.focus();
+    expect(ui.doc.activeElement).toBe(current);
+    ui.click('save-edit');
+  };
+  return { ui, original, revised, confirmDraft, start };
+}
+
+it('准备开录时修改原动作，服务拒绝开录后仍可确认同一份未保存输入', async () => {
+  const { ui, original, revised, confirmDraft, start } = await editDuringLocalStart();
+  const refused = ui.refuseNextStart();
+  start.release();
+  await vi.waitFor(() => {
+    expect(start.rejected()).toBe(true);
+    expect(refused).toHaveBeenCalledTimes(1);
+    expect(ui.button('toggle-record')?.disabled).toBe(false);
+    expect(ui.button('toggle-record')?.dataset.recording).not.toBe('true');
+  });
+  const unchanged = await ui.exported();
+  expect(unchanged.steps).toEqual(original.steps);
+  expect(unchanged.shots).toEqual(original.shots);
+  confirmDraft();
+  const saved = await ui.exported();
+  expect(saved.steps).toEqual(revised);
+  expect(saved.shots?.s1).toBe(originalImage);
+  expect(ui.actions).toEqual([]);
+});
+
+it('准备开录时修改原动作，确认录制后暂停修改并追加到末尾，停录后只确认原备注', async () => {
+  const { ui, original, revised, confirmDraft, start } = await editDuringLocalStart();
+  const cards = () => Array.from(ui.doc.querySelectorAll<HTMLElement>('[data-cfg-top][data-cfg-node]'), node => node.dataset.cfgNode!);
+  const checkLock = () => {
+    const fields = ui.doc.querySelectorAll<HTMLElement>(
+      '[data-detail-open="true"] :is([data-edit-field="params.value"],[data-edit-field^="locator."]):enabled:not([readonly])',
+    );
+    const editable = Array.from(fields).filter(field => !field.closest('[hidden],[inert],[aria-hidden="true"]'));
+    expect.soft(editable.map(field => field.dataset.editField), '录制期间暂停手动修改动作').toEqual([]);
+    // 允许隐藏或禁用确定。若按钮仍能点击，也不能让准备阶段填写的内容提前进入稿件。
+    const save = ui.button('save-edit');
+    if (save?.matches(':enabled') && ui.visibleText(save)) ui.click('save-edit');
+  };
+  start.release();
+  await vi.waitFor(() => {
+    expect(ui.button('toggle-record')?.dataset.recording).toBe('true');
+    expect(ui.button('toggle-record')?.disabled).toBe(false);
+  });
+  checkLock();
+  expect((await ui.exported()).steps).toEqual(original.steps);
+  const event = fill('新录制的城市');
+  ui.emit(event);
+  await vi.waitFor(() => expect(cards()).toHaveLength(3));
+  const id = cards()[2];
+  expect(id).toMatch(/\S/);
+  expect(new Set(cards()).size).toBe(3);
+  expect(cards()).toEqual(['memo', 's1', id]);
+  expect(ui.visibleText(ui.card(id))).toContain('新录制的城市');
+  checkLock();
+  const live = await ui.exported();
+  expect(live.steps.slice(0, 2)).toEqual(original.steps);
+  expect(live.steps.slice(2)).toMatchObject([{ ...event, id, source: 'recorded' }]);
+  const added = live.steps[2];
+  expect(added.locator).toEqual(event.locator);
+  expect(added.params).toEqual(event.params);
+  expect(added.expect).toBeUndefined();
+  expect(added.control?.condition).toBeUndefined();
+  expect(added.children).toBeUndefined();
+  expect(live.shots?.[id]).toBe('data:image/png;base64,' + liveImage.toString('base64'));
+  ui.click('toggle-record');
+  await vi.waitFor(() => {
+    expect(ui.button('toggle-record')?.dataset.recording).toBe('false');
+    expect(ui.button('toggle-record')?.disabled).toBe(false);
+  });
+  expect((await ui.exported()).steps).toEqual(live.steps);
+  confirmDraft();
+  const saved = await ui.exported();
+  expect(saved.steps).toEqual([...revised, added]);
+  expect(saved.shots?.s1).toBe(originalImage);
+  expect(saved.shots?.[id]).toBe(live.shots?.[id]);
+  expect(ui.actions).toEqual([]);
+});
+
+const replacement: Script = { ...draft, steps: [{ ...draft.steps[0], id: 'incoming' }], shots: {} };
+async function chooseFile(ui: Awaited<ReturnType<typeof fixture>>, read = async () => JSON.stringify(replacement)) {
+  const win = ui.doc.defaultView!;
+  const input = ui.doc.querySelector<HTMLInputElement>('[data-import-file]')!;
+  Object.defineProperty(input, 'files', {
+    configurable: true, value: [{ name: 'incoming.json', text: read }],
+  });
+  input.dispatchEvent(new win.Event('change', { bubbles: true }));
+  await new Promise<void>(resolve => setImmediate(resolve));
+}
+
+async function checkBlocked(ui: Awaited<ReturnType<typeof fixture>>, action: string, original: Script) {
+  const control = ui.button(action);
+  expect.soft(ui.visible(control) && control?.matches(':enabled'), '不可操作 ' + action).toBe(false);
+  if (ui.visible(control)) control!.click();
+  // 文件选择结果可能晚于按钮的状态变化。
+  if (action === 'import') await chooseFile(ui);
+  expect(await ui.exported()).toEqual(original);
+}
+
+it.each(['remove', 'clear', 'import'])('准备时编辑原动作，录制中不能用 %s 丢掉原稿，停录后恢复', async action => {
+  const { ui, original, revised, confirmDraft, start } = await editDuringLocalStart();
+  ui.doc.defaultView!.confirm = () => true;
+  if (action !== 'remove') await checkBlocked(ui, action, original);
+  start.release();
+  await vi.waitFor(() => expect(ui.button('toggle-record')?.dataset.recording).toBe('true'));
+  await checkBlocked(ui, action, original);
+  expect(ui.button('toggle-record')?.dataset.recording).toBe('true');
+  ui.click('toggle-record');
+  await vi.waitFor(() => expect(ui.button('toggle-record')?.dataset.recording).toBe('false'));
+  expect(await ui.exported()).toEqual(original);
+  confirmDraft();
+  expect((await ui.exported()).steps).toEqual(revised);
+
+  // 用同一个入口验证恢复，避免永久禁用或无效文件造成假通过。
+  if (action === 'remove') {
+    ui.card('memo')!.click();
+    ui.click('edit');
+  }
+  ui.click(action);
+  if (action === 'import') {
+    await chooseFile(ui);
+    await vi.waitFor(() => expect(ui.card('incoming')).toBeTruthy());
+    expect((await ui.exported()).steps).toEqual(replacement.steps);
+  } else if (action === 'remove') expect((await ui.exported()).steps).toEqual([original.steps[1]]);
+  else {
+    expect(ui.doc.querySelectorAll('[data-cfg-node]')).toHaveLength(0);
+    // 空稿可以没有导出入口。新增一步后从实际导出稿排除仅清空了画布的情况。
+    ui.click('insert');
+    ui.doc.querySelector<HTMLButtonElement>('[data-insert-type="wait"]')!.click();
+    expect((await ui.exported()).steps).toMatchObject([{ type: 'wait', source: 'manual' }]);
+  }
+  expect(ui.actions).toEqual([]);
+});
+
+it('准备时只打开原动作不改值，录制中仍不能删除，停录后可删', async () => {
+  const ui = await fixture();
+  await ui.boot();
+  ui.doc.defaultView!.confirm = () => true;
+  await vi.waitFor(() => expect(ui.button('toggle-record')?.disabled).toBe(false));
+  const start = ui.holdLocalStart();
+  ui.click('toggle-record');
+  await vi.waitFor(() => expect(start.held()).toBe(true));
+  ui.card('memo')!.click();
+  ui.click('edit');
+  expect(ui.doc.querySelector<HTMLInputElement>('[data-edit-field="params.value"]')?.value).toBe('原稿');
+  start.release();
+  await vi.waitFor(() => expect(ui.button('toggle-record')?.dataset.recording).toBe('true'));
+  await checkBlocked(ui, 'remove', draft);
+  ui.click('toggle-record');
+  await vi.waitFor(() => expect(ui.button('toggle-record')?.dataset.recording).toBe('false'));
+  expect(await ui.exported()).toEqual(draft);
+  if (!ui.visible(ui.button('remove'))) {
+    ui.card('memo')!.click();
+    ui.click('edit');
+  }
+  ui.click('remove');
+  expect((await ui.exported()).steps).toEqual([draft.steps[0]]);
+  expect(ui.actions).toEqual([]);
+});
+
+it('开录前已开始读取的文件在停录后才返回，不能替换当前稿', async () => {
+  const ui = await fixture();
+  await ui.boot();
+  ui.doc.defaultView!.confirm = () => true;
+  await vi.waitFor(() => expect(ui.button('toggle-record')?.disabled).toBe(false));
+  const start = ui.holdLocalStart();
+  let resolve!: (json: string) => void;
+  const pending = new Promise<string>(done => { resolve = done; });
+  const read = vi.fn(() => pending);
+  ui.click('import');
+  await chooseFile(ui, read);
+  await vi.waitFor(() => expect(read).toHaveBeenCalled());
+  ui.click('toggle-record');
+  await vi.waitFor(() => expect(start.held()).toBe(true));
+  for (const action of ['clear', 'import']) {
+    const control = ui.button(action);
+    expect(ui.visible(control) && control?.matches(':enabled'), action).toBe(false);
+  }
+  start.release();
+  await vi.waitFor(() => expect(ui.button('toggle-record')?.dataset.recording).toBe('true'));
+  // 不做其他编辑，避免由另一笔修改碰巧作废旧导入。
+  ui.click('toggle-record');
+  await vi.waitFor(() => {
+    expect(ui.button('toggle-record')?.dataset.recording).toBe('false');
+    expect(ui.button('toggle-record')?.disabled).toBe(false);
+    expect(ui.button('import')?.disabled).toBe(false);
+  });
+  resolve(JSON.stringify(replacement));
+  await pending;
+  await new Promise<void>(done => setImmediate(done));
+  expect(await ui.exported()).toEqual(draft);
+  expect(ui.card('incoming')).toBeNull();
+  expect(ui.card('memo')).toBeTruthy();
+  expect(ui.actions).toEqual([]);
+});
+
+it('录制中可插入等待并再次修改，保留旧动作与新录入内容', async () => {
+  const ui = await fixture();
+  await ui.boot();
+  ui.doc.defaultView!.confirm = () => true;
+  await vi.waitFor(() => expect(ui.button('toggle-record')?.disabled).toBe(false));
+  // 没有未保存的表单时，开录本身也须保护整稿。
+  const start = ui.holdLocalStart();
+  ui.click('toggle-record');
+  await vi.waitFor(() => expect(start.held()).toBe(true));
+  for (const action of ['clear', 'import']) await checkBlocked(ui, action, draft);
+  start.release();
+  await vi.waitFor(() => expect(ui.button('toggle-record')?.dataset.recording).toBe('true'));
+  for (const action of ['clear', 'import']) await checkBlocked(ui, action, draft);
+  ui.click('insert');
+  const item = (type: string) => ui.doc.querySelector<HTMLButtonElement>(`[data-insert-type="${type}"]`);
+  for (const type of ['wait', 'waitUntil', 'assert']) expect(item(type)?.matches(':enabled'), type).toBe(true);
+  item('wait')!.click();
+  const inserted = await ui.exported();
+  const wait = inserted.steps.find(step => step.type === 'wait')!;
+  expect(wait).toMatchObject({ id: expect.stringMatching(/\S/), source: 'manual' });
+  expect(inserted.steps.filter(step => step.id !== wait.id)).toEqual(draft.steps);
+  const input = ui.edit(wait.id, '731', 'params.durationMs');
+  expect(input.matches(':enabled:not([readonly])')).toBe(true);
+  ui.click('save-edit');
+  const expected = inserted.steps.map(step => step.id === wait.id ? { ...wait, params: { durationMs: 731 } } : step);
+  expect((await ui.exported()).steps).toEqual(expected);
+  ui.emit(plus);
+  await vi.waitFor(() => expect(ui.doc.querySelectorAll('[data-cfg-top][data-cfg-node]')).toHaveLength(4));
+  ui.click('toggle-record');
+  await vi.waitFor(() => expect(ui.button('toggle-record')?.dataset.recording).toBe('false'));
+  const saved = await ui.exported();
+  expect(saved.steps.slice(0, 3)).toEqual(expected);
+  expect(saved.steps.slice(3)).toMatchObject([{ ...plus, source: 'recorded' }]);
   expect(ui.actions).toEqual([]);
 });
 

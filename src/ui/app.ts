@@ -159,13 +159,13 @@ function boot() {
   playIntro();
 
   // 演示模式才放两条种子步，让无靶机时也能看见 CFG 形态。
-  // 真机工作台必须空脚本起步：click/fill 只能来自靶机录制（spec §2.2）。
+  // 真机工作台从空稿开始，可导入、手工编写、录制或接收 Agent 稿。
   if (demo) {
     shell.insertStep({ id: 'seed-1', type: 'click', source: 'recorded', locator: { role: 'button', name: '打开设置' } });
     shell.insertStep({ id: 'seed-2', type: 'fill', source: 'recorded', locator: { testId: 'search' }, params: { value: '关键词' } });
   }
 
-  // 用户交互（插入 4 类、编辑区、建组、运行、导出、录制……）全部由 UiShell 内部事件委托处理，
+  // 用户交互（插入、编辑、建组、运行、导出、录制……）全部由 UiShell 内部事件委托处理，
   // app.ts 不再用 prompt/alert 实现交互（避免 jsdom 不可测、且不符合 spec §2.6 真实编辑区）。
   // app.ts 仅负责：内核装配（DemoKernel / WsKernel）、真机连接与截图流、录制指示灯刷新。
   // 录制指示灯刷新（refreshHeader）与 click 订阅已在上方 boot 开头定义。

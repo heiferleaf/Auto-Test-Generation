@@ -31,16 +31,33 @@ const stages = {
     'target-selection-ui',
     'pick-ui-ownership',
     'workbench-step-pages',
+    'spec-workbench',
     'workbench-contended-run',
     'branch-delete-workbench',
     'independent-cfg-append-cost',
     'select-file-ui',
+    'studio-manual-actions',
+    'studio-manual-checks',
+    'studio-recording-inspector',
+    'studio-pick-protocol',
+    'workbench-import-order',
+    'recording-observer-ui',
+    'recover-application-race',
+    'online-draft-disconnect',
   ],
   electron: [
     'declared-action-conformance.browser',
     'user-transition-coverage.browser',
     'user-task-parity.browser',
     'discovery-studio-replay.browser',
+    'native-textarea-commit.electron',
+    'form-target-parity.browser',
+    'recorded-action-identity.browser',
+    'click-prepared-identity.browser',
+    'studio-manual-actions.browser',
+    'studio-action-pick.browser',
+    'studio-detail-pick.browser',
+    'studio-manual-checks.browser',
   ],
 };
 
@@ -64,7 +81,7 @@ async function check(stage: keyof typeof stages): Promise<void> {
   if (stage === 'electron') prepareElectron();
   const files = stages[stage].map(name => `test/${name}.test.ts`);
   const { startVitest } = await import('vitest/node');
-  const run = await startVitest('test', files, { watch: false, minWorkers: 1, maxWorkers: 1 });
+  const run = await startVitest('test', files, { watch: false, pool: 'forks', minWorkers: 1, maxWorkers: 1 });
   if (!run) throw new Error('未启动 Vitest，未完成本轮检查。');
   try {
     const results = new Map(run.state.getFiles().map(file =>

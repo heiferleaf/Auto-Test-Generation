@@ -10,7 +10,7 @@ export function syncActivityFields(mount: HTMLElement, locked: boolean, targetLo
       field.readOnly = locked && probing;
       field.disabled = locked && !probing;
     } else {
-      field.disabled = locked || (field.hasAttribute('data-target-select') && targetLocked);
+      field.disabled = locked || (targetLocked && !field.hasAttribute('data-edit-field'));
     }
   }
 }

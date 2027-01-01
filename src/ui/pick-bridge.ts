@@ -1,5 +1,23 @@
+import { PICK_ACTIONS, type PickScope } from '../types/pick';
 import type { WebSocket } from 'ws';
 import type { KernelSession } from '../session/kernel-session';
+
+/** Validate the entire RPC before arming a page listener. */
+export function readPickScope(args: unknown): PickScope {
+  const value = Array.isArray(args) && args.length === 1 ? args[0] : undefined;
+  if (!value || typeof value !== 'object' || Array.isArray(value)
+      || Object.keys(value).some(k => k !== 'action' && k !== 'frameText')) {
+    throw new Error('点选需要指定操作类型或详情页业务标识');
+  }
+  const action = PICK_ACTIONS.find(type => type === value.action);
+  if ('action' in value && !action) throw new Error('不支持这种操作类型的点选');
+  const marker: unknown = value.frameText;
+  if (typeof marker === 'string' && marker.trim() && !/[\r\n\u2028\u2029]/.test(marker)) {
+    return action ? { action, frameText: marker } : { frameText: marker };
+  }
+  if ('frameText' in value || !action) throw new Error('点选需要单行非空的详情页业务标识');
+  return { action };
+}
 
 type PickRequest = {
   owner: WebSocket;
@@ -16,7 +34,7 @@ export class PickBridge {
     private deliver: (event: string, data: unknown, only: WebSocket) => void,
   ) {}
 
-  async start(owner: WebSocket): Promise<void> {
+  async start(owner: WebSocket, scope?: PickScope): Promise<void> {
     const request: PickRequest = { owner, hit: false, cancelling: false };
     this.current = request;
     this.session.state.mode = 'picking';
@@ -31,7 +49,7 @@ export class PickBridge {
         finally { this.finish(request); }
       }, () => {
         if (!request.cancelling) this.finish(request);
-      });
+      }, scope);
       if (!request.hit && (this.current !== request || request.cancelling)) {
         throw new Error('点选准备期间会话已结束');
       }

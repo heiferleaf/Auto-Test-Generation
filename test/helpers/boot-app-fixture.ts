@@ -10,6 +10,18 @@ type FixtureSurfaces = {
   locate: (target: string, locator: Locator) => VisualRect;
 };
 
+function validPickScope(args: unknown): boolean {
+  if (!Array.isArray(args) || args.length !== 1) return false;
+  const [scope] = args;
+  if (!scope || typeof scope !== 'object' || Array.isArray(scope)) return false;
+  const keys = Object.keys(scope);
+  return keys.length > 0 && keys.every(key => {
+    if (key === 'action') return ['click', 'fill', 'select', 'selectFile', 'hover'].includes(scope.action);
+    return key === 'frameText' && typeof scope.frameText === 'string' &&
+      /\S/.test(scope.frameText) && !/[\r\n\u2028\u2029]/.test(scope.frameText);
+  });
+}
+
 /** A protocol fixture for the real app.ts -> WsKernel -> DOM path; it does not replace UiShell. */
 export async function bootAppFixture(surfaces?: FixtureSurfaces) {
   vi.resetModules();
@@ -24,6 +36,7 @@ export async function bootAppFixture(surfaces?: FixtureSurfaces) {
     stopEvents: [] as InteractionEvent[], screenshotGate: undefined as Promise<void> | undefined,
     playbackGate: undefined as Promise<void> | undefined,
     pickGate: undefined as Promise<void | string> | undefined,
+    scopedPickSupported: true,
     playbackResult: { ok: true } as { ok: boolean; failedStepId?: string; error?: string },
     screenshotBase64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jV1sAAAAASUVORK5CYII=',
   };
@@ -57,7 +70,14 @@ export async function bootAppFixture(surfaces?: FixtureSurfaces) {
       else if (request.method === 'playback') result = state.playbackResult;
       else if (request.method === 'locateVisual' || request.method === 'locateHighlight') result = surfaces?.locate(state.observedTarget, request.args[0]) ??
         { x: 10, y: 20, width: 80, height: 30, visible: true, inViewport: true, viewportWidth: 800, viewportHeight: 600 };
-      else if (!['connect', 'startRecording', 'startPick', 'cancelPick'].includes(request.method)) {
+      else if (request.method === 'startPick') {
+        if (!Array.isArray(request.args) || request.args.length) error = 'startPick expects no arguments';
+      }
+      else if (request.method === 'startScopedPick') {
+        if (!state.scopedPickSupported) error = '未知方法 startScopedPick';
+        else if (!validPickScope(request.args)) error = 'Invalid startScopedPick scope';
+      }
+      else if (!['connect', 'startRecording', 'cancelPick'].includes(request.method)) {
         error = `FixtureSocket does not implement ${request.method}`;
       }
       const response = error ? { id: request.id, ok: false, error } : { id: request.id, ok: true, result };
@@ -65,7 +85,7 @@ export async function bootAppFixture(surfaces?: FixtureSurfaces) {
       if (request.method === 'startRecording' && recordingGate) void recordingGate.then(respond);
       else if (photo && state.screenshotGate) void state.screenshotGate.then(respond);
       else if (request.method === 'playback' && state.playbackGate) void state.playbackGate.then(respond);
-      else if (request.method === 'startPick' && state.pickGate) void state.pickGate.then(error => {
+      else if (!error && ['startPick', 'startScopedPick'].includes(request.method) && state.pickGate) void state.pickGate.then(error => {
         if (error) this.onmessage?.({ data: JSON.stringify({ id: request.id, ok: false, error }) });
         else respond();
       });

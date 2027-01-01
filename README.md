@@ -65,7 +65,7 @@ Agent 再通过 `app.list_targets` 和界面内容核对软件、身份及当前
 | 我要做什么 | 入口和效果 |
 | --- | --- |
 | 只看文件 | `script.preview({path})` 返回独立只读链接。无需连接被测软件，不能执行或录制，也不影响在线稿。只能查看文件中已有的图。 |
-| 修改或录制 | 先保留未保存的改动。用 `script.open({script})` 替换在线共享稿，或在工作台导入。可插入、编辑和调序。录制时由发起端停止，核对步骤后再重放。 |
+| 修改或录制 | 先保留未保存的改动。用 `script.open({script})` 替换在线共享稿，或在工作台导入。可从空稿手工插入动作或检查，修改已有步骤并调整顺序。录制时由发起端停止，核对步骤后再重放。 |
 | 检查稿件 | `script.import({path,includeShots:false})` 返回无图副本供分析。用 `script.export({script,requireRunnable:true})` 检查全部分支的执行字段。两者都不会执行软件操作。 |
 | 执行 | `actions.execute_steps({path,includeTrace:true})` 直接读文件。也可以用 `script` 替换 `path`。无需先打开浏览器。检查实际经过的分支、失败步骤和软件里的新结果。 |
 | 交付 | 本轮结束后用 `script.export({runId,path})` 保存到新文件。按步骤区分已配图、缺图、未执行和没有单一对象。重新导入并预览核对。 |
@@ -100,7 +100,7 @@ Agent 再通过 `app.list_targets` 和界面内容核对软件、身份及当前
 
 - **软件**需允许调试连接，并能暴露可识别的界面、对象和结果。支持普通页面、可访问的同源子页及可核实归属的内嵌页面。原生系统对话框、自绘区域、权限受限内容及仅特殊快捷键或手势可达的任务另行评估。
 - **覆盖**按任务、状态、对象、动作和结果核对。发现入口、写入脚本、执行通过、业务结果已核实分别记录。一个按钮指向多个可见对象时，应收紧定位。发现有遗漏要补入清单，已知任务执行失败要作为缺陷排查。详见[覆盖方法与反例](docs/design/interaction-completeness.md)。
-- **文件选择**需为执行服务设定专用的 `ATG_TEST_FILE_ROOT`。`selectFile` 通过相对路径给原生文件输入框提供测试文件，可能立即触发上传。支持 Agent 编写、回放和展示，手动捕获系统选框尚不支持。
+- **文件选择**需为执行服务设定专用的 `ATG_TEST_FILE_ROOT`。`selectFile` 通过相对路径给原生文件输入框提供测试文件，可能立即触发上传。支持 Agent 写稿、工作台手工添加、修改和回放。录制时需另行补写文件选择步骤。
 - **数据**仅在受信任的本机环境使用。工作台限制本机访问，不提供本机多用户身份隔离。脚本、配图和结果可能包含敏感内容。只运行可信脚本，上传、分享和修改权限前确认授权。外站验证和网络请求采集由其他系统负责。
 
 ## 开发与验证
@@ -111,9 +111,9 @@ npm run build
 npm run check:atoms
 npm run check:flows
 npm run check:studio
-npm test -- --maxWorkers=1 --minWorkers=1
+npm test -- --pool=forks --maxWorkers=1 --minWorkers=1
 ```
 
-先核对原子操作，再验证流程组合和工作台。上面的全量命令限制为一个工作线程，以减少 Windows 上同时启动的测试进程数。它不会改变超时或筛掉用例。要执行离屏 Electron 回归，配置 `ATG_RENDERED_TEXT_ELECTRON` 后运行 `npm run check:electron`。默认测试会跳过需要额外环境的用例。查看[测试说明](docs/test/test-cases.md)中的开关、独立桌面和真实客户端前提。
+先核对原子操作，再验证流程组合和工作台。上面的全量命令每次只启动一个测试进程，避免 Windows 上多个测试同时占用资源。它不会改变超时或筛掉用例。要执行离屏 Electron 回归，将 `ATG_RENDERED_TEXT_ELECTRON` 设为 Electron 可执行文件路径，准备好 Chrome 或 Playwright Chromium，再运行 `npm run check:electron`。可用 `ATG_CHROME_PATH` 指定工作台浏览器。设置 `INDEPENDENT_BROWSER_LIVE=1` 后运行 `npm run check:studio`，可连同实际浏览器中的断线重连一起验证。默认测试会跳过需要额外环境的用例。查看[测试说明](docs/test/test-cases.md)中的开关、独立桌面和真实客户端前提。
 
 [需求与用例](docs/requirements/requirements.md) · [架构](docs/architecture/architecture.md) · [接口设计](docs/design/design.md) · [执行时序](docs/design/electron-coverage-and-replay.md) · [实施计划](docs/plan/plan.md) · [已验证范围与限制](docs/audit/2026-11-21-open-requirements.md) · [协作规则](AGENTS.md)

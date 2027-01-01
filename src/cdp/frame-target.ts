@@ -47,12 +47,17 @@ function findFrameSource(line: string, fromChild = false): string {
   })()`;
 }
 
+/** Reuse the exact playback decision inside the click handler, before a page can switch records. */
+export function frameMatchSource(line: string): string {
+  return `${findFrameSource(line.trim(), true)} === document`;
+}
+
 /** A list can switch records and switch back between two CDP replies.
  * Verify the unique visible business line in the same JS turn as the read. */
 export function bindFrameRead(entry: TargetEntry, source: string): string {
   if (!entry.frameText) return source;
   return `(() => {
-    if (${findFrameSource(entry.frameText, true)} !== document) {
+    if (!(${frameMatchSource(entry.frameText)})) {
       throw new Error('CDP_FRAME_CHANGED: 读取时的详情子页与原业务标识不符');
     }
     return (${source});

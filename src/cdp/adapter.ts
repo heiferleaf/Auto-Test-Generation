@@ -1,6 +1,7 @@
 // CDP 适配层：基于 Playwright connectOverCDP 控制 Electron 应用。
 // 设计依据：docs/design/design.md §5；错误需带明确错误码，不静默崩溃（§8-5）。
 
+import type { PickAction, PickScope } from '../types/pick';
 import { PickBinding, pickOwner, PICK_READY_MS } from './pick-binding';
 import { actionReceipt, pageWriteReceipt, rejectClickSelection } from './action-outcome';
 import type { ChildProcess } from 'node:child_process';
@@ -40,7 +41,7 @@ import {
 } from './targets.js';
 import { PlaywrightFrameTarget, PlaywrightPageTarget, WebviewCdpTarget } from './webview-session';
 import { hasLongExactCaption } from './long-caption';
-import { bindFrameRead, frameResolver } from './frame-target';
+import { bindFrameRead, frameMatchSource, frameResolver } from './frame-target';
 import { assertEmbeddedAccess } from './embedded-frames';
 import { RecordingFrames } from './recording-frames';
 import { hasExactClickSubject, hasRecordedButtonPosition, readElementSource, regionSnapshotSource, SNAPSHOT_COLLECT, textConditionSource, textObservationSource } from './dom-query';
@@ -109,6 +110,7 @@ function reconcileRecordingHosts(
 }
 
 type PickCycle = {
+  action?: PickAction;
   preparation: AbortController;
   ready: boolean;
   onUnavailable?: () => void;
@@ -117,6 +119,7 @@ type PickCycle = {
   listener: ((locator: Locator, targetId?: string) => void) | null;
   release: () => void;
   targets: Map<string, PickBinding>;
+  detail?: { host: Page; matches: string };
   timer?: ReturnType<typeof setInterval>;
   stopping?: Promise<void>;
 };
@@ -989,9 +992,11 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
    * 不必先在工作台切「当前窗口」再去软件里点；哪个窗口收到点击就用哪个。
    * 手动 snapshot() 仍看当前下拉（多 webview 点选快照才需要切窗口）。
    */
-  startPick(onPick: (locator: Locator, targetId?: string) => void, onUnavailable?: () => void): Promise<void> {
-    this.requireBrowser();
+  startPick(onPick: (locator: Locator, targetId?: string) => void, onUnavailable?: () => void, scope?: PickScope): Promise<void> {
+    const browser = this.requireBrowser();
+    const frameText = scope?.frameText;
     const cycle: PickCycle = {
+      action: scope?.action,
       preparation: new AbortController(),
       ready: false, onUnavailable,
       owner: pickOwner(),
@@ -1006,6 +1011,12 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
     const initial = this.queueTargetRefresh(cycle.preparation.signal).then(async () => {
       if (!cycle.active || this.pickCycle !== cycle) return;
       if (!this.targets.length) throw new Error('未找到可点选的页面');
+      if (frameText !== undefined) {
+        const host = await uniqueRunPage(browser, this.targets);
+        if (!cycle.active || this.pickCycle !== cycle) return;
+        if (!host?.page) throw new Error('无法确认详情子页的主界面，请重新连接后点选');
+        cycle.detail = { host: host.page, matches: frameMatchSource(frameText) };
+      }
       this.pollPickTargets(cycle);
       await Promise.all([...cycle.targets.values()].map(state => state.pending));
       if (!cycle.active || this.pickCycle !== cycle) return;
@@ -1033,7 +1044,9 @@ export class PlaywrightCdpAdapter implements CdpAdapter, VisualCapable, Recordab
       let state = cycle.targets.get(entry.info.id);
       if (!state) {
         // Keep the exact handle that this session uses; a later target refresh cannot redirect STOP.
-        state = new PickBinding(entry.target, cycle.owner);
+        // Still suppress configuration clicks elsewhere, without accepting their locators.
+        const guard = cycle.detail && (entry.frame && entry.page === cycle.detail.host ? cycle.detail.matches : 'false');
+        state = new PickBinding(entry.target, cycle.owner, guard, cycle.action);
         cycle.targets.set(entry.info.id, state);
       }
       if (state.pending) {
@@ -1513,6 +1526,7 @@ function sanitizePickLocator(loc: unknown): Locator {
   if (l.role) out.role = String(l.role);
   if (l.name) out.name = String(l.name);
   if (l.text) out.text = String(l.text);
+  if (typeof l.textExact === 'boolean') out.textExact = l.textExact;
   if (l.testId) out.testId = String(l.testId);
   if (l.css) out.css = String(l.css);
   if (l.xpath) out.xpath = String(l.xpath);

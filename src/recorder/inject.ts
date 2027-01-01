@@ -9,6 +9,7 @@
 
 import type { Locator } from '../types/step';
 import { RECORDED_PATH_SOURCE } from '../cdp/recorded-path';
+import type { PickAction } from '../types/pick';
 import { EDITING_HOST_SOURCE } from '../cdp/editing-host';
 import { REGION_EXPOSED_SOURCE } from '../cdp/region-hit';
 import { MODAL_ANCESTORS } from '../cdp/modal-scope';
@@ -270,6 +271,18 @@ const ATG_LOCATOR_HELPERS = `(() => {
   window.__atgLocOf = (el) => window.__atgEncodeLocator(window.__atgResolve(el), true, true);
   window.__atgObservationOf = (el) => window.__atgActionable(el) ? window.__atgEncodeLocator(el, false) : {};
   window.__atgClickLocator = node => window.__atgEncodeLocator(node, window.__atgInteractive(node, false), true);
+  window.__atgPickedAction = (el, action) => {
+    if (action === 'click') {
+      const owner = window.__atgResolve(el);
+      if (owner && window.__atgActionable(owner)) return window.__atgClickLocator(owner);
+    }
+    if (!window.__atgActionable(el)) return {};
+    if (action === 'fill' || action === 'selectFile' || action === 'select') {
+      const field = el.closest('label')?.control || el;
+      return window.__atgEncodeLocator(field, false, true);
+    }
+    return window.__atgEncodeLocator(el, false, true);
+  };
 })()`;
 
 /** Leave headroom for the existing 200ms poll, including background timer coalescing. */
@@ -846,11 +859,23 @@ export const REC_STATS_DRAIN = `(() => { try { if (typeof window.__atgFlushFill 
 // 点选子模式：waitUntil/assert/选择组条件共用。注入一次性 click 监听，命中后把完整
 // locator（含祖先链 css，与 §2.2.1 同源）写入 window.__pickResult，由 adapter 轮询取回。
 // 一次性：命中即解绑；cancelPick 设标志位让监听器忽略后续点击。
-export const PICK_INJECT = ATG_LOCATOR_HELPERS + `;(() => {
+export function pickInjection(guard?: string, action?: PickAction): string {
+  const check = guard ? `
+    let accepted = false;
+    try { accepted = (${guard}); } catch { /* Missing or ambiguous frame. */ }
+    if (!accepted) {
+      window.${PICK_RESULT} = 'wrong-frame';
+      return;
+    }` : '';
+  return ATG_LOCATOR_HELPERS + `;(() => {
   if (window.${PICK_FLAG}) return;
   window.${PICK_RESULT} = null;
   window.${PICK_FLAG} = true;
-  const events = ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'];
+  // Reaching a target with the pointer is part of picking, not a scripted hover.
+  const events = [
+    'pointerover', 'pointerenter', 'pointermove', 'mouseover', 'mouseenter', 'mousemove',
+    'pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click',
+  ];
   const cancel = () => {
     window.${PICK_FLAG} = false;
     window.${PICK_RESULT} = null;
@@ -864,20 +889,29 @@ export const PICK_INJECT = ATG_LOCATOR_HELPERS + `;(() => {
     // 配置条件的手势不得激活目标业务；完整 click 后才发布命中并释放本轮监听。
     ev.preventDefault();
     ev.stopImmediatePropagation();
-    if (ev.type !== 'click') return;
+    // Chromium may deliver pointerover/enter again after click. Keep suppressing
+    // this gesture until the driver consumes its first result or cancels.
+    if (ev.type !== 'click' || window.${PICK_RESULT}) return;
+    ${check}
     let el = typeof ev.composedPath === 'function' ? ev.composedPath()[0] : ev.target;
     if (el && el.nodeType === 3) el = el.parentElement;
     if (!(el instanceof Element)) return;
-    const locator = window.__atgObservationOf(el);
+    const locator = ${action ? `window.__atgPickedAction(el, ${JSON.stringify(action)})` : 'window.__atgObservationOf(el)'};
     if (!locator || !Object.values(locator).some(value => value !== undefined && value !== null && value !== '')) return;
-    cancel();
     window.${PICK_RESULT} = locator;
   };
   window.__atgPickCancel = cancel;
   events.forEach(type => document.addEventListener(type, handler, true));
 })()`;
+}
 
-export const PICK_DRAIN = `(() => { const r = window.${PICK_RESULT} || null; window.${PICK_RESULT} = null; return r; })()`;
+export const PICK_INJECT = pickInjection();
+
+export const PICK_DRAIN = `(() => {
+  const picked = window.${PICK_RESULT} || null;
+  if (picked) window.__atgPickCancel?.();
+  return picked;
+})()`;
 
 export const PICK_STOP = `(() => { if (typeof window.__atgPickCancel === 'function') window.__atgPickCancel(); window.${PICK_FLAG} = false; window.${PICK_RESULT} = null; })()`;
 
@@ -981,6 +1015,7 @@ export function normalizeHighlightResult(raw: unknown): HighlightPaintResult {
 export const HIGHLIGHT_CLEAR = `(() => {
   // Keep a direct frame reference: an open shadow tree may contain the modal itself.
   const state = window.__atgHighlightHit;
+  state?.outline?.cancel();
   const n = state?.frame;
   if (n && n.getAttribute('data-atg-highlight') === 'true') n.remove();
   // Clear only the marker we placed, including a hit inside nested ShadowRoots.
@@ -1001,17 +1036,38 @@ const FRAME_COVERS = `(frame, rect) => {
 /** Recheck after capture, before clearing. A layout shift can move a still-valid control out of the frame. */
 export const HIGHLIGHT_ALIGNED = `(() => {
   const state = window.__atgHighlightHit;
-  return (${REGION_EXPOSED_SOURCE})(state?.region)
-    && (${FRAME_COVERS})(state.frame, state.region.getBoundingClientRect());
+  if (!(${REGION_EXPOSED_SOURCE})(state?.region)) return false;
+  const rect = state.region.getBoundingClientRect();
+  if (state.outline) {
+    const style = getComputedStyle(state.region);
+    return state.outline.playState === 'running' && style.outlineStyle === 'solid'
+      && style.outlineColor === 'rgb(59, 130, 246)' && parseFloat(style.outlineWidth) >= 1
+      && ['left', 'top', 'right', 'bottom'].every(key => Math.abs(rect[key] - state.rect[key]) <= 1);
+  }
+  return (${FRAME_COVERS})(state.frame, rect);
 })()`;
 
-function paintRegionSource(confirmFrame = false): string {
+// Inserting/removing a DOM overlay can make Chromium re-send pointerenter to
+// the stationary pointer after a pick. A bounded, static outline neither inserts
+// a node nor overwrites the control's own style. Its owner cancels it after capture.
+const DRAFT_OUTLINE = `
+    const region = visual.region || el;
+    if (typeof region.animate === 'function' && document.documentElement.matches(':hover')) {
+      const style = { outline: '2px solid #3b82f6', outlineOffset: '-2px' };
+      const outline = region.animate([style, style], { duration: 10000 });
+      window.__atgHighlightHit = { outline, region, rect: r };
+      return true;
+    }
+`;
+
+function paintRegionSource(confirmFrame = false, draft = false): string {
   return `
     if (!visual.visible) return false;
     const r = visual.rect;
     if (![r.left, r.top, r.width, r.height].every(Number.isFinite)) return false;
     if (r.right <= 0 || r.bottom <= 0 || r.left >= window.innerWidth || r.top >= window.innerHeight) return false;
     if (!(${REGION_EXPOSED_SOURCE})(visual.region || el)) return false;
+    ${draft ? DRAFT_OUTLINE : ''}
     const d = document.createElement('div');
     // The name is optional. Alignment and removal both use the owned node reference.
     if (!document.getElementById('__atgHl')) d.id = '__atgHl';
@@ -1105,11 +1161,11 @@ export function highlightPaintSource(loc: Locator | undefined | null,
     ${mode === 'check' ? `return el === evidence.subject${editing
       ? ' && field.context === evidence.context && field.owner === evidence.owner' : ''};` : ''}
     const visual = visualStateOf(el);
-    const painted = (() => { ${paintRegionSource(mode !== 'ordinary')} })();
+    const painted = (() => { ${paintRegionSource(mode !== 'ordinary', mode === 'strict')} })();
     if (!painted) return { ok: false, reason: 'not-visible' };
     ${mode === 'pin' ? `evidence.subject = el;${editing
       ? ' evidence.context = field.context; evidence.owner = field.owner;' : ''}` : ''}
-    if (!el.hasAttribute('data-atg-hl-hit')) {
+    if (!window.__atgHighlightHit.outline && !el.hasAttribute('data-atg-hl-hit')) {
       el.setAttribute('data-atg-hl-hit', '1');
       window.__atgHighlightHit.marked = el;
     }

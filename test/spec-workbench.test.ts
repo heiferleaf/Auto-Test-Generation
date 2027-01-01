@@ -116,7 +116,7 @@ describe('工作台对照原型（CFG 唯一主视图）', () => {
     expect(mount.querySelector('[data-cfg]')?.textContent).not.toContain('= n');
   });
 
-  it('录制与点选互斥，结束录制后的点选点击不写入步骤', async () => {
+  it('录制中可保存已有断言但不能点选，停录后只发起一次点选且不写入步骤', async () => {
     const { shell, mount } = boot(kernel, { ...seed, steps: [] });
     await shell.connect();
     click(mount.querySelector('[data-action="insert"]'));
@@ -129,12 +129,31 @@ describe('工作台对照原型（CFG 唯一主视图）', () => {
     expect(lockedPick.disabled).toBe(true);
     lockedPick.click();
     expect(kernel.startPick).not.toHaveBeenCalled();
+    const original = structuredClone(shell.getScript().steps);
+    const kind = mount.querySelector<HTMLSelectElement>('[data-edit-field="assertion.kind"]')!;
+    expect(kind.matches(':enabled')).toBe(true);
+    kind.value = 'textContains';
+    kind.dispatchEvent(new Event('input', { bubbles: true }));
+    kind.dispatchEvent(new Event('change', { bubbles: true }));
+    const value = mount.querySelector<HTMLInputElement>('[data-edit-field="assertion.value"]')!;
+    expect(value.matches(':enabled:not([readonly])')).toBe(true);
+    value.value = '本单已受理';
+    value.dispatchEvent(new Event('input', { bubbles: true }));
+    expect(shell.getScript().steps).toEqual(original);
+    mount.querySelector<HTMLButtonElement>('[data-action="save-edit"]:enabled')!.click();
+    const saved = structuredClone(shell.getScript().steps);
+    expect(saved).toMatchObject([{ id: assertId, type: 'assert', params: {
+      assertion: { kind: 'textContains', value: '本单已受理' },
+    } }]);
     await shell.stopRecording();
+    expect(kernel.startPick).not.toHaveBeenCalled();
     (mount.querySelector('[data-action="pick"]') as HTMLButtonElement).click();
+    await vi.waitFor(() => expect(kernel.startPick).toHaveBeenCalledOnce());
+    await kernel.startPick.mock.results[0].value;
     expect(mount.querySelector('[data-pick-mode]')).toBeTruthy();
-    const before = shell.getScript().steps.length;
     kernel.emit('recording', { type: 'click', locator: { name: '提交' } });
-    expect(shell.getScript().steps.length).toBe(before);
+    expect(kernel.startPick).toHaveBeenCalledOnce();
+    expect(shell.getScript().steps).toEqual(saved);
   });
 
   it('点选完成后详情显示封装名，并有点选横幅反馈', async () => {

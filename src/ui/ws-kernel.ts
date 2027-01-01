@@ -6,6 +6,7 @@
 // 本端以 { __base64: string } 形式返回，调用方（演示）按字符串处理即可。
 
 import type { UiKernel, PlaybackResult, StepShotPlan } from './shell';
+import type { PickScope } from '../types/pick';
 import type { Script, Locator } from '../types/step';
 import type { ConnectOptions, VisualRect, TargetInfo, SerializedNode, SelectOptions } from '../cdp/contracts';
 import type { InteractionEvent } from '../recorder/recorder';
@@ -182,7 +183,18 @@ export class WsKernel implements UiKernel {
   lastRecordingCoverage(): Promise<RecordingCoverage | null> { return this.call('lastRecordingCoverage'); }
 
   // ---- Pickable（spec §2.3，可选；旧内核不实现时 UI 侧按钮禁用）----
-  startPick(): Promise<void> { return this.call('startPick'); }
+  async startPick(scope?: PickScope): Promise<void> {
+    if (!scope) return this.call('startPick');
+    try {
+      await this.call('startScopedPick', scope);
+    } catch (error) {
+      // Falling back to a plain pick could capture the wrong control or document.
+      if (error instanceof Error && /未知方法|unknown method/i.test(error.message)) {
+        throw new Error('当前服务不支持这种点选，请重启工作台服务后重试。', { cause: error });
+      }
+      throw error;
+    }
+  }
   cancelPick(): Promise<void> { return this.call('cancelPick'); }
 
   // ---- UiKernel.playback ----

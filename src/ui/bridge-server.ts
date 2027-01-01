@@ -28,10 +28,10 @@ import { assertConnectionStable, SessionBusyError } from '../session/activity';
 import { assertResume } from '../session/connection-resume';
 import { exportRun } from '../session/run-export';
 import { RecordingBridge } from './recording-bridge';
-import { PickBridge } from './pick-bridge';
+import { PickBridge, readPickScope } from './pick-bridge';
 import type { KernelAdapter, RunSceneOptions } from '../session/kernel-adapter';
 
-type RpcReq = { id: number; method: keyof UiKernel | 'loadScript' | 'previewScript' | 'exportRun' | 'script.capabilities' | 'session.state' | 'refreshTargets' | 'snapshotTarget' | 'snapshotRegion' | 'readText' | 'readOptions' | 'restoreWindow' | 'playbackTrace' | 'captureStepShot' | 'locateHighlight'; args: unknown[]; expectedPort?: number };
+type RpcReq = { id: number; method: keyof UiKernel | 'startScopedPick' | 'loadScript' | 'previewScript' | 'exportRun' | 'script.capabilities' | 'session.state' | 'refreshTargets' | 'snapshotTarget' | 'snapshotRegion' | 'readText' | 'readOptions' | 'restoreWindow' | 'playbackTrace' | 'captureStepShot' | 'locateHighlight'; args: unknown[]; expectedPort?: number };
 type RpcRes = { id: number; ok: true; result?: unknown } | { id: number; ok: false; error: string };
 /** 服务端主动推送消息（非请求/响应），用于录制增量事件、运行进度等。 */
 type WsEvent = { type: 'event'; event: string; data: unknown };
@@ -280,7 +280,7 @@ export function attachKernelBridge(
           send({ id: req.id, ok: true, result: undefined });
           return;
         }
-        if (method === 'startRecording' || method === 'startPick') {
+        if (method === 'startRecording' || method === 'startPick' || method === 'startScopedPick') {
           session.assertIdle();
           // Reject before changing ownership or dispatching to an adapter that may start polling.
           // Older adapters only report connection success through this bridge.
@@ -297,8 +297,12 @@ export function attachKernelBridge(
           send({ id: req.id, ok: true, result: await recording.stop(ws) });
           return;
         }
-        if (method === 'startPick') {
-          await picking.start(ws);
+        if (method === 'startPick' || method === 'startScopedPick') {
+          const args = req.args ?? [];
+          if (method === 'startPick' && (!Array.isArray(args) || args.length)) {
+            throw new Error('普通点选不接受参数');
+          }
+          await picking.start(ws, method === 'startScopedPick' ? readPickScope(args) : undefined);
           send({ id: req.id, ok: true, result: undefined });
           return;
         }

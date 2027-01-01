@@ -1,3 +1,4 @@
+import type { PickScope } from '../types/pick';
 import type { Locator } from '../types/step';
 import type { InteractionEvent } from '../recorder/recorder';
 import type { RecordingCoverage } from '../recorder/coverage';
@@ -101,8 +102,8 @@ export interface Recordable {
  * 旧内核可不实现，UI 侧点选按钮据此降级为禁用。
  */
 export interface Pickable {
-  /** 进入点选态：注入一次性监听，用户在靶机点击元素后回调 onPick 并自动停止。 */
-  startPick(onPick: (locator: Locator, targetId?: string) => void, onUnavailable?: () => void): void | Promise<void>;
+  /** When frameText is set, accept the click only inside that unique live detail document. */
+  startPick(onPick: (locator: Locator, targetId?: string) => void, onUnavailable?: () => void, scope?: PickScope): void | Promise<void>;
   /** 取消点选：移除监听，丢弃未命中的会话。 */
   cancelPick(): void | Promise<void>;
 }

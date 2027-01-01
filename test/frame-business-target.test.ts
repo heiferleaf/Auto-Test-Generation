@@ -198,7 +198,10 @@ describe('工作台中的详情页目标', () => {
     if (!grouped) expect(image()).toBe(lastShot);
     app.click('edit');
     app.click('pick');
-    await vi.waitFor(() => expect(app.requests.filter(request => request.method === 'startPick')).toHaveLength(1));
+    const starts = () => app.requests.filter(request => ['startPick', 'startScopedPick'].includes(request.method))
+      .map(({ method, args }) => ({ method, args }));
+    await vi.waitFor(() => expect(starts()).toHaveLength(1));
+    expect(starts()).toStrictEqual([{ method: 'startScopedPick', args: [{ frameText: detail.frameText }] }]);
     app.emit('pick', { targetId: 'temporary-child-79', locator: picked });
     await vi.waitFor(() => expect(displayedText(app.document.querySelector('[data-edit-area]')!)).toContain(picked.name));
     const notices = () => Array.from(app.document.querySelectorAll(

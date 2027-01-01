@@ -168,13 +168,17 @@
     .ui-shell-insert-wrap { position: relative; display: inline-flex; }
 
     .ui-shell-insert-menu {
-      position: absolute; top: calc(100% + 6px); left: 0; bottom: auto; width: 200px; background: var(--btn);
-      border: 1px solid #557085; border-radius: 6px; padding: 6px; z-index: 8;
+      position: absolute; top: calc(100% + 6px); left: 0; bottom: auto; width: min(246px, 66vw); background: var(--btn);
+      max-height: min(62vh, 426px); overflow: auto; overscroll-behavior: contain;
+      border: 1px solid #557085; border-radius: 8px; padding: 10px; z-index: 8;
       box-shadow: 0 8px 24px rgba(0,0,0,.32);
     }
-    .ui-shell-insert-item { display: block; width: 100%; text-align: left; margin: 2px 0; }
-    .ui-shell-actions .ui-shell-insert-item { display: flex; justify-content: flex-start; }
-    .ui-shell-insert-off { color: var(--muted); font-size: 11px; padding: 7px 10px; }
+    .ui-shell-insert-options {
+      display: grid; grid-template-columns: 1fr 1fr; gap: 4px; margin-top: 9px; padding-top: 9px;
+      border-top: 1px solid var(--line);
+    }
+    .ui-shell-actions .ui-shell-insert-item { justify-content: flex-start; padding: 7px 8px; border-color: transparent; }
+    .ui-shell-insert-off { color: var(--muted); font-size: 11px; padding: 8px 4px 0; }
 
     .ui-shell-cfg {
       min-width: 0; background: var(--panel);
@@ -458,6 +462,11 @@
     }
     .ui-shell-assert-hint { color: var(--muted); font-size: 11px; line-height: 1.4; }
     .ui-shell-edit-title { font-size: 13px; font-weight: 500; color: var(--text); }
+    .ui-shell-action-target, .ui-shell-action-value { display: grid; gap: 8px; min-width: 0; }
+    .ui-shell-action-target .ui-shell-encap { overflow-wrap: anywhere; }
+    .ui-shell-action-target details > label { margin: 8px 0; }
+    .ui-shell-action-value button { justify-self: start; }
+    .ui-shell-edit-area [data-edit-error] { font-size: 13px; color: var(--text-danger); line-height: 1.5; }
     .ui-shell-edit-field { display: flex; flex-direction: column; gap: 4px; color: var(--muted); font-size: 12px; }
     .ui-shell-edit-field input, .ui-shell-edit-field select, .ui-shell-edit-field textarea {
       background: var(--input); border: 1px solid var(--line); color: var(--text);

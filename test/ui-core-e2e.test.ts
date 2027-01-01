@@ -320,17 +320,21 @@ describe('UI 主链路 e2e（DOM 事件委托入口）', () => {
     expect(mount.getAttribute('data-layout')).toMatch(/^(flow|shot)$/);
   });
 
-  it('插入：点击「插入步骤」展开 3 类菜单（wait/waitUntil/assert），不含 click/repeat', () => {
+  it('插入菜单提供五类动作、两类等待和断言，分支与循环仍由组操作创建', () => {
     const { mount } = bootShell(kernel, seed);
     click(mount.querySelector('[data-action="insert"]'));
     const types = Array.from(mount.querySelectorAll('[data-insert-type]')).map((e) => e.getAttribute('data-insert-type'));
-    expect(types.sort()).toEqual(['assert', 'wait', 'waitUntil']);
-    expect(types).not.toContain('click');
-    expect(types).not.toContain('fill');
-    expect(types).not.toContain('repeat'); // 循环走组操作（§2.5），不进插入菜单
+    expect(types.sort()).toEqual(['assert', 'click', 'fill', 'hover', 'select', 'selectFile', 'wait', 'waitUntil']);
+    const labels = {
+      click: /点击|单击/, fill: /输入|填写/, select: /下拉|选择选项/, hover: /悬停|悬浮|移入/, selectFile: /文件|附件/,
+      wait: /等待.*时间|延时|延迟|定时/, waitUntil: /等待.*条件|条件.*等待|等待.*元素/, assert: /断言|校验/,
+    };
+    for (const [type, label] of Object.entries(labels)) {
+      expect(mount.querySelector('[data-insert-type="' + type + '"]')?.textContent, type).toMatch(label);
+    }
   });
 
-  it('插入 wait：点 4 类菜单中的 wait → 列表 +1 且类型为 wait', () => {
+  it('插入 wait：点菜单中的 wait → 列表 +1 且类型为 wait', () => {
     const { shell, mount } = bootShell(kernel, seed);
     click(mount.querySelector('[data-action="insert"]'));
     click(mount.querySelector('[data-insert-type="wait"]'));

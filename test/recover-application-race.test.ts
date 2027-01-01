@@ -281,7 +281,7 @@ it('尚未点重新连接时另一客户端先接入不同软件，首次和后�
   expect(business().map(r => r.method)).toEqual([]);
 });
 
-it('软件掉线后同一工作台直接恢复原端口，本页自动恢复可用，只有用户点击才执行一次', async () => {
+it.each(['确认', '取消'])('同一工作台恢复原端口，未确认的修改拦截运行，%s后再次点击才执行一次', async choice => {
   const ui = await editingPage();
   ui.publish(online(first));
   await vi.waitFor(() => {
@@ -290,9 +290,41 @@ it('软件掉线后同一工作台直接恢复原端口，本页自动恢复可�
     expect(ui.button('pick')?.disabled).toBe(false);
   });
   expect(ui.input()?.value).toBe(ui.typed);
+  expect(ui.doc.activeElement).toBe(ui.input());
   expect(await ui.exported()).toEqual(ui.script);
   const business = () => ui.deliveries.slice(ui.start).filter(r =>
     ['connect', 'playback', 'startRecording', 'startPick'].includes(r.method));
+  expect(business()).toEqual([]);
+
+  // 连接恢复只解除离线限制，仍须处理当前表单，不能误跑已保存的旧稿。
+  const notices = () => Array.from(ui.doc.querySelectorAll<HTMLElement>(
+    '[data-banner],[data-run-notice],[data-edit-error],[role="alert"],[role="status"],[aria-live]',
+  )).filter(node => {
+    if (node.closest('[hidden],[aria-hidden="true"],details:not([open])')) return false;
+    for (let item: HTMLElement | null = node; item; item = item.parentElement) {
+      const style = getComputedStyle(item);
+      if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+    }
+    return true;
+  }).map(node => node.textContent?.trim() ?? '');
+  const previous = new Set(notices());
+  ui.click('run-all');
+  await vi.waitFor(() => {
+    const fresh = notices().filter(text => !previous.has(text));
+    expect(fresh.join(' ')).toMatch(/确认|确定|关闭|取消|保存/);
+  });
+  await ui.flush();
+  expect(business()).toEqual([]);
+  expect(ui.input()?.value).toBe(ui.typed);
+  expect(ui.doc.activeElement).toBe(ui.input());
+  expect(await ui.exported()).toEqual(ui.script);
+
+  ui.click(choice === '确认' ? 'save-edit' : 'close-inspector');
+  const expected = choice === '确认' ? draft(ui.typed) : ui.script;
+  const saved = await ui.exported();
+  expect(saved.steps).toEqual(expected.steps);
+  if (choice === '取消') expect(saved).toEqual(ui.script);
+  await ui.flush();
   expect(business()).toEqual([]);
   ui.click('run-all');
   await vi.waitFor(() => {
@@ -300,7 +332,8 @@ it('软件掉线后同一工作台直接恢复原端口，本页自动恢复可�
     expect(ui.button('run-all')?.disabled).toBe(false);
   });
   await ui.flush();
-  expect(business().map(r => [r.connection, r.method, (r.args?.[0] as Script).steps])).toEqual([[1, 'playback', ui.script.steps]]);
+  expect(business().map(r => [r.connection, r.method, (r.args?.[0] as Script).steps])).toEqual([[1, 'playback', expected.steps]]);
+  expect(business()[0].args?.[1] ?? null).toBeNull();
 });
 
 it('网页只带刚读取的原会话和最新修订恢复，在接入答复前遇到竞争也不改稿或派发业务', async () => {

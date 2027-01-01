@@ -12,7 +12,7 @@
 
 ## 下拉选项
 
-遇到原生 `select` 时用 `page.read_options({targetId,locator})` 查看分组、真实值、显示标签、是否已选和禁用。按 `nextOffset` 传下一次 `offset`，直到返回 null。快照文本可能截断，定位优先用控件名或测试标识。
+遇到原生 `select` 时用 `page.read_options({targetId,locator})` 查看分组、真实值、显示标签、是否已选和禁用。同一定位里的线索都要描述选框自身。若只有外层卡片有标识，用 `{"css":"[data-testid=order-B] select"}` 限定卡片内的选框。按 `nextOffset` 传下一次 `offset`，直到返回 null。快照文本可能截断，定位优先用控件名或测试标识。
 
 脚本用 `type:"select"`，在 `params` 写唯一实际值 `{"value":"transit"}`，包括明确的空串。值重复时可改用唯一的 `{"optionText":"公共交通"}` 精确匹配标签。两者只写一项，不用序号。选择可能立即触发保存，先核对授权，复读已选状态并检查实际效果。自绘菜单按真实按钮与选项分别点击。
 

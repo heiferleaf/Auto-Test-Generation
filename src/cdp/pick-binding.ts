@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import { PICK_DRAIN, PICK_INJECT, PICK_STOP } from '../recorder/inject';
+import { PICK_DRAIN, pickInjection, PICK_STOP } from '../recorder/inject';
 import type { CdpTarget } from './webview-session';
+import type { PickAction } from '../types/pick';
 
 export const PICK_READY_MS = 3_000;
 const RELEASE_MS = 800;
@@ -14,7 +15,7 @@ export function pickOwner() {
 }
 type Owner = ReturnType<typeof pickOwner>;
 
-function install(owner: Owner, guest: boolean): string {
+function install(owner: Owner, guest: boolean, guard?: string, action?: PickAction): string {
   return `(() => {
     ${guest ? `// Same-origin descendants can trade visibility without creating a new context.
       for (let view = window, depth = 0; view !== view.top; depth++) {
@@ -38,7 +39,7 @@ function install(owner: Owner, guest: boolean): string {
       ${PICK_STOP};
     };
     lease.timer = setTimeout(expire, ${LEASE_MS});
-    ${PICK_INJECT};
+    ${pickInjection(guard, action)};
     return true;
   })()`;
 }
@@ -78,7 +79,10 @@ export class PickBinding {
   pending?: Promise<unknown>;
   started = 0;
 
-  constructor(private readonly target: CdpTarget, private readonly owner: Owner) {}
+  constructor(
+    private readonly target: CdpTarget, private readonly owner: Owner,
+    private readonly guard?: string, private readonly action?: PickAction,
+  ) {}
 
   async poll(): Promise<unknown> {
     this.started = Date.now();
@@ -87,7 +91,7 @@ export class PickBinding {
     const found = await Promise.all(ids.map(async id => {
       if (!this.worlds.has(id)) {
         this.worlds.set(id, 'starting');
-        const active = await this.target.evaluate(install(this.owner, id !== undefined), id);
+        const active = await this.target.evaluate(install(this.owner, id !== undefined, this.guard, this.action), id);
         if (active === 'inaccessible') this.worlds.set(id, 'inaccessible');
         else if (active === true) this.worlds.set(id, 'active');
         else if (!this.closed) throw new Error('点选监听已被占用或已失效');
@@ -95,6 +99,7 @@ export class PickBinding {
       if (!this.closed && this.worlds.get(id) === 'active') return this.target.evaluate(drain(this.owner), id);
     }));
     if (!this.closed && !ids.some(id => this.worlds.get(id) === 'active')) throw new Error('此页面没有可用的点选监听');
+    if (found.includes('wrong-frame')) throw new Error('选中对象不属于指定业务子页');
     return found.find(Boolean);
   }
 

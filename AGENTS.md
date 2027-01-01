@@ -6,7 +6,7 @@
 - 首次使用先告知 MCP 配有可视化创建、查看、修改和运行脚本的网页工作台，不自动打开。生成新稿前由用户选择保存位置，已指定就沿用，未指定先询问。接入由 Agent 处理。操作方法只在 `electron-cdp-test` 的对应主题页维护，功能分析和工具用法分开。
 
 - [需求与 UC](docs/requirements/requirements.md) 定义正确结果。[执行时序与决策](docs/design/electron-coverage-and-replay.md)、[接口设计](docs/design/design.md)、[架构](docs/architecture/architecture.md)、[工作台](docs/design/visual-mask-ui-spec.md) 约束实现。更新受影响的[实施计划](docs/plan/plan.md)、[测试说明](docs/test/test-cases.md)和[已知缺口](docs/audit/2026-11-21-open-requirements.md)。历史审计编号继续沿用。
-- 两个入口共享 Script、会话与执行器。功能从业务组、条件、步骤和结果派生。版本差异由 Agent 判断。外部网络采集、外站闭环不在范围内。暂缓仅特殊按键或手势可触发的任务。文件选择支持 Agent 写稿、回放和展示，手工捕获另验。
+- 两个入口共享 Script、会话与执行器。功能从业务组、条件、步骤和结果派生。版本差异由 Agent 判断。外部网络采集、外站闭环不在范围内。暂缓仅特殊按键或手势可触发的任务。文件选择支持 Agent 和工作台编写、回放和展示，手工捕获系统选框另验。
 - 按能力分层。软件名、安装路径、业务文案和专用选择器留在启动配置、业务稿或样例中。通用层不得靠识别应用名分支解决问题。用户无需填写技术窗口标识。
 - 主栈为 TypeScript、Node、npm、Vitest、Playwright/CDP、stdio MCP。项目配置在 `.codex/config.toml`，静默启动 `npm --silent run mcp`。stdout 保留给协议。使用项目和依赖支持的 Node 版本。未确认不换主栈。
 
