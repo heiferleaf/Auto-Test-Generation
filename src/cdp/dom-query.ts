@@ -2,6 +2,7 @@ import { MODAL_SCOPE_SOURCE } from './modal-scope';
 import { REGION_EXPOSED_SOURCE } from './region-hit';
 import { REQUIRE_VISIBLE_FRAME_HOSTS } from './frame-hit-point';
 import { OPEN_ROOT_READER } from './dom-access';
+import { INPUT_ACTION_TYPE, BUTTON_ACTION_TYPE } from './recorded-path';
 import { CHECK_MENU_OWNER } from './menu-owner';
 import { hasLongExactCaption, LONG_CAPTION_SUBJECT_SOURCE } from './long-caption';
 import type { Locator } from '../types/step';
@@ -329,8 +330,6 @@ export function hasScopedExactText(locator: Locator): boolean {
   return !!locator?.css && !locator.xpath && locator.textExact === true && !!locator.text?.trim();
 }
 
-const inputActionTypeSuffix = /\[type="(button|submit|reset)" i\]$/;
-
 function isRecorderChildPath(parts: string[]): boolean {
   return parts.every((part, index) => {
     if (index === 0 && part.startsWith('#')) {
@@ -344,12 +343,13 @@ function isRecorderChildPath(parts: string[]): boolean {
 
 /** A recorder-generated child path can retain its CSS match after two neighboring buttons swap. */
 export function hasRecordedButtonPosition(loc: Locator): boolean {
-  if (!loc?.css || loc.text || loc.xpath) return false;
+  if (!loc?.css || loc.xpath) return false;
   if (loc.role && loc.role !== 'button') return false;
+  if (loc.text && !(loc.textExact && loc.name && BUTTON_ACTION_TYPE.test(loc.css))) return false;
   // A recorded input action must retain its type even if an unusual selector cannot use sibling fallback.
-  if (loc.role === 'button' && inputActionTypeSuffix.test(loc.css)) return true;
+  if (loc.role === 'button' && INPUT_ACTION_TYPE.test(loc.css)) return true;
   if (!loc.name?.trim() || !loc.css.includes(':nth-of-type(')) return false;
-  const parts = loc.css.split(' > ');
+  const parts = loc.css.replace(BUTTON_ACTION_TYPE, '').split(' > ');
   return parts.length > 1 && (loc.role === 'button' || parts[parts.length - 1].split(':')[0] === 'button')
     && isRecorderChildPath(parts);
 }
@@ -357,8 +357,9 @@ export function hasRecordedButtonPosition(loc: Locator): boolean {
 /** Relax just the nearest sibling index. All other structural constraints still identify the local operation area. */
 function recordedButtonCandidatesSource(locator: Locator, visibleOnly: boolean): string {
   const css = locator.css!;
-  const inputType = css.match(inputActionTypeSuffix)?.[1];
-  const path = inputType ? css.replace(inputActionTypeSuffix, '') : css;
+  const inputType = css.match(INPUT_ACTION_TYPE)?.[1];
+  const buttonConstraint = css.match(BUTTON_ACTION_TYPE)?.[0];
+  const path = css.replace(inputType ? INPUT_ACTION_TYPE : BUTTON_ACTION_TYPE, '');
   const parts = path.split(' > ');
   const indexed = isRecorderChildPath(parts) ? parts.map(part => part.includes(':nth-of-type(')).lastIndexOf(true) : -1;
   const areaPath = indexed > 0 && (locator.name || locator.testId) ? parts.slice(0, indexed).join(' > ') : '';
@@ -384,6 +385,8 @@ function recordedButtonCandidatesSource(locator: Locator, visibleOnly: boolean):
     };
     const matchesButton = node => roleOf(node) === 'button' && (!loc.testId || attrOf(node, 'data-testid') === loc.testId)
       && ${inputType ? `(node.localName === 'input' && node.type === ${JSON.stringify(inputType)})` : 'true'}
+      ${buttonConstraint ? `&& Element.prototype.matches.call(node, ${JSON.stringify(buttonConstraint)})` : ''}
+      ${locator.text ? '&& renderedTextOf(node) === loc.text' : ''}
       && matchesName(node);
     const positioned = cssCandidates(${JSON.stringify(path)}).filter(matchesButton);
     const visible = positioned.filter(visibleOf);
@@ -398,11 +401,13 @@ function recordedButtonCandidatesSource(locator: Locator, visibleOnly: boolean):
     // A wrapper may move within a toolbar. Do not cross a separate toolbar, form, or named group on the way there.
     const boundary = 'nav,section,aside,header,main,dialog,fieldset,form,[role="toolbar"],[role="group"],[role="navigation"],[role="dialog"],[aria-label],[aria-labelledby]';
     const inArea = node => {
-      for (let parent = node.parentElement || node.getRootNode().host; parent; parent = parent.parentElement || parent.getRootNode().host) {
+      // A legacy child path may put the movable index on a shadow host.
+      // Allow repositioning within the original component, never in a neighboring host.
+      for (let parent = node.parentElement; parent; parent = parent.parentElement) {
         if (parent === area) return true;
         if (Element.prototype.matches.call(parent, boundary)) return false;
       }
-      return false;
+      return node.getRootNode().host === area;
     };
     const peers = cssCandidates(${JSON.stringify(parts.join(' > '))}).filter(node => inArea(node) && matchesButton(node) && visibleOf(node));
     return peers.length ? peers : hiddenPosition;
@@ -568,9 +573,11 @@ export function disambiguation(locator?: Locator): string {
     : '；请核对所属区域，用唯一的 testId 或区域内的 CSS 选择器区分';
 }
 
-/** A missing recorded path may only fall back to its stable key without other clues. */
+/** Legacy clicks can recover a renamed element ID. Never discard a containing
+ * row, component, or command type just because only one test ID remains. */
 export function canRecoverTestId(loc: Locator): boolean {
-  return !!loc.css && !!loc.testId && !loc.xpath && !loc.name && !loc.text && !loc.role;
+  if (!loc.css || !loc.testId || loc.xpath || loc.name || loc.text || loc.role) return false;
+  return loc.css.startsWith('#') && isRecorderChildPath([loc.css]);
 }
 
 /** Playwright supplies a structural candidate set. Recheck all business clues even after it shrinks to one. */
@@ -694,7 +701,7 @@ export function elementOperationSource(locator: Locator, operation: string, opti
     ${options?.observeText ? `const textOf = nativeObservationText; ${NAME_HELPERS} ${VISIBILITY_SOURCE}`
       : options?.controlReader ? `${NATIVE_OBSERVATION_TEXT} ${options.controlReader}
         ${NAME_HELPERS} ${VISIBILITY_SOURCE} const modal = (${MODAL_SCOPE_SOURCE})(document);` : READ_HELPERS}
-    ${exact || options?.readRenderedText ? RENDERED_TEXT_SOURCE : ''}
+    ${exact || options?.readRenderedText || (locator?.text && hasRecordedButtonPosition(locator)) ? RENDERED_TEXT_SOURCE : ''}
     if (!['role','name','text','testId','css','xpath'].some(key => loc[key] !== undefined && loc[key] !== '')) {
       throw new Error('LOCATOR_EMPTY: 需要元素定位');
     }

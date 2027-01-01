@@ -8,6 +8,7 @@
 // TrustedHTML 兼容：仅用 createElement / 属性赋值，不碰 innerHTML。
 
 import type { Locator } from '../types/step';
+import { RECORDED_PATH_SOURCE } from '../cdp/recorded-path';
 import { EDITING_HOST_SOURCE } from '../cdp/editing-host';
 import { REGION_EXPOSED_SOURCE } from '../cdp/region-hit';
 import { MODAL_ANCESTORS } from '../cdp/modal-scope';
@@ -119,28 +120,7 @@ const ATG_LOCATOR_HELPERS = `(() => {
     if (focusIndexOf(el) >= 0) return true;
     return includeClickHandler && hasClickHandler(el) && window.__atgActionable(el);
   };
-  window.__atgCssPath = (el, scopeAction) => {
-    const parts = [];
-    let cur = el, depth = 0;
-    const includeHosts = scopeAction && !!el.getRootNode().host;
-    while (cur && cur.nodeType === 1 && (includeHosts || depth < 10)) {
-      let seg = cur.tagName.toLowerCase();
-      if (cur.id && !includeHosts) {
-        const id = window.CSS?.escape ? window.CSS.escape(cur.id) : (/^[a-z_][a-z0-9_-]*$/i.test(cur.id) ? cur.id : null);
-        if (id) { parts.push('#' + id); break; }
-      }
-      // Direct children of a ShadowRoot also need sibling indices to distinguish adjacent cards.
-      const parent = cur.parentNode;
-      if (parent) {
-        const sibs = Array.from(parent.children).filter(c => c.tagName === cur.tagName);
-        if (sibs.length > 1) seg += ':nth-of-type(' + (sibs.indexOf(cur) + 1) + ')';
-      }
-      parts.push(seg);
-      // Shadow-local ids and paths can occur in multiple component instances. Include each host.
-      cur = cur.parentElement || (includeHosts ? parent?.host : null); depth++;
-    }
-    return parts.reverse().join(' > ');
-  };
+  ${RECORDED_PATH_SOURCE}
   // 由 ev.target 向上取最近的可交互祖先；装饰 role / 0 尺寸 overlay 继续往上。找不到则 null（调用方丢弃该步）。
   window.__atgResolve = (el) => {
     // Slots and shadow hosts can own the action reached by a composed pointer event.
@@ -206,8 +186,19 @@ const ATG_LOCATOR_HELPERS = `(() => {
   };
   window.__atgEncodeLocator = (node, inheritName, scopeAction = false) => {
     if (!node) return {};
-    // A selection must keep its own accessible label through a change of option.
-    // Use the same name as the snapshot for both recorded actions and picked controls.
+    // Playback checks the user-visible label, not the form key or the editable draft.
+    // A textarea can have initial text in the DOM even after its value has changed.
+    if (node.localName === 'textarea'
+        || (node.localName === 'input' && (window.__atgFillable(node) || node.type === 'file'))) {
+      const label = nameOf(node, undefined, { text: '' });
+      const role = attrOf(node, 'role');
+      return {
+        ...(role && !/^(presentation|none)$/i.test(role) ? { role } : {}),
+        css: window.__atgCssPath(node, true) || undefined,
+        testId: attrOf(node, 'data-testid') || undefined,
+        ...(label?.trim() && !window.__atgIsHelpName(label) ? { name: label, textExact: true } : {}),
+      };
+    }
     if (node.localName === 'select') {
       return {
         name: nameOf(node)?.trim() || undefined,
@@ -223,7 +214,7 @@ const ATG_LOCATOR_HELPERS = `(() => {
     const roleLc = (roleAttr || '').toLowerCase();
     const fillable = window.__atgFillable(node);
     const path = window.__atgCssPath(node, scopeAction);
-    const css = path && nativeButton && inputButton ? path + '[type="' + node.type + '" i]' : path || undefined;
+    const css = path && nativeButton ? commandPath(node, path) : path || undefined;
     const testId = attrOf(node, 'data-testid') || undefined;
     // A command's own label takes precedence over abbreviated text from
     // its children. Tab order does not determine the identity of a button.
@@ -237,10 +228,14 @@ const ATG_LOCATOR_HELPERS = `(() => {
           || (focusable && (!roleOf(node) || roleLc === 'generic' || actionRoles.has(roleLc))))) {
       const label = nameOf(node);
       const caption = handlerCaption ? handlerText(node) : textOf(node).trim();
+      // Names can be inherited from descendants. Check the visible verb independently
+      // of how that name was computed, even when they happen to be identical today.
+      const visibleTitle = nativeButton && !inputButton ? renderedTextOf(node) : '';
       if (label || caption) return {
         ...(roleAttr && roleLc !== 'generic' ? { role: roleAttr } : {}),
         css, testId,
         ...(label ? { name: label } : { text: caption }),
+        ...(visibleTitle ? { text: visibleTitle } : {}),
         textExact: true,
       };
     }
@@ -272,8 +267,9 @@ const ATG_LOCATOR_HELPERS = `(() => {
     return loc;
   };
   // 动作录制解析可执行祖先；条件点选保留实际观察对象，只共用编码。
-  window.__atgLocOf = (el) => window.__atgEncodeLocator(window.__atgResolve(el), true);
+  window.__atgLocOf = (el) => window.__atgEncodeLocator(window.__atgResolve(el), true, true);
   window.__atgObservationOf = (el) => window.__atgActionable(el) ? window.__atgEncodeLocator(el, false) : {};
+  window.__atgClickLocator = node => window.__atgEncodeLocator(node, window.__atgInteractive(node, false), true);
 })()`;
 
 /** Leave headroom for the existing 200ms poll, including background timer coalescing. */
@@ -366,7 +362,7 @@ export const RECORD_INJECT = ATG_LOCATOR_HELPERS + `;(() => {
   };
   const locOf = (el) => window.__atgLocOf(el);
   // A roleless handler's caption is visible text. An ancestor's label would describe another object.
-  const clickLocator = node => window.__atgEncodeLocator(node, window.__atgInteractive(node, false), true);
+  const clickLocator = window.__atgClickLocator;
   const sameLocator = (a, b) => (a.name||null) === (b.name||null) && (a.testId||null) === (b.testId||null) && (a.css||null) === (b.css||null);
   const isFillable = (el) => window.__atgFillable(el);
   const fillableOf = (el) => {

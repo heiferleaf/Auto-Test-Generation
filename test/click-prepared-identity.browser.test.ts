@@ -7,6 +7,7 @@ import type { RunResultWithProgress } from '../src/types/run';
 import { SCRIPT_SCHEMA, type Locator, type Script, type Step } from '../src/types/step';
 import { surfaces, type Surface, useScopedClickSession } from './helpers/scoped-click-session';
 import { expectReadFailure } from './helpers/read-text-failure';
+import { expectTargetRefusal } from './helpers/target-refusal';
 
 const executablePath = process.env.ATG_RENDERED_TEXT_ELECTRON;
 type Change = '稳定' | '换按钮' | '仅换接收按钮' | '仅换定位文案' | '原件改成删除';
@@ -288,6 +289,88 @@ describe.runIf(!!executablePath)('预拍后点击仍属于原订单', () => {
   }
 
   describe.each(surfaces)('%s', surface => {
+    it('Agent 用订单区域 CSS 和共用 testId 只点第二单，标识冲突或区域消失后不得改点唯一剩余按钮', async () => {
+      const targets = await (mounted ??= mount());
+      const id = 'sign-order-B';
+      const script: Script = { schema: SCRIPT_SCHEMA, app: { name: '订单' }, steps: [
+        { id, type: 'click', source: 'agent', target: targets[surface], locator: { css: '#order-B button', testId: 'sign' } },
+      ] };
+      const run = () => call<RunResultWithProgress>('actions.execute_steps', { script, includeProgress: true });
+      const orders = ['A', 'B'].map(order => `<section id="order-${order}">订单 ${order}
+        <button type="button" data-testid="sign">确认签收</button><output>0</output></section>`).join('');
+      // 内嵌页有自己的指针状态。移到两处空白区域，避免上次合法点击掩盖下一次误移入。
+      async function parkPointer() {
+        await session.page.mouse.move(820, 680);
+        await session.page.locator('webview').evaluate(view =>
+          (view as HTMLElement & { sendInputEvent(event: object): Promise<void> })
+            .sendInputEvent({ type: 'mouseMove', x: 700, y: 240 }));
+      }
+      await parkPointer();
+      onTestFinished(async () => { await Promise.all(surfaces.map(s => inspect(s, 'window.stopProbe?.()'))); });
+      await Promise.all(surfaces.map(s => inspect(s, `(() => {
+        window.stopProbe?.();
+        const main = document.querySelector('main');
+        main.innerHTML = '<style>main { height:140px }</style>' + ${JSON.stringify(orders)};
+        const buttons = Array.from(main.querySelectorAll('button'));
+        const counts = buttons.map(button => button.nextElementSibling);
+        const events = [];
+        // 按钮脱离文档后也保留回执，避免向旧节点派发却被判作安全停止。
+        buttons.forEach((button, index) => {
+          const order = button.parentElement.id;
+          const types = ['pointerdown', 'mousedown', 'click', 'pointerenter', 'mouseenter'];
+          for (const type of types) button.addEventListener(type, event => {
+            if (type.endsWith('enter') && ${s === surface} && order === 'order-B' &&
+                button.isConnected && button.dataset.testid === 'sign') return;
+            events.push([order, type, event.isTrusted]);
+            if (type === 'click') counts[index].value = String(Number(counts[index].value) + 1);
+          });
+        });
+        window.readProbe = () => ({
+          available: Array.from(main.querySelectorAll('button')).filter(button => {
+            const r = button.getBoundingClientRect();
+            return document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2) === button;
+          }).map(button => [button.parentElement.id, button.dataset.testid]),
+          counts: counts.map(output => output.value), events,
+        });
+        window.stopProbe = () => { main.replaceChildren(); delete window.readProbe; delete window.stopProbe; };
+      })()`)));
+      const click = ['pointerdown', 'mousedown', 'click'].map(type => ['order-B', type, true]);
+      let signed = 0;
+      async function verify(secondTestId: string | null = 'sign') {
+        for (const s of surfaces) {
+          const total = s === surface ? signed : 0;
+          const testId = s === surface ? secondTestId : 'sign';
+          expect(await inspect(s, 'window.readProbe()'), s).toEqual({
+            available: testId === null ? [['order-A', 'sign']] : [['order-A', 'sign'], ['order-B', testId]],
+            counts: ['0', String(total)],
+            events: Array.from({ length: total }, () => click).flat(),
+          });
+        }
+      }
+      async function sign() {
+        await verify();
+        const result = await run();
+        signed++;
+        await verify();
+        expect(result, result.error).toMatchObject({ ok: true, progress: { [id]: 'pass' } });
+        await parkPointer();
+      }
+      async function expectRefusal(secondTestId: string | null) {
+        await verify(secondTestId);
+        const refused = await run();
+        await verify(secondTestId);
+        expectTargetRefusal(refused, id);
+        expect(refused.progress).toEqual({ [id]: 'fail' });
+      }
+      await sign();
+      await inspect(surface, 'document.querySelector("#order-B button").dataset.testid = "cancel"');
+      await expectRefusal('cancel');
+      await inspect(surface, 'document.querySelector("#order-B button").dataset.testid = "sign"');
+      await sign();
+      await inspect(surface, 'document.querySelector("#order-B").remove()');
+      await expectRefusal(null);
+    }, 30_000);
+
     for (const mode of ['稳定', '换按钮'] as const) {
       it.each(direct)('%s 定位按钮，预拍后' + mode, (_, locator) => exercise(surface, locator, false, mode), 30_000);
     }

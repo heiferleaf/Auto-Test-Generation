@@ -14,7 +14,7 @@ export const REGION_EXPOSED_SOURCE = `(region, allowOffscreen = false) => {
   if (typeof doc.elementFromPoint !== 'function') return true;
   const hitAt = ${DEEP_HIT_SOURCE};
   const parent = node => node.assignedSlot || node.parentElement || node.getRootNode().host;
-  const editor = region.isContentEditable || region.editContext || region.matches('[role="code" i]');
+  const editor = region.isContentEditable || region.editContext || Element.prototype.matches.call(region, '[role="code" i]');
   const independent = editor && (() => {
     ${CLICK_SUBJECT_SOURCE}
     return node => !node.editContext && (independentAction(node) ||
@@ -23,7 +23,7 @@ export const REGION_EXPOSED_SOURCE = `(region, allowOffscreen = false) => {
   const belongs = hit => {
     for (let node = hit; node; node = parent(node)) {
       if (node === region) return true;
-      if (node.matches('dialog,[role="dialog" i],[role="alertdialog" i]')) return false;
+      if (Element.prototype.matches.call(node, 'dialog,[role="dialog" i],[role="alertdialog" i]')) return false;
       if (independent && independent(node)) return false;
     }
     // A decorative child can delegate every pointer event to its own button.

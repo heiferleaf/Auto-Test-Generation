@@ -491,6 +491,17 @@ describe.runIf(process.env.GENERIC_OBSERVATION_LIVE === '1')('discovering detail
     }
   }, 30_000);
 
+  // Compare DOM identity at recording time. The saved selector may also encode the button's purpose.
+  async function expectRecordedButton(locator: Locator, position: string, name: string) {
+    const button = page.locator(position);
+    expect(await button.getAttribute('aria-label')).toBe(name);
+    expect(locator.css).toBeTruthy();
+    expect(await button.evaluate((original, css) => {
+      const matches = document.querySelectorAll(css);
+      return matches.length === 1 && matches[0] === original;
+    }, locator.css!), locator.css).toBe(true);
+  }
+
   it.each(['moved', 'removed', 'moved under a Chinese ID'] as const)(
     'replays the recorded named button after it was %s from its original position',
     async mode => {
@@ -529,18 +540,31 @@ describe.runIf(process.env.GENERIC_OBSERVATION_LIVE === '1')('discovering detail
       const original = await call<Script>('script.import', { json });
       expect(original.steps).toEqual(steps);
 
-      await mountToolbar(moved ? ['新建定时任务', '清除', '帮助'] : ['新建定时任务', '帮助']);
-      // Prove that the recorded position still resolves, but now belongs to a different business action.
-      const position = original.steps[0].locator?.css;
-      expect(position).toMatch(/:nth-of-type\(/);
-      if (mode === 'moved under a Chinese ID') expect(position).toBe('#操作栏 > button:nth-of-type(1)');
-      expect(await page.locator(position!).getAttribute('aria-label')).toBe('新建定时任务');
-      await call('script.open', { script: original });
-      const result = await call<{ ok: boolean }>('actions.execute_steps', { script: original });
-      expect.soft(result.ok).toBe(moved);
-      expect.soft(await page.locator('output').textContent()).toBe(moved ? '清除\n' : '');
-      expect.soft(await page.getByLabel('查询', { exact: true }).inputValue()).toBe(moved ? '' : '示例查询');
-      expect(await page.locator('dialog').isVisible()).toBe(false);
+      const position = mode === 'moved under a Chinese ID' ? '#操作栏 > button:nth-of-type(1)' : 'main > nav > button:nth-of-type(1)';
+      await expectRecordedButton(original.steps[0].locator!, position, '清除');
+      const scripts = [original];
+      if (mode === 'moved under a Chinese ID') {
+        await page.locator('#操作栏').evaluate(toolbar => {
+          const other = toolbar.cloneNode(true) as HTMLElement;
+          other.id = '历史操作栏';
+          toolbar.before(other);
+        });
+        await expectRecordedButton(original.steps[0].locator!, position, '清除');
+        scripts.push({ ...original, steps: [
+          { ...steps[0], locator: { css: position, role: 'button', name: '清除', textExact: true } },
+        ] });
+      }
+      for (const candidate of scripts) {
+        await mountToolbar(moved ? ['新建定时任务', '清除', '帮助'] : ['新建定时任务', '帮助']);
+        // The original slot now belongs to a different business action.
+        expect(await page.locator(position).getAttribute('aria-label')).toBe('新建定时任务');
+        await call('script.open', { script: candidate });
+        const result = await call<{ ok: boolean }>('actions.execute_steps', { script: candidate });
+        expect.soft(result.ok).toBe(moved);
+        expect.soft(await page.locator('output').textContent()).toBe(moved ? '清除\n' : '');
+        expect.soft(await page.getByLabel('查询', { exact: true }).inputValue()).toBe(moved ? '' : '示例查询');
+        expect(await page.locator('dialog').isVisible()).toBe(false);
+      }
     }, 30_000,
   );
 
@@ -579,8 +603,8 @@ describe.runIf(process.env.GENERIC_OBSERVATION_LIVE === '1')('discovering detail
       const { steps } = await call<Pick<Script, 'steps'>>('record.get_steps');
       expect(steps).toHaveLength(1);
       expect(steps[0].locator).toMatchObject({ name: action });
-      const position = steps[0].locator!.css!;
-      expect(position).toMatch(moves ? /div:nth-of-type\(1\) > button$/ : /div:nth-of-type\(1\) > span > button$/);
+      const position = 'main > nav[aria-label="定时任务"] > div:nth-of-type(1) > ' + (moves ? 'button' : 'span > button');
+      await expectRecordedButton(steps[0].locator!, position, action);
       const script: Script = { schema: SCRIPT_SCHEMA, app: { name: '定时任务' }, steps };
       const { json } = await call<{ json: string }>('script.export', { script });
       const imported = await call<Script>('script.import', { json });
@@ -700,7 +724,8 @@ describe.runIf(process.env.GENERIC_OBSERVATION_LIVE === '1')('discovering detail
     expect(await page.locator('output').textContent()).toBe(receipt);
     const { steps } = await call<Pick<Script, 'steps'>>('record.get_steps');
     expect(steps.map(s => s.type)).toEqual(['click', 'click']);
-    expect(steps[1].locator).toMatchObject({ name: '搜索', css: expect.stringMatching(/div:nth-of-type\(1\) > button$/) });
+    expect(steps[1].locator).toMatchObject({ name: '搜索' });
+    await expectRecordedButton(steps[1].locator!, '#schedule-tools > div:nth-of-type(1) > button', '搜索');
     const script: Script = { schema: SCRIPT_SCHEMA, app: { name: '定时任务' }, steps };
     const { json } = await call<{ json: string }>('script.export', { script });
     const original = await call<Script>('script.import', { json });

@@ -48,14 +48,26 @@ describe('B5 DOM 录制与条件点选', () => {
   });
 
   it('点击嵌套图标时记录按钮的名称和 ID 定位', () => {
-    const { i } = setupNestedButton();
+    const { btn, i } = setupNestedButton();
+    const other = btn.cloneNode(true) as HTMLButtonElement;
+    other.id = 'another-submit-btn';
+    btn.before(other);
     runInWindow(RECORD_INJECT);
     fireClick(i);
     const events = evalInWindow(RECORD_DRAIN) as any[];
     expect(events).toHaveLength(1);
     const loc = events[0].locator;
     expect(loc.name).toBe('提交');
-    expect(loc.css).toBe('#submit-btn');
+    const matches = () => document.querySelectorAll(loc.css);
+    expect(matches()).toHaveLength(1);
+    expect(matches()[0]).toBe(btn);
+    btn.id = 'renamed-submit-btn';
+    expect(matches()).toHaveLength(0);
+    btn.id = 'submit-btn';
+    expect(matches()[0]).toBe(btn);
+    expect(btn.type).toBe('submit');
+    btn.type = 'button';
+    expect(matches()).toHaveLength(0);
   });
 
   it('连续输入拼音和中文终值，保留一个 fill 及正确输入框', () => {
