@@ -5,7 +5,7 @@ import { DISCLOSURE_SUMMARY_SOURCE } from './click-handler';
 import { cssCandidatesSource, ELEMENT_NAME_SOURCE, elementOperationSource, namedSubjects, visibleSubjectSource } from './dom-query';
 import { MODAL_SCOPE_SOURCE } from './modal-scope';
 import { REQUIRE_EXPOSED_SOURCE } from './region-hit';
-import { NATIVE_INPUT_VALUE_SOURCE } from './native-fill';
+import { NATIVE_INPUT_VALUE_SOURCE, TEXTAREA_VALUE_SOURCE } from './native-fill';
 import { DRAFT_READBACK } from './draft-readback';
 import { pageWriteFailure } from './action-outcome';
 
@@ -175,17 +175,21 @@ const TRUSTED_EDIT_GUARD = String.raw`
       if (event.type === 'keyup') releaseGuard();
     };
     const options = { capture: true, signal: listeners.signal };
-    for (const type of ['beforeinput', 'keydown', 'keyup']) win.addEventListener(type, guard, options);
-    // Delegated handlers can reassign a focused control. If the editor stops propagation,
-    // check it at that boundary while Chromium can still cancel the default edit.
-    const stopped = event => { if (event.cancelBubble) guard(event); };
-    const bubble = { signal: listeners.signal };
-    for (const type of ['beforeinput', 'keydown']) {
-      // Delegation often stops at the form or a component root. Check that boundary too.
-      for (let node = el; node; node = node.assignedSlot || node.parentNode || node.host) {
-        node.addEventListener(type, stopped, bubble);
+    // A textarea is committed synchronously in its own renderer. There is no
+    // pending keyboard gesture to cancel, even if the driver disconnects here.
+    if (el.localName !== 'textarea') {
+      for (const type of ['beforeinput', 'keydown', 'keyup']) win.addEventListener(type, guard, options);
+      // Delegated handlers can reassign a focused control. If the editor stops propagation,
+      // check it at that boundary while Chromium can still cancel the default edit.
+      const stopped = event => { if (event.cancelBubble) guard(event); };
+      const bubble = { signal: listeners.signal };
+      for (const type of ['beforeinput', 'keydown']) {
+        // Delegation often stops at the form or a component root. Check that boundary too.
+        for (let node = el; node; node = node.assignedSlot || node.parentNode || node.host) {
+          node.addEventListener(type, stopped, bubble);
+        }
+        win.addEventListener(type, guard, bubble);
       }
-      win.addEventListener(type, guard, bubble);
     }
     win.addEventListener('input', event => {
       if (!event.isTrusted || !event.composedPath().includes(el)) return;
@@ -257,6 +261,56 @@ export function editContextSelectionSource(identity: Locator, value: string, own
   }`;
 }
 
+// A controlled pre-edit event has no implicit write. This lets a renderer
+// cancel the operation even when another listener stops propagation. Chromium
+// handles the final whole-field replacement, with one native input/undo step.
+const TEXTAREA_COMMIT = String.raw`
+    const textarea = (${TEXTAREA_VALUE_SOURCE})(el, value);
+    const commitTextarea = () => {
+      const previous = el.value;
+      const check = () => {
+        scope(doc).require(el);
+        if (listeners.signal.aborted) throw new Error('FILL: 编辑监听已失效，未填入');
+        if (lostFocus || !focused() || !stillSelected() || el.value !== previous) {
+          throw selectionError || new Error('FILL: 焦点或编辑对象已变化，未填入');
+        }
+        textarea.check();
+      };
+      check();
+      el.setSelectionRange(0, previous.length);
+      const deleting = textarea.value === '';
+      const details = {
+        cancelable: true, bubbles: true, composed: true,
+        inputType: deleting ? 'deleteContentForward' : 'insertText',
+        data: deleting ? null : textarea.value,
+      };
+      const request = type => {
+        if (!el.dispatchEvent(new InputEvent(type, details))) throw new Error('FILL: 应用取消输入');
+        check();
+        if (el.selectionStart !== 0 || el.selectionEnd !== previous.length) {
+          throw new Error('FILL: 编辑选区已变化，未填入');
+        }
+      };
+      request('beforeinput');
+      if (!deleting) request('textInput');
+      if (deleting && previous === '') {
+        // No native deletion is possible, but a form's saved model may still contain
+        // a previous value. Notify the explicit clear once, then run normal readback.
+        receivedInput = true;
+        el.dispatchEvent(new InputEvent('input', { ...details, cancelable: false }));
+        return true;
+      }
+      const text = doc.createElement('div');
+      text.textContent = textarea.value;
+      // insertText splits each line break into multiple notifications. Escaping
+      // as a single text node prevents both splitting and interpretation as markup.
+      if (!doc.execCommand(deleting ? 'delete' : 'insertHTML', false, text.innerHTML) || !receivedInput) {
+        throw new Error('FILL: 输入结果未确认，未重试。请勿自动重发');
+      }
+      return true;
+    };
+`;
+
 /** Pin the resolved control through focus and beforeinput. A focus handler can open a dialog. */
 export async function fillPinnedField(
   editor: ElementHandle<HTMLElement>, value: string, verifySelection: (() => Promise<void>) | undefined, selection: FieldSelection,
@@ -266,10 +320,12 @@ export async function fillPinnedField(
     ${fieldSelectionSource(selection.identity)}
     ${FOCUS_EDITOR}
     ${TRUSTED_EDIT_GUARD}
+    ${TEXTAREA_COMMIT}
     return {
       // These native controls have no trusted beforeinput. Recheck and
       // apply the value in one renderer turn after asynchronous focus work.
       commitNative() {
+        if (textarea) return commitTextarea();
         const next = (${NATIVE_INPUT_VALUE_SOURCE})(el, value);
         if (next === null) return false;
         scope(doc).require(el);
@@ -284,17 +340,23 @@ export async function fillPinnedField(
         if (el.isConnected && el.value !== next) throw new Error('FILL: 输入已派发，目标实际值不符，未重试');
         return true;
       },
-      release() {
-        releaseGuard();
-        if (misdirected || (lostFocus && !receivedInput)) {
-          scope(el.ownerDocument).require(el);
-          if (selectionError) throw selectionError;
-          throw new Error('FILL: 焦点或编辑对象已变化，未重试');
-        }
+      cancel: releaseGuard,
+      complete() {
+        try {
+          if (misdirected || (lostFocus && !receivedInput)) {
+            scope(el.ownerDocument).require(el);
+            if (selectionError) throw selectionError;
+            throw new Error('FILL: 焦点或编辑对象已变化，未重试');
+          }
+          // A separate renderer call lets the application finish all synchronous microtasks.
+          if (textarea && (!el.isConnected || el.value !== textarea.value)) {
+            throw new Error('FILL: 输入后的实际内容不符，结果未确认，未重试。请勿自动重发');
+          }
+        } finally { releaseGuard(); }
       }
     };
   }`;
-  type PreparedEdit = { commitNative(): boolean; release(): void };
+  type PreparedEdit = { commitNative(): boolean; complete(): void; cancel(): void };
   const finish = await editor.evaluateHandle((node, { source, state }) => (0, eval)(source)(node, state) as PreparedEdit,
     { source: prepare, state: selection.subject });
   let dispatched = false;
@@ -304,10 +366,10 @@ export async function fillPinnedField(
       dispatched = true;
       if (!await finish.evaluate(edit => edit.commitNative())) await editor.fill(value, { timeout: 1500 });
     } catch (error) {
-      await finish.evaluate(edit => edit.release()).catch(() => undefined);
+      await finish.evaluate(edit => edit.cancel()).catch(() => undefined);
       throw error;
     }
-    await finish.evaluate(edit => edit.release());
+    await finish.evaluate(edit => edit.complete());
   } catch (error) {
     throw dispatched ? pageWriteFailure(error, 'FILL: 编辑') : error;
   } finally { await finish.dispose().catch(() => undefined); }
